@@ -1,0 +1,6122 @@
+// DualPane: a small, portable dual-pane file manager for Windows.
+//
+// Each pane is a Windows shell folder view (IExplorerBrowser), the same view
+// File Explorer and the Open/Save dialogs use. So thumbnails, right-click
+// menus, drag and drop, rename, undo and copy progress all work as usual, but
+// the app runs in its own process: if it crashes, File Explorer is unaffected.
+
+#include <windows.h>
+#include <windowsx.h>
+
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
+#include <propsys.h>
+#include <propvarutil.h>
+#include <uxtheme.h>
+
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <memory>
+#include <thread>
+#include <set>
+#include <string>
+#include <vector>
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+
+// Newer SDK values, in case the headers are older.
+constexpr int kEboNoBorder = 0x40;              // EBO_NOBORDER
+constexpr DWORD kFofxAddUndoRecord = 0x20000000;  // FOFX_ADDUNDORECORD
+
+constexpr WCHAR kAppName[] = L"DualPane";
+constexpr WCHAR kMainClass[] = L"DualPaneMainWindow";
+constexpr WCHAR kPaneClass[] = L"DualPanePane";
+constexpr WCHAR kCrumbClass[] = L"DualPanePathBar";
+constexpr WCHAR kFavoritesClass[] = L"DualPaneFavorites";
+constexpr WCHAR kSyncClass[] = L"DualPaneSyncDialog";
+constexpr WCHAR kPreviewHostClass[] = L"DualPanePreviewHost";
+
+enum : int {
+    ID_SWAP = 1001,
+    ID_MIRROR,
+    ID_COPY,
+    ID_MOVE,
+    ID_SORT,
+    ID_VIEW,
+    ID_SYNC,
+    ID_PREVIEW,
+    ID_BACK = 2001,
+    ID_FORWARD,
+    ID_UP,
+    ID_PATH,
+    ID_REFRESH,
+    ID_SEARCH,
+    ID_FAVORITE,
+};
+
+constexpr UINT_PTR kFilterTimer = 1;   // On a pane: typing pause in the search box
+constexpr UINT_PTR kStatusTimer = 2;   // On the main window: status bar refresh
+
+// Segoe Fluent Icons / Segoe MDL2 Assets glyphs.
+constexpr WCHAR kGlyphBack = 0xE72B;
+constexpr WCHAR kGlyphForward = 0xE72A;
+constexpr WCHAR kGlyphUp = 0xE74A;
+constexpr WCHAR kGlyphRefresh = 0xE72C;
+constexpr WCHAR kGlyphSwap = 0xE8AB;
+constexpr WCHAR kGlyphMirror = 0xE89A;
+constexpr WCHAR kGlyphCopy = 0xE8C8;
+constexpr WCHAR kGlyphMove = 0xE8DE;
+constexpr WCHAR kGlyphSort = 0xE8CB;
+constexpr WCHAR kGlyphView = 0xE8A9;
+constexpr WCHAR kGlyphChevronDown = 0xE70D;
+constexpr WCHAR kGlyphStar = 0xE734;
+constexpr WCHAR kGlyphSync = 0xE895;
+constexpr WCHAR kGlyphPreview = 0xE8A1;
+constexpr WCHAR kGlyphCheckbox = 0xE739;
+constexpr WCHAR kGlyphCheckboxChecked = 0xE73A;
+constexpr WCHAR kGlyphStarFilled = 0xE735;
+
+// Menu commands for the Sort and View menus.
+enum : UINT {
+    IDM_SORT_FIELD = 3000,  // + index into kSortFields
+    IDM_SORT_ASCENDING = 3100,
+    IDM_SORT_DESCENDING,
+    IDM_GROUP_NONE = 3200,
+    IDM_GROUP_FIELD,  // + index into kSortFields
+    IDM_VIEW_MODE = 3300,  // + index into kViewModes
+    IDM_NAVIGATION_PANE = 3400,
+    IDM_SHOW_EXTENSIONS,
+    IDM_SHOW_HIDDEN,
+    IDM_SHOW_CHECKBOXES,
+    IDM_KEEP_BOTH_ALWAYS,
+    IDM_FAVORITES_BAR,
+};
+
+////////////////////////////////////////////////////////////////////////////////
+// Small helpers
+
+template <class T>
+class ComPtr {
+   public:
+    ComPtr() = default;
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+    ComPtr(ComPtr&& other) noexcept : p_(other.p_) { other.p_ = nullptr; }
+    ComPtr& operator=(ComPtr&& other) noexcept {
+        std::swap(p_, other.p_);
+        return *this;
+    }
+    ~ComPtr() { Reset(); }
+
+    void Reset() {
+        if (p_) {
+            p_->Release();
+            p_ = nullptr;
+        }
+    }
+    T** Put() {
+        Reset();
+        return &p_;
+    }
+    T* Get() const { return p_; }
+    T* operator->() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+
+   private:
+    T* p_ = nullptr;
+};
+
+// Owns a PIDL allocated by the shell.
+class Pidl {
+   public:
+    Pidl() = default;
+    explicit Pidl(PIDLIST_ABSOLUTE p) : p_(p) {}
+    Pidl(const Pidl&) = delete;
+    Pidl& operator=(const Pidl&) = delete;
+    Pidl(Pidl&& other) noexcept : p_(other.p_) { other.p_ = nullptr; }
+    Pidl& operator=(Pidl&& other) noexcept {
+        std::swap(p_, other.p_);
+        return *this;
+    }
+    ~Pidl() { CoTaskMemFree(p_); }
+
+    PIDLIST_ABSOLUTE* Put() {
+        CoTaskMemFree(p_);
+        p_ = nullptr;
+        return &p_;
+    }
+    PCIDLIST_ABSOLUTE Get() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+
+   private:
+    PIDLIST_ABSOLUTE p_ = nullptr;
+};
+
+bool IsWindowClass(HWND hWnd, PCWSTR className) {
+    WCHAR buffer[64];
+    return hWnd && GetClassNameW(hWnd, buffer, ARRAYSIZE(buffer)) &&
+           _wcsicmp(buffer, className) == 0;
+}
+
+bool IsKeyDown(int key) {
+    return (GetKeyState(key) & 0x8000) != 0;
+}
+
+DWORD ReadUserDword(PCWSTR subKey, PCWSTR value, DWORD fallback) {
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    if (RegGetValueW(HKEY_CURRENT_USER, subKey, value, RRF_RT_REG_DWORD,
+                     nullptr, &data, &size) == ERROR_SUCCESS) {
+        return data;
+    }
+    return fallback;
+}
+
+std::wstring PidlName(PCIDLIST_ABSOLUTE pidl, SIGDN form) {
+    std::wstring result;
+    PWSTR name = nullptr;
+    if (pidl && SUCCEEDED(SHGetNameFromIDList(pidl, form, &name))) {
+        result = name;
+        CoTaskMemFree(name);
+    }
+    return result;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// App state
+
+struct Pane;
+
+struct Colors {
+    COLORREF window;
+    COLORREF bar;
+    COLORREF text;
+    COLORREF subtle;
+    COLORREF hover;
+    COLORREF pressed;
+    COLORREF editBackground;
+    COLORREF border;
+    COLORREF accent;
+};
+
+struct App {
+    HINSTANCE instance = nullptr;
+    HWND main = nullptr;
+    HWND tooltip = nullptr;
+    HWND topButtons[7] = {};
+    int toolbarSeparatorX = 0;
+    Pane* panes[2] = {};
+    int active = 0;
+    double ratio = 0.5;
+    bool showNavigationPane = false;
+    bool keepBothOnConflict = false;
+    bool showFavoritesBar = true;
+    HWND favoritesBar = nullptr;
+    bool showPreview = false;
+    double previewRatio = 0.36;
+    HWND previewButton = nullptr;
+    HFONT monoFont = nullptr;
+    HFONT boldFont = nullptr;
+    bool draggingDivider = false;
+    RECT dividerRect = {};
+    HWND lastFocus = nullptr;
+
+    UINT dpi = 96;
+    bool dark = false;
+    Colors colors = {};
+    HBRUSH windowBrush = nullptr;
+    HBRUSH barBrush = nullptr;
+    HBRUSH editBrush = nullptr;
+    HFONT textFont = nullptr;
+    HFONT iconFont = nullptr;
+    HFONT smallIconFont = nullptr;
+    HIMAGELIST smallImages = nullptr;
+    int iconSize = 16;
+    int textHeight = 16;
+
+    std::wstring iniPath;
+} g;
+
+int S(int value) {
+    return MulDiv(value, g.dpi, 96);
+}
+
+class BrowserEvents;
+
+class NameFilter;
+
+// One folder in a pane's clickable path bar.
+struct Crumb {
+    Pidl pidl;
+    std::wstring name;
+    RECT textRect = {};
+    RECT chevronRect = {};
+};
+
+struct Pane {
+    int index = 0;
+    HWND hwnd = nullptr;
+    HWND back = nullptr;
+    HWND forward = nullptr;
+    HWND up = nullptr;
+    HWND path = nullptr;     // Text box, shown while typing a path
+    HWND crumbs = nullptr;   // Clickable path bar
+    HWND search = nullptr;
+    HWND refresh = nullptr;
+    HWND star = nullptr;
+    RECT pathBox = {};
+    RECT searchBox = {};
+    RECT statusRect = {};
+    ComPtr<IExplorerBrowser> browser;
+    BrowserEvents* events = nullptr;
+    DWORD eventsCookie = 0;
+
+    // Path bar
+    bool editingPath = false;
+    std::vector<Crumb> crumbList;
+    int firstVisibleCrumb = 0;
+    int folderIcon = -1;
+    int hotPart = -1;
+    RECT iconRect = {};
+    RECT rootChevronRect = {};
+    RECT overflowRect = {};
+
+    // Filter and search
+    NameFilter* filter = nullptr;
+    ComPtr<IFolderFilterSite> filterSite;
+    bool filterActive = false;
+    bool suppressSearchChange = false;
+    bool expectSearchResults = false;
+    bool inSearchResults = false;
+    Pidl searchOrigin;
+
+    // Preview column
+    RECT previewRect = {};
+    RECT previewSplitter = {};
+    RECT previewArea = {};    // Where the picture or preview goes
+    bool draggingSplitter = false;
+    HWND previewHost = nullptr;   // Holds a Windows preview handler
+    HWND previewText = nullptr;   // Text files
+    ComPtr<IPreviewHandler> previewHandler;
+    Pidl previewItem;
+    int previewSelectedCount = -1;
+    UINT previewGeneration = 0;
+    bool previewLoading = false;
+    HBITMAP previewBitmap = nullptr;
+    std::wstring previewName;
+    std::wstring previewMessage;
+    std::vector<std::pair<std::wstring, std::wstring>> previewDetails;
+
+    // Status bar
+    std::wstring statusText;
+    std::wstring selectedSizeText;
+    std::wstring freeSpaceText;
+    int lastSelectedCount = -1;
+    ULONGLONG lastSizeCheckAt = 0;
+    ULONGLONG freeSpaceCheckedAt = 0;
+};
+
+// A folder on the favorites bar. pidl is empty while the folder can't be
+// found, for example on a USB drive that isn't plugged in.
+struct Favorite {
+    Pidl pidl;
+    std::wstring path;   // As saved: a parsing name, like C:\Users\Me\Music
+    std::wstring name;
+    int icon = -1;
+    RECT rect = {};
+};
+std::vector<Favorite> g_favorites;
+
+Pane* ActivePane() {
+    return g.panes[g.active];
+}
+
+Pane* OtherPane() {
+    return g.panes[1 - g.active];
+}
+
+void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl);
+void OnPaneNavigationPending(Pane* pane);
+void BeginPathEdit(Pane* pane);
+void EndPathEdit(Pane* pane);
+void RebuildCrumbs(Pane* pane, PCIDLIST_ABSOLUTE pidl);
+void UpdateSearchCue(Pane* pane, PCIDLIST_ABSOLUTE pidl);
+void UpdateStatus(Pane* pane);
+void UpdateFavoriteButton(Pane* pane);
+void RunCommand(int id);
+void ShowSyncDialog();
+void UpdatePreview(Pane* pane);
+void ClearPreview(Pane* pane);
+void LayoutPreviewContents(Pane* pane);
+void LayoutPane(Pane* pane);
+void PaintPreview(Pane* pane, HDC dc);
+void OnPreviewReady(Pane* pane, LPARAM result);
+void TogglePreview();
+constexpr UINT kPreviewReady = WM_APP + 2;
+void LayoutMain();
+void SaveSettings();
+
+// Receives navigation events from a pane's folder view.
+class BrowserEvents : public IExplorerBrowserEvents {
+   public:
+    explicit BrowserEvents(Pane* pane) : pane_(pane) {}
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IExplorerBrowserEvents) {
+            *ppv = static_cast<IExplorerBrowserEvents*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override {
+        return InterlockedIncrement(&refs_);
+    }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG refs = InterlockedDecrement(&refs_);
+        if (refs == 0) {
+            delete this;
+        }
+        return refs;
+    }
+
+    IFACEMETHODIMP OnNavigationPending(PCIDLIST_ABSOLUTE) override {
+        if (pane_) {
+            OnPaneNavigationPending(pane_);
+        }
+        return S_OK;
+    }
+    IFACEMETHODIMP OnViewCreated(IShellView*) override { return S_OK; }
+    IFACEMETHODIMP OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) override {
+        if (pane_) {
+            OnPaneNavigated(pane_, pidl);
+        }
+        return S_OK;
+    }
+    IFACEMETHODIMP OnNavigationFailed(PCIDLIST_ABSOLUTE) override {
+        if (pane_) {
+            pane_->expectSearchResults = false;
+        }
+        return S_OK;
+    }
+
+    void Detach() { pane_ = nullptr; }
+
+   private:
+    virtual ~BrowserEvents() = default;
+
+    LONG refs_ = 1;
+    Pane* pane_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+// Theme and fonts
+
+bool SystemUsesDarkApps() {
+    return ReadUserDword(
+               L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\"
+               L"Personalize",
+               L"AppsUseLightTheme", 1) == 0;
+}
+
+COLORREF SystemAccentColor() {
+    // Stored as 0xAABBGGRR.
+    DWORD value = ReadUserDword(L"Software\\Microsoft\\Windows\\DWM",
+                                L"AccentColor", 0xFFD77800);
+    return RGB(value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF);
+}
+
+// Lets the shell's own controls (folder views, scroll bars, menus) follow the
+// system's dark mode. These uxtheme exports are undocumented but have been
+// stable since Windows 10 1903; if they're missing, the app stays light.
+void AllowDarkModeForApp() {
+    HMODULE uxtheme =
+        LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!uxtheme) {
+        return;
+    }
+    using SetPreferredAppMode_t = int(WINAPI*)(int mode);
+    auto setPreferredAppMode = reinterpret_cast<SetPreferredAppMode_t>(
+        GetProcAddress(uxtheme, MAKEINTRESOURCEA(135)));
+    if (setPreferredAppMode) {
+        setPreferredAppMode(1);  // AllowDark
+    }
+    using FlushMenuThemes_t = void(WINAPI*)();
+    auto flushMenuThemes = reinterpret_cast<FlushMenuThemes_t>(
+        GetProcAddress(uxtheme, MAKEINTRESOURCEA(136)));
+    if (flushMenuThemes) {
+        flushMenuThemes();
+    }
+}
+
+void AllowDarkModeForWindow(HWND hWnd, bool allow) {
+    static auto allowDarkModeForWindow = []() {
+        using AllowDarkModeForWindow_t = BOOL(WINAPI*)(HWND, BOOL);
+        HMODULE uxtheme = GetModuleHandleW(L"uxtheme.dll");
+        return uxtheme ? reinterpret_cast<AllowDarkModeForWindow_t>(
+                             GetProcAddress(uxtheme, MAKEINTRESOURCEA(133)))
+                       : nullptr;
+    }();
+    if (allowDarkModeForWindow) {
+        allowDarkModeForWindow(hWnd, allow);
+    }
+}
+
+void UpdateColors() {
+    g.dark = SystemUsesDarkApps();
+    COLORREF accent = SystemAccentColor();
+    if (g.dark) {
+        g.colors = {RGB(25, 25, 25),  RGB(32, 32, 32),  RGB(255, 255, 255),
+                    RGB(140, 140, 140), RGB(55, 55, 55), RGB(45, 45, 45),
+                    RGB(45, 45, 45),  RGB(75, 75, 75),  accent};
+    } else {
+        g.colors = {RGB(229, 229, 229), RGB(243, 243, 243), RGB(26, 26, 26),
+                    RGB(150, 150, 150), RGB(226, 226, 226), RGB(212, 212, 212),
+                    RGB(255, 255, 255), RGB(200, 200, 200), accent};
+    }
+
+    for (HBRUSH* brush : {&g.windowBrush, &g.barBrush, &g.editBrush}) {
+        if (*brush) {
+            DeleteObject(*brush);
+        }
+    }
+    g.windowBrush = CreateSolidBrush(g.colors.window);
+    g.barBrush = CreateSolidBrush(g.colors.bar);
+    g.editBrush = CreateSolidBrush(g.colors.editBackground);
+}
+
+bool FontExists(PCWSTR face) {
+    LOGFONTW lf = {};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcscpy_s(lf.lfFaceName, face);
+    bool found = false;
+    HDC dc = GetDC(nullptr);
+    EnumFontFamiliesExW(
+        dc, &lf,
+        [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM param) -> int {
+            *reinterpret_cast<bool*>(param) = true;
+            return 0;
+        },
+        reinterpret_cast<LPARAM>(&found), 0);
+    ReleaseDC(nullptr, dc);
+    return found;
+}
+
+void UpdateFonts() {
+    if (g.textFont) {
+        DeleteObject(g.textFont);
+    }
+    if (g.iconFont) {
+        DeleteObject(g.iconFont);
+    }
+
+    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0,
+                               g.dpi);
+    g.textFont = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    static const bool hasFluentIcons = FontExists(L"Segoe Fluent Icons");
+    LOGFONTW iconFont = {};
+    iconFont.lfHeight = -S(16);
+    iconFont.lfCharSet = DEFAULT_CHARSET;
+    iconFont.lfQuality = CLEARTYPE_QUALITY;
+    wcscpy_s(iconFont.lfFaceName,
+             hasFluentIcons ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets");
+    g.iconFont = CreateFontIndirectW(&iconFont);
+    if (g.smallIconFont) {
+        DeleteObject(g.smallIconFont);
+    }
+    iconFont.lfHeight = -S(10);
+    g.smallIconFont = CreateFontIndirectW(&iconFont);
+
+    LOGFONTW textLog = {};
+    GetObjectW(g.textFont, sizeof(textLog), &textLog);
+    if (g.boldFont) {
+        DeleteObject(g.boldFont);
+    }
+    LOGFONTW boldLog = textLog;
+    boldLog.lfWeight = FW_SEMIBOLD;
+    g.boldFont = CreateFontIndirectW(&boldLog);
+    if (g.monoFont) {
+        DeleteObject(g.monoFont);
+    }
+    LOGFONTW monoLog = textLog;
+    wcscpy_s(monoLog.lfFaceName,
+             FontExists(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas");
+    g.monoFont = CreateFontIndirectW(&monoLog);
+
+    HDC dc = GetDC(nullptr);
+    HGDIOBJ old = SelectObject(dc, g.textFont);
+    TEXTMETRICW tm;
+    GetTextMetricsW(dc, &tm);
+    g.textHeight = tm.tmHeight;
+    SelectObject(dc, old);
+    ReleaseDC(nullptr, dc);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Buttons (owner-drawn, so they match light and dark mode)
+
+LRESULT CALLBACK ButtonHoverProc(HWND hWnd,
+                                 UINT uMsg,
+                                 WPARAM wParam,
+                                 LPARAM lParam,
+                                 UINT_PTR,
+                                 DWORD_PTR) {
+    switch (uMsg) {
+        case WM_MOUSEMOVE:
+            if (!GetPropW(hWnd, L"hot")) {
+                SetPropW(hWnd, L"hot", reinterpret_cast<HANDLE>(1));
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hWnd, 0};
+                TrackMouseEvent(&tme);
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            break;
+        case WM_MOUSELEAVE:
+            RemovePropW(hWnd, L"hot");
+            InvalidateRect(hWnd, nullptr, FALSE);
+            break;
+        case WM_NCDESTROY:
+            RemovePropW(hWnd, L"hot");
+            RemovePropW(hWnd, L"glyph");
+            RemovePropW(hWnd, L"dropdown");
+            RemovePropW(hWnd, L"accent");
+            RemovePropW(hWnd, L"checked");
+            RemoveWindowSubclass(hWnd, ButtonHoverProc, 0);
+            break;
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+void AddTooltip(HWND control, PCWSTR text) {
+    if (!text) {
+        return;
+    }
+    TTTOOLINFOW ti = {};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = GetParent(control);
+    ti.uId = reinterpret_cast<UINT_PTR>(control);
+    ti.lpszText = const_cast<PWSTR>(text);
+    SendMessageW(g.tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+HWND CreateButton(HWND parent,
+                  int id,
+                  WCHAR glyph,
+                  PCWSTR label,
+                  PCWSTR tooltip) {
+    HWND button = CreateWindowExW(
+        0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0,
+        parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g.instance,
+        nullptr);
+    SetPropW(button, L"glyph", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(glyph)));
+    SetWindowSubclass(button, ButtonHoverProc, 0, 0);
+    AddTooltip(button, tooltip);
+    return button;
+}
+
+void DrawButton(const DRAWITEMSTRUCT* dis) {
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool pressed = dis->itemState & ODS_SELECTED;
+    bool disabled = dis->itemState & ODS_DISABLED;
+    bool hot = GetPropW(dis->hwndItem, L"hot") != nullptr;
+
+    FillRect(dc, &rc, g.barBrush);
+    bool checked = GetPropW(dis->hwndItem, L"checked") != nullptr;
+    if ((pressed || hot || checked) && !disabled) {
+        HBRUSH brush = CreateSolidBrush(
+            pressed || (hot && checked) ? g.colors.pressed : g.colors.hover);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, rc.left, rc.top, rc.right + 1, rc.bottom + 1, S(8),
+                  S(8));
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+    }
+
+    if ((dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT)) {
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), g.colors.accent);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, rc.left + 1, rc.top + 1, rc.right, rc.bottom, S(8),
+                  S(8));
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    }
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, disabled ? g.colors.subtle : g.colors.text);
+    if ((GetPropW(dis->hwndItem, L"accent") || checked) && !disabled) {
+        SetTextColor(dc, g.colors.accent);
+    }
+
+    WCHAR glyph[2] = {static_cast<WCHAR>(reinterpret_cast<UINT_PTR>(
+                          GetPropW(dis->hwndItem, L"glyph"))),
+                      0};
+    WCHAR label[64];
+    int labelLength = GetWindowTextW(dis->hwndItem, label, ARRAYSIZE(label));
+
+    HGDIOBJ oldFont = SelectObject(dc, g.iconFont);
+    if (labelLength == 0) {
+        DrawTextW(dc, glyph, 1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        RECT glyphRect = rc;
+        glyphRect.left += S(10);
+        glyphRect.right = glyphRect.left + S(18);
+        DrawTextW(dc, glyph, 1, &glyphRect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, g.textFont);
+        RECT textRect = rc;
+        textRect.left = glyphRect.right + S(8);
+        DrawTextW(dc, label, labelLength, &textRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        if (GetPropW(dis->hwndItem, L"dropdown")) {
+            // A small down arrow, like File Explorer's Sort and View buttons.
+            LOGFONTW chevronFont = {};
+            GetObjectW(g.iconFont, sizeof(chevronFont), &chevronFont);
+            chevronFont.lfHeight = -S(10);
+            HFONT smallFont = CreateFontIndirectW(&chevronFont);
+            SelectObject(dc, smallFont);
+            RECT chevronRect = rc;
+            chevronRect.right -= S(10);
+            chevronRect.left = chevronRect.right - S(12);
+            WCHAR chevron[2] = {kGlyphChevronDown, 0};
+            DrawTextW(dc, chevron, 1, &chevronRect,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, g.textFont);
+            DeleteObject(smallFont);
+        }
+    }
+    SelectObject(dc, oldFont);
+}
+
+int LabelButtonWidth(HWND button) {
+    WCHAR label[64];
+    int length = GetWindowTextW(button, label, ARRAYSIZE(label));
+    HDC dc = GetDC(button);
+    HGDIOBJ old = SelectObject(dc, g.textFont);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, label, length, &size);
+    SelectObject(dc, old);
+    ReleaseDC(button, dc);
+    int width = S(10) + S(18) + S(8) + size.cx + S(12);
+    if (GetPropW(button, L"dropdown")) {
+        width += S(18);
+    }
+    return width;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Pane actions
+
+Pidl GetPaneFolder(Pane* pane) {
+    Pidl pidl;
+    ComPtr<IFolderView> folderView;
+    ComPtr<IShellItem> folder;
+    if (pane->browser &&
+        SUCCEEDED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put()))) &&
+        SUCCEEDED(folderView->GetFolder(IID_PPV_ARGS(folder.Put())))) {
+        SHGetIDListFromObject(folder.Get(), pidl.Put());
+    }
+    return pidl;
+}
+
+// The single selected folder in a pane, if exactly one folder is selected.
+Pidl GetSelectedFolder(Pane* pane) {
+    Pidl pidl;
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IShellItemArray> selection;
+    ComPtr<IShellItem> item;
+    DWORD count = 0;
+    SFGAOF attributes = 0;
+    if (pane->browser &&
+        SUCCEEDED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put()))) &&
+        SUCCEEDED(folderView->GetSelection(FALSE, selection.Put())) &&
+        selection && SUCCEEDED(selection->GetCount(&count)) && count == 1 &&
+        SUCCEEDED(selection->GetItemAt(0, item.Put())) &&
+        SUCCEEDED(item->GetAttributes(SFGAO_FOLDER, &attributes)) &&
+        (attributes & SFGAO_FOLDER)) {
+        SHGetIDListFromObject(item.Get(), pidl.Put());
+    }
+    return pidl;
+}
+
+void FocusView(Pane* pane) {
+    ComPtr<IShellView> view;
+    HWND viewWindow = nullptr;
+    if (pane->browser &&
+        SUCCEEDED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) &&
+        SUCCEEDED(view->GetWindow(&viewWindow)) && viewWindow) {
+        SetFocus(viewWindow);
+    }
+}
+
+void UpdateTitle() {
+    Pidl folder = GetPaneFolder(ActivePane());
+    std::wstring name = PidlName(folder.Get(), SIGDN_NORMALDISPLAY);
+    std::wstring title =
+        name.empty() ? std::wstring(kAppName) : name + L" - " + kAppName;
+    SetWindowTextW(g.main, title.c_str());
+}
+
+void SetActivePane(int index) {
+    if (g.active == index) {
+        return;
+    }
+    g.active = index;
+    for (Pane* pane : g.panes) {
+        InvalidateRect(pane->hwnd, nullptr, FALSE);
+    }
+    UpdateTitle();
+}
+
+void Navigate(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+    if (pane->browser && pidl) {
+        pane->browser->BrowseToIDList(pidl, SBSP_ABSOLUTE);
+    }
+}
+
+// Opens a typed path: folders (including zip files) open in the pane, other
+// files open in their default app.
+bool OpenPath(Pane* pane, PCWSTR text) {
+    WCHAR expanded[4096];
+    if (!ExpandEnvironmentStringsW(text, expanded, ARRAYSIZE(expanded))) {
+        wcscpy_s(expanded, text);
+    }
+    StrTrimW(expanded, L" \t\"");
+    if (!*expanded) {
+        return false;
+    }
+
+    Pidl pidl;
+    SFGAOF attributes = 0;
+    if (FAILED(SHParseDisplayName(expanded, nullptr, pidl.Put(), SFGAO_FOLDER,
+                                  &attributes))) {
+        return false;
+    }
+
+    if (attributes & SFGAO_FOLDER) {
+        Navigate(pane, pidl.Get());
+    } else {
+        SHELLEXECUTEINFOW sei = {sizeof(sei)};
+        sei.fMask = SEE_MASK_IDLIST;
+        sei.hwnd = g.main;
+        sei.lpIDList = const_cast<LPITEMIDLIST>(
+            reinterpret_cast<LPCITEMIDLIST>(pidl.Get()));
+        sei.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&sei);
+    }
+    return true;
+}
+
+void ResetPathText(Pane* pane) {
+    Pidl folder = GetPaneFolder(pane);
+    SetWindowTextW(pane->path,
+                   PidlName(folder.Get(), SIGDN_DESKTOPABSOLUTEEDITING).c_str());
+}
+
+void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+    pane->inSearchResults = pane->expectSearchResults;
+    pane->expectSearchResults = false;
+    if (!pane->inSearchResults) {
+        pane->searchOrigin = Pidl();
+    }
+
+    SetWindowTextW(pane->path,
+                   PidlName(pidl, SIGDN_DESKTOPABSOLUTEEDITING).c_str());
+    RebuildCrumbs(pane, pidl);
+    UpdateSearchCue(pane, pidl);
+    pane->freeSpaceCheckedAt = 0;
+    pane->lastSelectedCount = -1;
+    UpdateStatus(pane);
+    UpdateFavoriteButton(pane);
+    if (pane == ActivePane()) {
+        UpdateTitle();
+    }
+}
+
+void GoBack(Pane* pane) {
+    pane->browser->BrowseToIDList(nullptr, SBSP_NAVIGATEBACK);
+}
+
+void GoForward(Pane* pane) {
+    pane->browser->BrowseToIDList(nullptr, SBSP_NAVIGATEFORWARD);
+}
+
+void GoUp(Pane* pane) {
+    pane->browser->BrowseToIDList(nullptr, SBSP_PARENT);
+}
+
+void Refresh(Pane* pane) {
+    ComPtr<IShellView> view;
+    if (SUCCEEDED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put())))) {
+        view->Refresh();
+    }
+}
+
+void SwapPanes() {
+    Pidl left = GetPaneFolder(g.panes[0]);
+    Pidl right = GetPaneFolder(g.panes[1]);
+    Navigate(g.panes[0], right.Get());
+    Navigate(g.panes[1], left.Get());
+}
+
+// Shows the selected folder (or, with nothing selected, the current folder) in
+// the other pane.
+void ShowInOtherPane() {
+    Pidl folder = GetSelectedFolder(ActivePane());
+    if (!folder) {
+        folder = GetPaneFolder(ActivePane());
+    }
+    Navigate(OtherPane(), folder.Get());
+}
+
+// Asking what to do when names clash. Windows' own "Replace or Skip Files"
+// dialog needs two steps to keep both files, so DualPane asks first.
+
+enum class ConflictChoice { Cancel, KeepBoth, Replace, Skip, Compare, KeepBothAlways };
+
+constexpr WCHAR kConflictClass[] = L"DualPaneConflictDialog";
+
+struct ConflictDialog {
+    std::wstring summary;
+    std::wstring message;
+    HFONT messageFont = nullptr;
+    RECT summaryRect = {};
+    RECT messageRect = {};
+    ConflictChoice result = ConflictChoice::Cancel;
+    bool done = false;
+};
+
+void SaveSettings();
+
+LRESULT CALLBACK ConflictWndProc(HWND hWnd,
+                                 UINT uMsg,
+                                 WPARAM wParam,
+                                 LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog = reinterpret_cast<ConflictDialog*>(
+        GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+            SetTextColor(dc, g.colors.text);
+            DrawTextW(dc, dialog->summary.c_str(), -1, &dialog->summaryRect,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, dialog->messageFont);
+            DrawTextW(dc, dialog->message.c_str(), -1, &dialog->messageRect,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+
+        case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) >= 1 &&
+                LOWORD(wParam) <= 5) {
+                static const ConflictChoice choices[] = {
+                    ConflictChoice::KeepBoth, ConflictChoice::Replace,
+                    ConflictChoice::Skip, ConflictChoice::Compare,
+                    ConflictChoice::KeepBothAlways};
+                dialog->result = choices[LOWORD(wParam) - 1];
+                dialog->done = true;
+                return 0;
+            }
+            break;
+
+        case WM_CLOSE:
+            dialog->result = ConflictChoice::Cancel;
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+int MeasureTextHeight(HFONT font, const std::wstring& text, int width) {
+    HDC dc = GetDC(g.main);
+    HGDIOBJ old = SelectObject(dc, font);
+    RECT rc = {0, 0, width, 0};
+    DrawTextW(dc, text.c_str(), -1, &rc,
+              DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    SelectObject(dc, old);
+    ReleaseDC(g.main, dc);
+    return rc.bottom;
+}
+
+ConflictChoice AskAboutConflicts(const std::wstring& summary,
+                                 const std::wstring& message,
+                                 bool plural) {
+    ConflictDialog dialog;
+    dialog.summary = summary;
+    dialog.message = message;
+
+    LOGFONTW messageFont = {};
+    GetObjectW(g.textFont, sizeof(messageFont), &messageFont);
+    messageFont.lfHeight = messageFont.lfHeight * 4 / 3;
+    dialog.messageFont = CreateFontIndirectW(&messageFont);
+
+    int margin = S(20);
+    int width = S(500);
+    int textWidth = width - 2 * margin;
+    int y = margin;
+    int summaryHeight = MeasureTextHeight(g.textFont, summary, textWidth);
+    dialog.summaryRect = {margin, y, margin + textWidth, y + summaryHeight};
+    y += summaryHeight + S(10);
+    int messageHeight =
+        MeasureTextHeight(dialog.messageFont, message, textWidth);
+    dialog.messageRect = {margin, y, margin + textWidth, y + messageHeight};
+    y += messageHeight + S(16);
+
+    struct Option {
+        WCHAR glyph;
+        PCWSTR label;
+    };
+    const Option options[] = {
+        {kGlyphCopy, plural ? L"Keep both (add a number to the new names)"
+                            : L"Keep both (add a number to the new name)"},
+        {0xE73E, plural ? L"Replace the files in the destination"
+                        : L"Replace the file in the destination"},
+        {0xE7A7, plural ? L"Skip these files" : L"Skip this file"},
+        {0xE946, L"Compare info for both files"},
+        {kGlyphCopy, L"Always keep both, and don't ask again"},
+    };
+    int buttonHeight = S(40);
+    int buttonsTop = y;
+    y += static_cast<int>(ARRAYSIZE(options)) * (buttonHeight + S(4)) +
+         margin - S(4);
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+
+    HWND window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, kConflictClass, L"Replace or Skip Files",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, top,
+        frameWidth, frameHeight, g.main, nullptr, g.instance, &dialog);
+    if (!window) {
+        DeleteObject(dialog.messageFont);
+        return ConflictChoice::Compare;
+    }
+    BOOL dark = g.dark;
+    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+
+    HWND firstButton = nullptr;
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(options)); i++) {
+        HWND button = CreateButton(window, i + 1, options[i].glyph,
+                                   options[i].label, nullptr);
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+        SetWindowPos(button, nullptr, margin,
+                     buttonsTop + i * (buttonHeight + S(4)), textWidth,
+                     buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!firstButton) {
+            firstButton = button;
+        }
+    }
+
+    EnableWindow(g.main, FALSE);
+    ShowWindow(window, SW_SHOW);
+    SetFocus(firstButton);
+
+    MSG msg;
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.result = ConflictChoice::Cancel;
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            IsChild(window, msg.hwnd)) {
+            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            continue;
+        }
+        if (IsDialogMessageW(window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(window);
+    DeleteObject(dialog.messageFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return ConflictChoice::Cancel;
+    }
+
+    if (dialog.result == ConflictChoice::KeepBothAlways) {
+        g.keepBothOnConflict = true;
+        SaveSettings();
+        return ConflictChoice::KeepBoth;
+    }
+    return dialog.result;
+}
+
+std::wstring FileSystemPath(IShellItem* item) {
+    std::wstring result;
+    PWSTR path = nullptr;
+    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        result = path;
+        CoTaskMemFree(path);
+    }
+    return result;
+}
+
+// The name File Explorer gives a kept copy: "Report (2).pdf", or (3), (4)...
+// if those are taken too. `taken` holds names already given out in this
+// operation, in lowercase.
+std::wstring NumberedName(const std::wstring& folder,
+                          const std::wstring& name,
+                          bool isFolder,
+                          std::set<std::wstring>& taken) {
+    std::wstring base = name;
+    std::wstring extension;
+    if (!isFolder) {
+        PCWSTR dot = PathFindExtensionW(name.c_str());
+        if (*dot && dot != name.c_str()) {
+            extension = dot;
+            base = name.substr(0, dot - name.c_str());
+        }
+    }
+
+    for (int n = 2; n < 10000; n++) {
+        std::wstring candidate =
+            base + L" (" + std::to_wstring(n) + L")" + extension;
+        std::wstring lower = candidate;
+        CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+        if (taken.count(lower) ||
+            GetFileAttributesW((folder + L"\\" + candidate).c_str()) !=
+                INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        taken.insert(lower);
+        return candidate;
+    }
+    return name;
+}
+
+// Copies or moves the active pane's selection into the other pane's folder,
+// with the usual Windows progress, conflict and undo handling.
+void TransferSelection(bool move) {
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IShellItemArray> selection;
+    DWORD count = 0;
+    if (FAILED(ActivePane()->browser->GetCurrentView(
+            IID_PPV_ARGS(folderView.Put()))) ||
+        FAILED(folderView->GetSelection(FALSE, selection.Put())) ||
+        !selection || FAILED(selection->GetCount(&count)) || count == 0) {
+        MessageBeep(MB_ICONINFORMATION);
+        return;
+    }
+
+    Pidl destinationPidl = GetPaneFolder(OtherPane());
+    ComPtr<IShellItem> destination;
+    if (!destinationPidl ||
+        FAILED(SHCreateItemFromIDList(destinationPidl.Get(),
+                                      IID_PPV_ARGS(destination.Put())))) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+
+    // Look for items that already exist in the destination. Only for normal
+    // folders on disk; anything else is left to Windows' own dialog.
+    std::wstring destinationPath =
+        PidlName(destinationPidl.Get(), SIGDN_FILESYSPATH);
+    std::vector<bool> conflicts(count, false);
+    std::vector<std::wstring> names(count);
+    std::vector<bool> isFolder(count, false);
+    std::vector<bool> inSameFolder(count, false);
+    int conflictCount = 0;
+    int sameFolderCount = 0;
+    std::wstring firstConflictName;
+    bool firstConflictIsFolder = false;
+    for (DWORD i = 0; i < count && !destinationPath.empty(); i++) {
+        ComPtr<IShellItem> item;
+        if (FAILED(selection->GetItemAt(i, item.Put()))) {
+            continue;
+        }
+        std::wstring path = FileSystemPath(item.Get());
+        if (path.empty()) {
+            continue;
+        }
+        std::wstring parent = path;
+        parent.resize(wcslen(parent.c_str()));
+        PathRemoveFileSpecW(parent.data());
+        parent.resize(wcslen(parent.c_str()));
+        PCWSTR name = PathFindFileNameW(path.c_str());
+        names[i] = name;
+        DWORD sourceAttributes = GetFileAttributesW(path.c_str());
+        isFolder[i] = sourceAttributes != INVALID_FILE_ATTRIBUTES &&
+                      (sourceAttributes & FILE_ATTRIBUTE_DIRECTORY);
+        if (_wcsicmp(parent.c_str(), destinationPath.c_str()) == 0) {
+            // Already in that folder: a copy gets a numbered name without
+            // asking, and a move has nothing to do.
+            inSameFolder[i] = true;
+            sameFolderCount++;
+            continue;
+        }
+        DWORD attributes = GetFileAttributesW(
+            (destinationPath + L"\\" + name).c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            conflicts[i] = true;
+            if (conflictCount++ == 0) {
+                firstConflictName = name;
+                firstConflictIsFolder =
+                    (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            }
+        }
+    }
+    if (move && sameFolderCount == static_cast<int>(count)) {
+        MessageBeep(MB_ICONINFORMATION);  // Everything is already there.
+        return;
+    }
+
+    ConflictChoice choice = ConflictChoice::Compare;
+    if (conflictCount > 0) {
+        if (g.keepBothOnConflict) {
+            choice = ConflictChoice::KeepBoth;
+        } else {
+            Pidl sourceFolder = GetPaneFolder(ActivePane());
+            std::wstring summary =
+                std::wstring(move ? L"Moving " : L"Copying ") +
+                std::to_wstring(count) + (count == 1 ? L" item" : L" items") +
+                L" from " + PidlName(sourceFolder.Get(), SIGDN_NORMALDISPLAY) +
+                L" to " +
+                PidlName(destinationPidl.Get(), SIGDN_NORMALDISPLAY);
+            std::wstring message =
+                conflictCount == 1
+                    ? std::wstring(L"The destination already has ") +
+                          (firstConflictIsFolder ? L"a folder" : L"a file") +
+                          L" named \"" + firstConflictName + L"\""
+                    : L"The destination already has " +
+                          std::to_wstring(conflictCount) +
+                          L" items with the same names";
+            choice = AskAboutConflicts(summary, message, conflictCount > 1);
+        }
+    }
+    if (choice == ConflictChoice::Cancel) {
+        return;
+    }
+
+    ComPtr<IFileOperation> operation;
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(operation.Put())))) {
+        return;
+    }
+    operation->SetOwnerWindow(g.main);
+    DWORD flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | kFofxAddUndoRecord;
+    if (choice == ConflictChoice::Replace) {
+        flags |= FOF_NOCONFIRMATION;
+    }
+    operation->SetOperationFlags(flags);
+
+    HRESULT hr = S_OK;
+    if (conflictCount == 0 && sameFolderCount == 0) {
+        hr = move ? operation->MoveItems(selection.Get(), destination.Get())
+                  : operation->CopyItems(selection.Get(), destination.Get());
+    } else {
+        // Names that stay as they are can't be used for numbered copies.
+        std::set<std::wstring> taken;
+        for (DWORD i = 0; i < count; i++) {
+            if (!conflicts[i] && !inSameFolder[i] && !names[i].empty()) {
+                std::wstring lower = names[i];
+                CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+                taken.insert(lower);
+            }
+        }
+        bool any = false;
+        for (DWORD i = 0; i < count && SUCCEEDED(hr); i++) {
+            std::wstring newName;
+            if (inSameFolder[i]) {
+                if (move) {
+                    continue;
+                }
+                newName =
+                    NumberedName(destinationPath, names[i], isFolder[i], taken);
+            } else if (conflicts[i]) {
+                if (choice == ConflictChoice::Skip) {
+                    continue;
+                }
+                if (choice == ConflictChoice::KeepBoth) {
+                    newName = NumberedName(destinationPath, names[i],
+                                           isFolder[i], taken);
+                }
+                // Replace and Compare keep the name; Windows handles it.
+            }
+            ComPtr<IShellItem> item;
+            if (FAILED(selection->GetItemAt(i, item.Put()))) {
+                continue;
+            }
+            PCWSTR newNameOrNull = newName.empty() ? nullptr : newName.c_str();
+            hr = move ? operation->MoveItem(item.Get(), destination.Get(),
+                                            newNameOrNull, nullptr)
+                      : operation->CopyItem(item.Get(), destination.Get(),
+                                            newNameOrNull, nullptr);
+            any = true;
+        }
+        if (!any) {
+            return;
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        operation->PerformOperations();
+    }
+}
+
+void FocusPathBox(Pane* pane) {
+    BeginPathEdit(pane);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Settings, kept in DualPane.ini next to the .exe (or in %APPDATA%\DualPane
+// if that folder can't be written to)
+
+std::wstring ExeDirectoryIniPath() {
+    WCHAR path[MAX_PATH];
+    DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    if (length == 0 || length == ARRAYSIZE(path)) {
+        return L"";
+    }
+    PathRemoveFileSpecW(path);
+    return std::wstring(path) + L"\\DualPane.ini";
+}
+
+std::wstring AppDataIniPath() {
+    PWSTR appData = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr,
+                                       &appData))) {
+        result = std::wstring(appData) + L"\\DualPane";
+        CoTaskMemFree(appData);
+        CreateDirectoryW(result.c_str(), nullptr);
+        result += L"\\DualPane.ini";
+    }
+    return result;
+}
+
+// Creates the file as UTF-16 so folder names in any language are kept.
+bool EnsureUnicodeIni(const std::wstring& path) {
+    if (path.empty()) {
+        return false;
+    }
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const WCHAR bom = 0xFEFF;
+    DWORD written = 0;
+    WriteFile(file, &bom, sizeof(bom), &written, nullptr);
+    CloseHandle(file);
+    return true;
+}
+
+void ChooseIniPath() {
+    std::wstring exeIni = ExeDirectoryIniPath();
+    if (!exeIni.empty() &&
+        GetFileAttributesW(exeIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        g.iniPath = exeIni;
+        return;
+    }
+    std::wstring appDataIni = AppDataIniPath();
+    if (!appDataIni.empty() &&
+        GetFileAttributesW(appDataIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        g.iniPath = appDataIni;
+        return;
+    }
+    g.iniPath = EnsureUnicodeIni(exeIni) ? exeIni : appDataIni;
+}
+
+int ReadIniInt(PCWSTR key, int fallback) {
+    return GetPrivateProfileIntW(L"DualPane", key, fallback,
+                                 g.iniPath.c_str());
+}
+
+std::wstring ReadIniString(PCWSTR key) {
+    WCHAR buffer[4096] = {};
+    GetPrivateProfileStringW(L"DualPane", key, L"", buffer, ARRAYSIZE(buffer),
+                             g.iniPath.c_str());
+    return buffer;
+}
+
+void WriteIniString(PCWSTR key, const std::wstring& value) {
+    WritePrivateProfileStringW(L"DualPane", key, value.c_str(),
+                               g.iniPath.c_str());
+}
+
+void WriteIniInt(PCWSTR key, int value) {
+    WriteIniString(key, std::to_wstring(value));
+}
+
+void SaveSettings() {
+    if (g.iniPath.empty() || !EnsureUnicodeIni(g.iniPath)) {
+        return;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        Pidl folder = GetPaneFolder(g.panes[i]);
+        std::wstring path = PidlName(folder.Get(), SIGDN_DESKTOPABSOLUTEPARSING);
+        if (!path.empty()) {
+            WriteIniString(i == 0 ? L"LeftFolder" : L"RightFolder", path);
+        }
+    }
+
+    WriteIniInt(L"ActivePane", g.active);
+    WriteIniInt(L"SplitPercent", static_cast<int>(g.ratio * 100 + 0.5));
+    WriteIniInt(L"ShowNavigationPane", g.showNavigationPane ? 1 : 0);
+    WriteIniInt(L"KeepBothOnConflict", g.keepBothOnConflict ? 1 : 0);
+    WriteIniInt(L"ShowFavoritesBar", g.showFavoritesBar ? 1 : 0);
+    WriteIniInt(L"ShowPreviewPane", g.showPreview ? 1 : 0);
+    WriteIniInt(L"PreviewPercent", static_cast<int>(g.previewRatio * 100 + 0.5));
+
+    WINDOWPLACEMENT wp = {sizeof(wp)};
+    if (GetWindowPlacement(g.main, &wp)) {
+        WriteIniInt(L"WindowLeft", wp.rcNormalPosition.left);
+        WriteIniInt(L"WindowTop", wp.rcNormalPosition.top);
+        WriteIniInt(L"WindowRight", wp.rcNormalPosition.right);
+        WriteIniInt(L"WindowBottom", wp.rcNormalPosition.bottom);
+        WriteIniInt(L"WindowMaximized", wp.showCmd == SW_SHOWMAXIMIZED ||
+                                            (wp.flags & WPF_RESTORETOMAXIMIZED));
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Clickable path bar ("This PC > OS (C:) > Users > Downloads")
+//
+// Click a folder to go there, click the arrow after it to pick one of its
+// subfolders, or click the empty space to type a path.
+
+enum : int {
+    kPartNone = -1,
+    kPartRootChevron = -3,
+    kPartOverflow = -4,
+    // A crumb's name is part 2*i, the arrow after it 2*i+1.
+};
+
+int IconIndexForPidl(PCIDLIST_ABSOLUTE pidl) {
+    SHFILEINFOW info = {};
+    if (SHGetFileInfoW(reinterpret_cast<PCWSTR>(pidl), 0, &info, sizeof(info),
+                       SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) {
+        return info.iIcon;
+    }
+    return -1;
+}
+
+Pidl ClonePidl(PCIDLIST_ABSOLUTE pidl) {
+    return Pidl(pidl ? reinterpret_cast<PIDLIST_ABSOLUTE>(ILClone(
+                           reinterpret_cast<PCUIDLIST_RELATIVE>(pidl)))
+                     : nullptr);
+}
+
+void LayoutCrumbs(Pane* pane) {
+    RECT rc;
+    GetClientRect(pane->crumbs, &rc);
+    int height = rc.bottom;
+    int x = S(6);
+
+    pane->iconRect = {x, (height - g.iconSize) / 2, x + g.iconSize,
+                      (height - g.iconSize) / 2 + g.iconSize};
+    x += g.iconSize + S(2);
+    pane->rootChevronRect = {x, 0, x + S(18), height};
+    x += S(18);
+
+    int count = static_cast<int>(pane->crumbList.size());
+    int chevronWidth = S(18);
+    std::vector<int> widths(count);
+    HDC dc = GetDC(pane->crumbs);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    int total = 0;
+    for (int i = 0; i < count; i++) {
+        SIZE size = {};
+        const std::wstring& name = pane->crumbList[i].name;
+        GetTextExtentPoint32W(dc, name.c_str(), static_cast<int>(name.size()),
+                              &size);
+        widths[i] = size.cx + S(12);
+        total += widths[i] + chevronWidth;
+    }
+    SelectObject(dc, oldFont);
+    ReleaseDC(pane->crumbs, dc);
+
+    // Leave some empty space to click for typing a path.
+    int available = rc.right - x - S(24);
+    int first = 0;
+    int overflowWidth = S(24);
+    if (total > available) {
+        available -= overflowWidth;
+        while (first < count - 1 && total > available) {
+            total -= widths[first] + chevronWidth;
+            first++;
+        }
+    }
+    pane->firstVisibleCrumb = first;
+
+    pane->overflowRect = {};
+    if (first > 0) {
+        pane->overflowRect = {x, 0, x + overflowWidth, height};
+        x += overflowWidth;
+    }
+    for (int i = 0; i < count; i++) {
+        Crumb& crumb = pane->crumbList[i];
+        if (i < first) {
+            crumb.textRect = {};
+            crumb.chevronRect = {};
+            continue;
+        }
+        int width = widths[i];
+        if (x + width + chevronWidth > rc.right) {
+            width = std::max(S(24), static_cast<int>(rc.right) - x -
+                                        chevronWidth);
+        }
+        crumb.textRect = {x, 0, x + width, height};
+        x += width;
+        crumb.chevronRect = {x, 0, x + chevronWidth, height};
+        x += chevronWidth;
+    }
+}
+
+void RebuildCrumbs(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+    pane->crumbList.clear();
+    pane->hotPart = kPartNone;
+    Pidl current = ClonePidl(pidl);
+    // Walk up from the folder to the desktop; the desktop itself isn't shown.
+    while (current && current.Get()->mkid.cb != 0) {
+        Crumb crumb;
+        crumb.pidl = ClonePidl(current.Get());
+        crumb.name = PidlName(current.Get(), SIGDN_NORMALDISPLAY);
+        pane->crumbList.insert(pane->crumbList.begin(), std::move(crumb));
+        if (!ILRemoveLastID(reinterpret_cast<PUIDLIST_RELATIVE>(
+                const_cast<PIDLIST_ABSOLUTE>(current.Get())))) {
+            break;
+        }
+    }
+    pane->folderIcon = IconIndexForPidl(pidl);
+    LayoutCrumbs(pane);
+    InvalidateRect(pane->crumbs, nullptr, FALSE);
+}
+
+RECT CrumbPartRect(Pane* pane, int part) {
+    if (part == kPartRootChevron) {
+        return pane->rootChevronRect;
+    }
+    if (part == kPartOverflow) {
+        return pane->overflowRect;
+    }
+    int index = part / 2;
+    if (part < 0 || index >= static_cast<int>(pane->crumbList.size())) {
+        return {};
+    }
+    return part % 2 == 0 ? pane->crumbList[index].textRect
+                         : pane->crumbList[index].chevronRect;
+}
+
+int CrumbHitTest(Pane* pane, POINT pt) {
+    if (PtInRect(&pane->rootChevronRect, pt)) {
+        return kPartRootChevron;
+    }
+    if (PtInRect(&pane->overflowRect, pt)) {
+        return kPartOverflow;
+    }
+    for (int i = pane->firstVisibleCrumb;
+         i < static_cast<int>(pane->crumbList.size()); i++) {
+        if (PtInRect(&pane->crumbList[i].textRect, pt)) {
+            return 2 * i;
+        }
+        if (PtInRect(&pane->crumbList[i].chevronRect, pt)) {
+            return 2 * i + 1;
+        }
+    }
+    return kPartNone;
+}
+
+void DrawGlyph(HDC dc, WCHAR glyph, HFONT font, RECT rc, COLORREF color) {
+    WCHAR text[2] = {glyph, 0};
+    HGDIOBJ old = SelectObject(dc, font);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text, 1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old);
+}
+
+constexpr WCHAR kGlyphChevronRight = 0xE76C;
+constexpr WCHAR kGlyphSearch = 0xE721;
+
+void PaintCrumbs(Pane* pane, HDC dc) {
+    RECT rc;
+    GetClientRect(pane->crumbs, &rc);
+    FillRect(dc, &rc, g.editBrush);
+    SetBkMode(dc, TRANSPARENT);
+
+    if (pane->hotPart != kPartNone) {
+        RECT hot = CrumbPartRect(pane, pane->hotPart);
+        InflateRect(&hot, 0, -S(2));
+        HBRUSH brush = CreateSolidBrush(g.colors.hover);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, hot.left, hot.top, hot.right + 1, hot.bottom + 1, S(6),
+                  S(6));
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+    }
+
+    if (g.smallImages && pane->folderIcon >= 0) {
+        ImageList_Draw(g.smallImages, pane->folderIcon, dc,
+                       pane->iconRect.left, pane->iconRect.top,
+                       ILD_TRANSPARENT);
+    }
+    DrawGlyph(dc, kGlyphChevronRight, g.smallIconFont, pane->rootChevronRect,
+              g.colors.text);
+
+    if (pane->firstVisibleCrumb > 0) {
+        HGDIOBJ old = SelectObject(dc, g.textFont);
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, L"\u00AB", 1, &pane->overflowRect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
+    }
+
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    for (int i = pane->firstVisibleCrumb;
+         i < static_cast<int>(pane->crumbList.size()); i++) {
+        const Crumb& crumb = pane->crumbList[i];
+        SelectObject(dc, g.textFont);
+        SetTextColor(dc, g.colors.text);
+        RECT textRect = crumb.textRect;
+        DrawTextW(dc, crumb.name.c_str(), static_cast<int>(crumb.name.size()),
+                  &textRect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        DrawGlyph(dc, kGlyphChevronRight, g.smallIconFont, crumb.chevronRect,
+                  g.colors.text);
+    }
+    SelectObject(dc, oldFont);
+}
+
+struct MenuFolder {
+    Pidl pidl;
+    std::wstring name;
+    int icon = -1;
+};
+
+// One item of a path bar menu. These menus are drawn by DualPane itself (see
+// MeasureFolderMenuItem and DrawFolderMenuItem) so they follow its light or
+// dark colors, with folder icons.
+struct FolderMenuItem {
+    std::wstring text;
+    int icon = -1;
+    bool bold = false;
+    bool disabled = false;
+    bool separator = false;
+};
+
+HFONT g_menuBoldFont = nullptr;
+
+void MeasureFolderMenuItem(MEASUREITEMSTRUCT* measure) {
+    auto* item = reinterpret_cast<const FolderMenuItem*>(measure->itemData);
+    if (!item) {
+        return;
+    }
+    if (item->separator) {
+        measure->itemWidth = S(40);
+        measure->itemHeight = S(9);
+        return;
+    }
+    HDC dc = GetDC(g.main);
+    HGDIOBJ oldFont = SelectObject(
+        dc, item->bold && g_menuBoldFont ? g_menuBoldFont : g.textFont);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, item->text.c_str(),
+                          static_cast<int>(item->text.size()), &size);
+    SelectObject(dc, oldFont);
+    ReleaseDC(g.main, dc);
+    measure->itemWidth = S(10) + g.iconSize + S(10) + size.cx + S(24);
+    measure->itemHeight =
+        std::max(g.iconSize, static_cast<int>(size.cy)) + S(10);
+}
+
+void DrawFolderMenuItem(const DRAWITEMSTRUCT* draw) {
+    auto* item = reinterpret_cast<const FolderMenuItem*>(draw->itemData);
+    if (!item) {
+        return;
+    }
+    HDC dc = draw->hDC;
+    RECT rc = draw->rcItem;
+    FillRect(dc, &rc, g.barBrush);
+    if (item->separator) {
+        int y = (rc.top + rc.bottom) / 2;
+        RECT line = {rc.left + S(10), y, rc.right - S(10), y + std::max(1, S(1))};
+        HBRUSH brush = CreateSolidBrush(g.colors.border);
+        FillRect(dc, &line, brush);
+        DeleteObject(brush);
+        return;
+    }
+
+    bool selected = (draw->itemState & ODS_SELECTED) && !item->disabled;
+    if (selected) {
+        RECT hot = rc;
+        InflateRect(&hot, -S(4), -S(1));
+        HBRUSH brush = CreateSolidBrush(g.colors.hover);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, hot.left, hot.top, hot.right + 1, hot.bottom + 1, S(6),
+                  S(6));
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+    }
+
+    int x = rc.left + S(10);
+    int height = rc.bottom - rc.top;
+    if (g.smallImages && item->icon >= 0) {
+        ImageList_Draw(g.smallImages, item->icon, dc, x,
+                       rc.top + (height - g.iconSize) / 2, ILD_TRANSPARENT);
+    }
+    x += g.iconSize + S(10);
+
+    RECT textRect = {x, rc.top, rc.right - S(8), rc.bottom};
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, item->disabled ? g.colors.subtle : g.colors.text);
+    HGDIOBJ oldFont = SelectObject(
+        dc, item->bold && g_menuBoldFont ? g_menuBoldFont : g.textFont);
+    DrawTextW(dc, item->text.c_str(), static_cast<int>(item->text.size()),
+              &textRect,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
+
+// Shows a menu of folders under a crumb, and returns the chosen one's index,
+// or -1.
+// With separatorAfter, a line follows that many folders.
+int ShowFolderListMenu(const std::vector<MenuFolder>& folders,
+                       PCIDLIST_ABSOLUTE highlight,
+                       RECT anchor,
+                       size_t separatorAfter = 0) {
+    std::vector<FolderMenuItem> items(std::max<size_t>(folders.size(), 1));
+    if (folders.empty()) {
+        items[0].text = L"No folders";
+        items[0].disabled = true;
+    }
+    for (size_t i = 0; i < folders.size(); i++) {
+        items[i].text = folders[i].name;
+        items[i].icon = folders[i].icon;
+        items[i].bold =
+            highlight && ILIsEqual(folders[i].pidl.Get(), highlight);
+    }
+
+    LOGFONTW boldFont = {};
+    GetObjectW(g.textFont, sizeof(boldFont), &boldFont);
+    boldFont.lfWeight = FW_BOLD;
+    g_menuBoldFont = CreateFontIndirectW(&boldFont);
+
+    HMENU menu = CreatePopupMenu();
+    MENUINFO info = {sizeof(info)};
+    info.fMask = MIM_BACKGROUND;
+    info.hbrBack = g.barBrush;
+    SetMenuInfo(menu, &info);
+
+    // Long lists break into columns, as File Explorer's do.
+    RECT work = {};
+    MONITORINFO monitor = {sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+        work = monitor.rcWork;
+    }
+    int rowHeight = std::max(g.iconSize, g.textHeight) + S(10);
+    int rowsPerColumn =
+        std::max(8, static_cast<int>(work.bottom - work.top) / rowHeight - 1);
+
+    FolderMenuItem separatorItem;
+    separatorItem.separator = true;
+    for (size_t i = 0; i < items.size(); i++) {
+        if (separatorAfter > 0 && i == separatorAfter) {
+            MENUITEMINFOW line = {sizeof(line)};
+            line.fMask = MIIM_ID | MIIM_FTYPE | MIIM_DATA | MIIM_STATE;
+            line.fType = MFT_OWNERDRAW;
+            line.wID = 0;
+            line.fState = MFS_DISABLED;
+            line.dwItemData = reinterpret_cast<ULONG_PTR>(&separatorItem);
+            InsertMenuItemW(menu, GetMenuItemCount(menu), TRUE, &line);
+        }
+        MENUITEMINFOW mii = {sizeof(mii)};
+        mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_DATA | MIIM_STATE;
+        mii.fType = MFT_OWNERDRAW;
+        int position = GetMenuItemCount(menu);
+        if (position > 0 && position % rowsPerColumn == 0) {
+            mii.fType |= MFT_MENUBREAK;
+        }
+        mii.wID = static_cast<UINT>(i + 1);
+        mii.dwItemData = reinterpret_cast<ULONG_PTR>(&items[i]);
+        mii.fState = items[i].disabled ? MFS_DISABLED : 0;
+        InsertMenuItemW(menu, GetMenuItemCount(menu), TRUE, &mii);
+    }
+
+    TPMPARAMS params = {sizeof(params), anchor};
+    UINT command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        anchor.left, anchor.bottom, g.main, &params);
+    DestroyMenu(menu);
+    DeleteObject(g_menuBoldFont);
+    g_menuBoldFont = nullptr;
+    if (command == 0 || folders.empty()) {
+        return -1;
+    }
+    return static_cast<int>(command) - 1;
+}
+
+std::vector<MenuFolder> ListSubfolders(PCIDLIST_ABSOLUTE parent) {
+    std::vector<MenuFolder> folders;
+    bool isRoot = parent->mkid.cb == 0;
+    ComPtr<IShellFolder> folder;
+    HRESULT hr =
+        isRoot ? SHGetDesktopFolder(folder.Put())
+               : SHBindToObject(nullptr,
+                                reinterpret_cast<PCUIDLIST_RELATIVE>(parent),
+                                nullptr, IID_PPV_ARGS(folder.Put()));
+    if (FAILED(hr) || !folder) {
+        return folders;
+    }
+
+    ComPtr<IShellIcon> shellIcon;
+    folder->QueryInterface(IID_PPV_ARGS(shellIcon.Put()));
+
+    SHELLSTATEW state = {};
+    SHGetSetSettings(&state, SSF_SHOWALLOBJECTS, FALSE);
+    SHCONTF flags = SHCONTF_FOLDERS;
+    if (state.fShowAllObjects) {
+        flags |= SHCONTF_INCLUDEHIDDEN;
+    }
+
+    ComPtr<IEnumIDList> items;
+    if (folder->EnumObjects(g.main, flags, items.Put()) != S_OK || !items) {
+        return folders;
+    }
+
+    PITEMID_CHILD child = nullptr;
+    while (folders.size() < 1000 && items->Next(1, &child, nullptr) == S_OK) {
+        PCUITEMID_CHILD children[1] = {child};
+        SFGAOF attributes = SFGAO_FOLDER | SFGAO_STREAM;
+        folder->GetAttributesOf(1, children, &attributes);
+        // Folders only: zip files are folders too, but listing them here
+        // would be noisy.
+        if ((attributes & SFGAO_FOLDER) && !(attributes & SFGAO_STREAM)) {
+            MenuFolder entry;
+            STRRET name;
+            WCHAR buffer[MAX_PATH] = {};
+            if (SUCCEEDED(folder->GetDisplayNameOf(
+                    child, SHGDN_INFOLDER | SHGDN_NORMAL, &name))) {
+                StrRetToBufW(&name, child, buffer, ARRAYSIZE(buffer));
+            }
+            entry.name = buffer;
+            entry.pidl = Pidl(ILCombine(parent, child));
+            if (!shellIcon ||
+                shellIcon->GetIconOf(child, GIL_FORSHELL, &entry.icon) != S_OK) {
+                entry.icon = IconIndexForPidl(entry.pidl.Get());
+            }
+            if (!entry.name.empty() && entry.pidl) {
+                folders.push_back(std::move(entry));
+            }
+        }
+        CoTaskMemFree(child);
+    }
+
+    if (isRoot) {
+        // Some folders appear twice at the top level (for example Downloads,
+        // once on its own and once through Home); list each name once.
+        std::set<std::wstring> seen;
+        std::vector<MenuFolder> unique;
+        for (MenuFolder& entry : folders) {
+            std::wstring lower = entry.name;
+            CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+            if (seen.insert(lower).second) {
+                unique.push_back(std::move(entry));
+            }
+        }
+        folders = std::move(unique);
+    } else {
+        // The desktop's own order (Home, This PC, Network...) is meaningful;
+        // sort everything else by name, the way File Explorer does.
+        std::sort(folders.begin(), folders.end(),
+                  [](const MenuFolder& a, const MenuFolder& b) {
+                      return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+                  });
+    }
+    return folders;
+}
+
+RECT ClientToScreenRect(HWND hWnd, RECT rc) {
+    MapWindowPoints(hWnd, nullptr, reinterpret_cast<POINT*>(&rc), 2);
+    return rc;
+}
+
+void OnCrumbClick(Pane* pane, int part) {
+    if (part >= 0 && part % 2 == 0) {
+        Navigate(pane, pane->crumbList[part / 2].pidl.Get());
+        FocusView(pane);
+        return;
+    }
+
+    std::vector<MenuFolder> folders;
+    PCIDLIST_ABSOLUTE highlight = nullptr;
+    size_t favoritesInMenu = 0;
+    Pidl root;
+    if (part == kPartOverflow) {
+        // The folders that didn't fit, nearest first.
+        for (int i = pane->firstVisibleCrumb - 1; i >= 0; i--) {
+            MenuFolder entry;
+            entry.pidl = ClonePidl(pane->crumbList[i].pidl.Get());
+            entry.name = pane->crumbList[i].name;
+            entry.icon = IconIndexForPidl(entry.pidl.Get());
+            folders.push_back(std::move(entry));
+        }
+    } else {
+        PCIDLIST_ABSOLUTE parent = nullptr;
+        if (part == kPartRootChevron) {
+            SHGetFolderLocation(nullptr, CSIDL_DESKTOP, nullptr, 0, root.Put());
+            parent = root.Get();
+            if (!pane->crumbList.empty()) {
+                highlight = pane->crumbList[0].pidl.Get();
+            }
+        } else {
+            int index = part / 2;
+            parent = pane->crumbList[index].pidl.Get();
+            if (index + 1 < static_cast<int>(pane->crumbList.size())) {
+                highlight = pane->crumbList[index + 1].pidl.Get();
+            }
+        }
+        if (!parent) {
+            return;
+        }
+        HCURSOR oldCursor = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+        folders = ListSubfolders(parent);
+        SetCursor(oldCursor);
+
+        if (part == kPartRootChevron) {
+            // Favorites first, then the top-level places.
+            std::vector<MenuFolder> favorites;
+            for (const Favorite& favorite : g_favorites) {
+                if (favorite.pidl) {
+                    MenuFolder entry;
+                    entry.pidl = ClonePidl(favorite.pidl.Get());
+                    entry.name = favorite.name;
+                    entry.icon = favorite.icon;
+                    favorites.push_back(std::move(entry));
+                }
+            }
+            favoritesInMenu = favorites.size();
+            if (favoritesInMenu > 0 && !folders.empty()) {
+                for (MenuFolder& entry : folders) {
+                    favorites.push_back(std::move(entry));
+                }
+                folders = std::move(favorites);
+            } else {
+                favoritesInMenu = 0;
+            }
+        }
+    }
+
+    // Keep the clicked part highlighted while its menu is open.
+    pane->hotPart = part;
+    InvalidateRect(pane->crumbs, nullptr, FALSE);
+    UpdateWindow(pane->crumbs);
+    int choice = ShowFolderListMenu(
+        folders, highlight,
+        ClientToScreenRect(pane->crumbs, CrumbPartRect(pane, part)),
+        favoritesInMenu);
+    pane->hotPart = kPartNone;
+    InvalidateRect(pane->crumbs, nullptr, FALSE);
+
+    if (choice >= 0) {
+        Navigate(pane, folders[choice].pidl.Get());
+        FocusView(pane);
+    }
+}
+
+LRESULT CALLBACK CrumbWndProc(HWND hWnd,
+                              UINT uMsg,
+                              WPARAM wParam,
+                              LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* pane =
+        reinterpret_cast<Pane*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!pane) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+
+    switch (uMsg) {
+        case WM_SIZE:
+            LayoutCrumbs(pane);
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            PaintCrumbs(pane, dc);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            int part = CrumbHitTest(
+                pane, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (part != pane->hotPart) {
+                pane->hotPart = part;
+                InvalidateRect(hWnd, nullptr, FALSE);
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hWnd, 0};
+                TrackMouseEvent(&tme);
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            pane->hotPart = kPartNone;
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            SetActivePane(pane->index);
+            int part = CrumbHitTest(
+                pane, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (part == kPartNone) {
+                BeginPathEdit(pane);
+            } else {
+                OnCrumbClick(pane, part);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void BeginPathEdit(Pane* pane) {
+    SetActivePane(pane->index);
+    pane->editingPath = true;
+    ResetPathText(pane);
+    ShowWindow(pane->crumbs, SW_HIDE);
+    ShowWindow(pane->path, SW_SHOW);
+    SetFocus(pane->path);
+    SendMessageW(pane->path, EM_SETSEL, 0, -1);
+}
+
+void EndPathEdit(Pane* pane) {
+    if (!pane->editingPath) {
+        return;
+    }
+    pane->editingPath = false;
+    ShowWindow(pane->path, SW_HIDE);
+    ShowWindow(pane->crumbs, SW_SHOW);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Search box: typing filters the current folder by name; Enter searches it
+// and its subfolders with Windows Search.
+
+// Hides items whose names don't contain the filter text. Windows may call it
+// from a background thread while the folder is read, hence the lock.
+class NameFilter : public IFolderFilter {
+   public:
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IFolderFilter) {
+            *ppv = static_cast<IFolderFilter*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override {
+        return InterlockedIncrement(&refs_);
+    }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG refs = InterlockedDecrement(&refs_);
+        if (refs == 0) {
+            delete this;
+        }
+        return refs;
+    }
+
+    IFACEMETHODIMP ShouldShow(IShellFolder* folder,
+                              PCIDLIST_ABSOLUTE,
+                              PCUITEMID_CHILD item) override {
+        std::wstring text;
+        AcquireSRWLockShared(&lock_);
+        text = text_;
+        ReleaseSRWLockShared(&lock_);
+        if (text.empty() || !folder) {
+            return S_OK;
+        }
+        STRRET name;
+        WCHAR buffer[1024];
+        if (FAILED(folder->GetDisplayNameOf(item, SHGDN_INFOLDER | SHGDN_NORMAL,
+                                            &name)) ||
+            FAILED(StrRetToBufW(&name, item, buffer, ARRAYSIZE(buffer)))) {
+            return S_OK;
+        }
+        return StrStrIW(buffer, text.c_str()) ? S_OK : S_FALSE;
+    }
+
+    IFACEMETHODIMP GetEnumFlags(IShellFolder*,
+                                PCIDLIST_ABSOLUTE,
+                                HWND*,
+                                DWORD*) override {
+        return S_OK;
+    }
+
+    void SetText(const std::wstring& text) {
+        AcquireSRWLockExclusive(&lock_);
+        text_ = text;
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+   private:
+    virtual ~NameFilter() = default;
+
+    LONG refs_ = 1;
+    SRWLOCK lock_ = SRWLOCK_INIT;
+    std::wstring text_;
+};
+
+std::wstring GetWindowString(HWND hWnd) {
+    int length = GetWindowTextLengthW(hWnd);
+    std::wstring text(length, L'\0');
+    if (length > 0) {
+        GetWindowTextW(hWnd, text.data(), length + 1);
+    }
+    return text;
+}
+
+std::wstring Trimmed(std::wstring text) {
+    size_t start = text.find_first_not_of(L" \t");
+    size_t end = text.find_last_not_of(L" \t");
+    return start == std::wstring::npos ? L"" : text.substr(start, end - start + 1);
+}
+
+void SetSearchTextSilently(Pane* pane, PCWSTR text) {
+    pane->suppressSearchChange = true;
+    SetWindowTextW(pane->search, text);
+    pane->suppressSearchChange = false;
+}
+
+void UpdateSearchCue(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+    std::wstring cue;
+    if (pane->inSearchResults) {
+        cue = L"Search again";
+    } else {
+        cue = std::wstring(pane->filter ? L"Filter in " : L"Search in ") +
+              PidlName(pidl, SIGDN_NORMALDISPLAY);
+    }
+    SendMessageW(pane->search, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(cue.c_str()));
+}
+
+void ApplyFilter(Pane* pane) {
+    if (!pane->filter) {
+        return;  // Filtering isn't available; Enter still searches.
+    }
+    std::wstring text = Trimmed(GetWindowString(pane->search));
+    bool active = !text.empty();
+    if (!active && !pane->filterActive) {
+        return;
+    }
+    pane->filter->SetText(text);
+    pane->filterActive = active;
+    Refresh(pane);
+    pane->lastSelectedCount = -1;
+    UpdateStatus(pane);
+}
+
+void OnPaneNavigationPending(Pane* pane) {
+    if (pane->expectSearchResults) {
+        return;
+    }
+    // Moving to another folder clears the filter, as in File Explorer.
+    KillTimer(pane->hwnd, kFilterTimer);
+    if (pane->filter && pane->filterActive) {
+        pane->filter->SetText(L"");
+        pane->filterActive = false;
+    }
+    if (GetWindowTextLengthW(pane->search) > 0) {
+        SetSearchTextSilently(pane, L"");
+    }
+}
+
+std::wstring UrlEncode(const std::wstring& text) {
+    int length = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
+                                     static_cast<int>(text.size()), nullptr, 0,
+                                     nullptr, nullptr);
+    std::string utf8(length, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                        utf8.data(), length, nullptr, nullptr);
+    std::wstring result;
+    for (unsigned char c : utf8) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+            c == '~') {
+            result += static_cast<WCHAR>(c);
+        } else {
+            WCHAR escaped[4];
+            swprintf(escaped, ARRAYSIZE(escaped), L"%%%02X", c);
+            result += escaped;
+        }
+    }
+    return result;
+}
+
+// Searches the folder and its subfolders with Windows Search; the results
+// show in the pane like a folder.
+void SearchSubfolders(Pane* pane) {
+    std::wstring query = Trimmed(GetWindowString(pane->search));
+    if (query.empty()) {
+        return;
+    }
+
+    Pidl origin = (pane->inSearchResults && pane->searchOrigin)
+                      ? ClonePidl(pane->searchOrigin.Get())
+                      : GetPaneFolder(pane);
+    if (!origin) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    std::wstring location = PidlName(origin.Get(), SIGDN_DESKTOPABSOLUTEPARSING);
+    std::wstring name = PidlName(origin.Get(), SIGDN_NORMALDISPLAY);
+    std::wstring url = L"search-ms:displayname=" +
+                       UrlEncode(L"Search results in " + name) +
+                       L"&query=" + UrlEncode(query) +
+                       L"&crumb=location:" + UrlEncode(location);
+
+    Pidl results;
+    if (FAILED(SHParseDisplayName(url.c_str(), nullptr, results.Put(), 0,
+                                  nullptr))) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+
+    KillTimer(pane->hwnd, kFilterTimer);
+    if (pane->filter && pane->filterActive) {
+        pane->filter->SetText(L"");
+        pane->filterActive = false;
+    }
+    pane->searchOrigin = std::move(origin);
+    pane->expectSearchResults = true;
+    Navigate(pane, results.Get());
+    FocusView(pane);
+}
+
+// Esc in the search box: clear it, and leave search results.
+void ClearSearch(Pane* pane) {
+    KillTimer(pane->hwnd, kFilterTimer);
+    if (GetWindowTextLengthW(pane->search) > 0) {
+        SetSearchTextSilently(pane, L"");
+        if (pane->filter && pane->filterActive) {
+            pane->filter->SetText(L"");
+            pane->filterActive = false;
+            Refresh(pane);
+        }
+    }
+    if (pane->inSearchResults && pane->searchOrigin) {
+        Pidl origin = ClonePidl(pane->searchOrigin.Get());
+        Navigate(pane, origin.Get());
+    }
+    FocusView(pane);
+}
+
+void FocusSearchBox(Pane* pane) {
+    SetActivePane(pane->index);
+    SetFocus(pane->search);
+    SendMessageW(pane->search, EM_SETSEL, 0, -1);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Status bar: "5 items · 1 selected (1.2 MB) · 324 GB free"
+
+std::wstring FormatBytes(ULONGLONG bytes) {
+    WCHAR buffer[64];
+    StrFormatByteSizeW(static_cast<LONGLONG>(bytes), buffer, ARRAYSIZE(buffer));
+    return buffer;
+}
+
+void UpdateStatus(Pane* pane) {
+    ComPtr<IFolderView2> folderView;
+    if (!pane->browser ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put())))) {
+        return;
+    }
+
+    int itemCount = 0;
+    int selectedCount = 0;
+    folderView->ItemCount(SVGIO_ALLVIEW, &itemCount);
+    folderView->ItemCount(SVGIO_SELECTION, &selectedCount);
+
+    ULONGLONG now = GetTickCount64();
+    if (selectedCount != pane->lastSelectedCount ||
+        now - pane->lastSizeCheckAt > 4000) {
+        pane->lastSelectedCount = selectedCount;
+        pane->lastSizeCheckAt = now;
+        pane->selectedSizeText.clear();
+
+        ComPtr<IShellItemArray> selection;
+        DWORD count = 0;
+        if (selectedCount > 0 && selectedCount <= 2000 &&
+            SUCCEEDED(folderView->GetSelection(FALSE, selection.Put())) &&
+            selection && SUCCEEDED(selection->GetCount(&count))) {
+            // PKEY_Size
+            const PROPERTYKEY sizeKey = {
+                {0xB725F130, 0x47EF, 0x101A,
+                 {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}},
+                12};
+            ULONGLONG total = 0;
+            bool anyFiles = false;
+            for (DWORD i = 0; i < count; i++) {
+                ComPtr<IShellItem> item;
+                ComPtr<IShellItem2> item2;
+                SFGAOF attributes = 0;
+                ULONGLONG size = 0;
+                if (FAILED(selection->GetItemAt(i, item.Put())) ||
+                    FAILED(item->GetAttributes(SFGAO_FOLDER | SFGAO_STREAM,
+                                               &attributes))) {
+                    continue;
+                }
+                if ((attributes & SFGAO_FOLDER) &&
+                    !(attributes & SFGAO_STREAM)) {
+                    continue;  // Folder sizes would need a slow scan.
+                }
+                if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(item2.Put()))) &&
+                    SUCCEEDED(item2->GetUInt64(sizeKey, &size))) {
+                    total += size;
+                    anyFiles = true;
+                }
+            }
+            if (anyFiles) {
+                pane->selectedSizeText = FormatBytes(total);
+            }
+        }
+    }
+
+    // Free space changes slowly and can be slow to ask a network drive for.
+    if (pane->freeSpaceCheckedAt == 0 || now - pane->freeSpaceCheckedAt > 10000) {
+        pane->freeSpaceCheckedAt = now;
+        pane->freeSpaceText.clear();
+        Pidl folder = pane->inSearchResults && pane->searchOrigin
+                          ? ClonePidl(pane->searchOrigin.Get())
+                          : GetPaneFolder(pane);
+        std::wstring path = PidlName(folder.Get(), SIGDN_FILESYSPATH);
+        ULARGE_INTEGER freeBytes = {};
+        if (!path.empty() &&
+            GetDiskFreeSpaceExW(path.c_str(), &freeBytes, nullptr, nullptr)) {
+            pane->freeSpaceText = FormatBytes(freeBytes.QuadPart) + L" free";
+        }
+    }
+
+    const std::wstring separator = L"   \u00B7   ";
+    std::wstring text = std::to_wstring(itemCount) +
+                        (itemCount == 1 ? L" item" : L" items");
+    if (pane->filterActive) {
+        text += L" match the filter";
+    }
+    if (selectedCount > 0) {
+        text += separator + std::to_wstring(selectedCount) + L" selected";
+        if (!pane->selectedSizeText.empty()) {
+            text += L" (" + pane->selectedSizeText + L")";
+        }
+    }
+    if (!pane->freeSpaceText.empty()) {
+        text += separator + pane->freeSpaceText;
+    }
+
+    if (text != pane->statusText) {
+        pane->statusText = text;
+        InvalidateRect(pane->hwnd, &pane->statusRect, FALSE);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Favorites: a bar of pinned folders under the toolbar, a star button in each
+// pane, and the top of the path bar's first menu. Saved in the [Favorites]
+// section of DualPane.ini.
+
+constexpr size_t kMaxFavorites = 100;
+
+struct FavoritesBarState {
+    int hot = -1;
+    int pressed = -1;
+    bool pressedOtherPane = false;
+    POINT pressPoint = {};
+    bool dragging = false;
+    int dropIndex = -1;    // Where a dragged favorite (or folder) would go
+    int visibleCount = 0;  // The rest are under the >> button
+    RECT overflowRect = {};
+    int tooltipCount = 0;
+} g_bar;
+
+Pidl ParseFavoritePath(const std::wstring& path) {
+    Pidl pidl;
+    if (!path.empty() &&
+        FAILED(SHParseDisplayName(path.c_str(), nullptr, pidl.Put(), 0,
+                                  nullptr))) {
+        return Pidl();
+    }
+    return pidl;
+}
+
+void ResolveFavorite(Favorite& favorite) {
+    favorite.pidl = ParseFavoritePath(favorite.path);
+    if (favorite.pidl) {
+        std::wstring name = PidlName(favorite.pidl.Get(), SIGDN_NORMALDISPLAY);
+        if (!name.empty()) {
+            favorite.name = name;
+        }
+        favorite.icon = IconIndexForPidl(favorite.pidl.Get());
+    }
+    if (favorite.name.empty()) {
+        favorite.name = PathFindFileNameW(favorite.path.c_str());
+    }
+}
+
+void LoadFavorites() {
+    g_favorites.clear();
+    int count = GetPrivateProfileIntW(L"Favorites", L"Count", 0,
+                                      g.iniPath.c_str());
+    for (int i = 1; i <= count && g_favorites.size() < kMaxFavorites; i++) {
+        WCHAR key[32];
+        WCHAR buffer[4096] = {};
+        Favorite favorite;
+        swprintf(key, ARRAYSIZE(key), L"Folder%d", i);
+        GetPrivateProfileStringW(L"Favorites", key, L"", buffer,
+                                 ARRAYSIZE(buffer), g.iniPath.c_str());
+        favorite.path = buffer;
+        if (favorite.path.empty()) {
+            continue;
+        }
+        swprintf(key, ARRAYSIZE(key), L"Name%d", i);
+        buffer[0] = 0;
+        GetPrivateProfileStringW(L"Favorites", key, L"", buffer,
+                                 ARRAYSIZE(buffer), g.iniPath.c_str());
+        favorite.name = buffer;
+        ResolveFavorite(favorite);
+        g_favorites.push_back(std::move(favorite));
+    }
+}
+
+void SaveFavorites() {
+    if (g.iniPath.empty() || !EnsureUnicodeIni(g.iniPath)) {
+        return;
+    }
+    WritePrivateProfileStringW(L"Favorites", nullptr, nullptr,
+                               g.iniPath.c_str());
+    WritePrivateProfileStringW(
+        L"Favorites", L"Count",
+        std::to_wstring(g_favorites.size()).c_str(), g.iniPath.c_str());
+    for (size_t i = 0; i < g_favorites.size(); i++) {
+        WCHAR key[32];
+        swprintf(key, ARRAYSIZE(key), L"Folder%zu", i + 1);
+        WritePrivateProfileStringW(L"Favorites", key,
+                                   g_favorites[i].path.c_str(),
+                                   g.iniPath.c_str());
+        // The name is kept for when the folder can't be found.
+        swprintf(key, ARRAYSIZE(key), L"Name%zu", i + 1);
+        WritePrivateProfileStringW(L"Favorites", key,
+                                   g_favorites[i].name.c_str(),
+                                   g.iniPath.c_str());
+    }
+}
+
+int FindFavorite(PCIDLIST_ABSOLUTE pidl) {
+    if (!pidl) {
+        return -1;
+    }
+    std::wstring path = PidlName(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+    for (size_t i = 0; i < g_favorites.size(); i++) {
+        if ((g_favorites[i].pidl && ILIsEqual(g_favorites[i].pidl.Get(), pidl)) ||
+            (!path.empty() &&
+             _wcsicmp(g_favorites[i].path.c_str(), path.c_str()) == 0)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void LayoutFavoritesBar();
+
+void OnFavoritesChanged() {
+    SaveFavorites();
+    LayoutFavoritesBar();
+    InvalidateRect(g.favoritesBar, nullptr, FALSE);
+    for (Pane* pane : g.panes) {
+        if (pane) {
+            UpdateFavoriteButton(pane);
+        }
+    }
+}
+
+bool CanBeFavorite(PCIDLIST_ABSOLUTE pidl) {
+    // Search results and similar views can't be saved as a folder.
+    std::wstring path = PidlName(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+    return !path.empty() && _wcsnicmp(path.c_str(), L"search-ms:", 10) != 0;
+}
+
+// Adds a folder at the given position (or the end), unless it's already
+// there.
+bool AddFavorite(PCIDLIST_ABSOLUTE pidl, int position = -1) {
+    if (!pidl || !CanBeFavorite(pidl) || FindFavorite(pidl) >= 0 ||
+        g_favorites.size() >= kMaxFavorites) {
+        return false;
+    }
+    Favorite favorite;
+    favorite.path = PidlName(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+    ResolveFavorite(favorite);
+    if (!favorite.pidl) {
+        favorite.pidl = ClonePidl(pidl);
+    }
+    if (position < 0 || position > static_cast<int>(g_favorites.size())) {
+        position = static_cast<int>(g_favorites.size());
+    }
+    g_favorites.insert(g_favorites.begin() + position, std::move(favorite));
+    return true;
+}
+
+void ToggleFavorite(Pane* pane) {
+    Pidl folder = GetPaneFolder(pane);
+    if (!folder || !CanBeFavorite(folder.Get())) {
+        MessageBeep(MB_ICONINFORMATION);
+        return;
+    }
+    int index = FindFavorite(folder.Get());
+    if (index >= 0) {
+        g_favorites.erase(g_favorites.begin() + index);
+    } else if (!AddFavorite(folder.Get())) {
+        MessageBeep(MB_ICONINFORMATION);
+        return;
+    }
+    if (!g.showFavoritesBar && index < 0) {
+        // Show the bar so the new favorite can be seen.
+        g.showFavoritesBar = true;
+        ShowWindow(g.favoritesBar, SW_SHOW);
+        LayoutMain();
+        SaveSettings();
+    }
+    OnFavoritesChanged();
+}
+
+void UpdateFavoriteButton(Pane* pane) {
+    if (!pane->star) {
+        return;
+    }
+    Pidl folder = GetPaneFolder(pane);
+    bool isFavorite = folder && FindFavorite(folder.Get()) >= 0;
+    SetPropW(pane->star, L"glyph",
+             reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(
+                 isFavorite ? kGlyphStarFilled : kGlyphStar)));
+    if (isFavorite) {
+        SetPropW(pane->star, L"accent", reinterpret_cast<HANDLE>(1));
+    } else {
+        RemovePropW(pane->star, L"accent");
+    }
+    EnableWindow(pane->star, folder && CanBeFavorite(folder.Get()));
+
+    TTTOOLINFOW ti = {};
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = pane->hwnd;
+    ti.uId = reinterpret_cast<UINT_PTR>(pane->star);
+    ti.lpszText = const_cast<PWSTR>(isFavorite
+                                        ? L"Remove from favorites (Ctrl+D)"
+                                        : L"Add to favorites (Ctrl+D)");
+    SendMessageW(g.tooltip, TTM_UPDATETIPTEXTW, 0,
+                 reinterpret_cast<LPARAM>(&ti));
+    InvalidateRect(pane->star, nullptr, FALSE);
+}
+
+// Opens a favorite in a pane. A folder that couldn't be found before (an
+// unplugged drive, say) is looked for again first.
+void OpenFavorite(int index, Pane* pane) {
+    if (index < 0 || index >= static_cast<int>(g_favorites.size())) {
+        return;
+    }
+    Favorite& favorite = g_favorites[index];
+    if (!favorite.pidl) {
+        ResolveFavorite(favorite);
+        InvalidateRect(g.favoritesBar, nullptr, FALSE);
+    }
+    if (!favorite.pidl) {
+        std::wstring message = L"\"" + favorite.name +
+                               L"\" can't be found right now:\n" +
+                               favorite.path +
+                               L"\n\nIf it's on a drive that isn't connected, "
+                               L"connect it and try again.";
+        MessageBoxW(g.main, message.c_str(), kAppName, MB_ICONINFORMATION);
+        return;
+    }
+    SetActivePane(pane->index);
+    Navigate(pane, favorite.pidl.Get());
+    FocusView(pane);
+}
+
+int FavoriteChipWidth(HDC dc, const Favorite& favorite) {
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, favorite.name.c_str(),
+                          static_cast<int>(favorite.name.size()), &size);
+    int text = std::min(static_cast<int>(size.cx), S(200));
+    return S(8) + g.iconSize + S(6) + text + S(10);
+}
+
+void LayoutFavoritesBar() {
+    if (!g.favoritesBar) {
+        return;
+    }
+    RECT rc;
+    GetClientRect(g.favoritesBar, &rc);
+    int chipHeight = S(28);
+    int top = (rc.bottom - chipHeight) / 2;
+    int overflowWidth = S(32);
+
+    HDC dc = GetDC(g.favoritesBar);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    std::vector<int> widths;
+    int total = 0;
+    for (const Favorite& favorite : g_favorites) {
+        widths.push_back(FavoriteChipWidth(dc, favorite));
+        total += widths.back() + S(4);
+    }
+    SelectObject(dc, oldFont);
+    ReleaseDC(g.favoritesBar, dc);
+
+    int available = rc.right - S(8);
+    int limit = total > available ? available - overflowWidth : available;
+    int x = S(8);
+    g_bar.visibleCount = 0;
+    for (size_t i = 0; i < g_favorites.size(); i++) {
+        if (x + widths[i] > limit) {
+            for (size_t j = i; j < g_favorites.size(); j++) {
+                g_favorites[j].rect = {};
+            }
+            break;
+        }
+        g_favorites[i].rect = {x, top, x + widths[i], top + chipHeight};
+        x += widths[i] + S(4);
+        g_bar.visibleCount++;
+    }
+    g_bar.overflowRect = {};
+    if (g_bar.visibleCount < static_cast<int>(g_favorites.size())) {
+        g_bar.overflowRect = {rc.right - S(4) - overflowWidth, top,
+                              rc.right - S(4), top + chipHeight};
+    }
+
+    // One tooltip for each visible favorite, showing where it is.
+    for (int i = 0; i < g_bar.tooltipCount; i++) {
+        TTTOOLINFOW ti = {};
+        ti.cbSize = sizeof(ti);
+        ti.hwnd = g.favoritesBar;
+        ti.uId = static_cast<UINT_PTR>(i + 1);
+        SendMessageW(g.tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+    g_bar.tooltipCount = g_bar.visibleCount;
+    for (int i = 0; i < g_bar.visibleCount; i++) {
+        const Favorite& favorite = g_favorites[i];
+        std::wstring tip =
+            favorite.pidl
+                ? PidlName(favorite.pidl.Get(), SIGDN_DESKTOPABSOLUTEEDITING)
+                : favorite.path + L" (not found)";
+        TTTOOLINFOW ti = {};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = g.favoritesBar;
+        ti.uId = static_cast<UINT_PTR>(i + 1);
+        ti.rect = favorite.rect;
+        ti.lpszText = const_cast<PWSTR>(tip.c_str());
+        SendMessageW(g.tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+}
+
+void FillRoundRect(HDC dc, RECT rc, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, rc.left, rc.top, rc.right + 1, rc.bottom + 1, S(8), S(8));
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(brush);
+}
+
+// The x position of the gap before favorite `index` (or after the last).
+int FavoriteGapX(int index) {
+    if (g_bar.visibleCount == 0) {
+        return S(6);
+    }
+    if (index < g_bar.visibleCount) {
+        return g_favorites[index].rect.left - S(2);
+    }
+    return g_favorites[g_bar.visibleCount - 1].rect.right + S(2);
+}
+
+int FavoriteDropIndexAt(int x) {
+    for (int i = 0; i < g_bar.visibleCount; i++) {
+        const RECT& rc = g_favorites[i].rect;
+        if (x < (rc.left + rc.right) / 2) {
+            return i;
+        }
+    }
+    return g_bar.visibleCount;
+}
+
+int FavoriteAt(POINT pt) {
+    for (int i = 0; i < g_bar.visibleCount; i++) {
+        if (PtInRect(&g_favorites[i].rect, pt)) {
+            return i;
+        }
+    }
+    if (PtInRect(&g_bar.overflowRect, pt)) {
+        return -2;
+    }
+    return -1;
+}
+
+void PaintFavoritesBar(HDC dc) {
+    RECT rc;
+    GetClientRect(g.favoritesBar, &rc);
+    FillRect(dc, &rc, g.barBrush);
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+
+    if (g_favorites.empty()) {
+        RECT hint = rc;
+        hint.left += S(14);
+        SetTextColor(dc, g.colors.subtle);
+        PCWSTR text =
+            L"No favorites yet. Click the star in a pane (Ctrl+D), or drag a "
+            L"folder here.";
+        DrawTextW(dc, text, -1, &hint,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+    }
+
+    for (int i = 0; i < g_bar.visibleCount; i++) {
+        const Favorite& favorite = g_favorites[i];
+        RECT chip = favorite.rect;
+        if (i == g_bar.hot || (i == g_bar.pressed && g_bar.dragging)) {
+            FillRoundRect(dc, chip,
+                          i == g_bar.pressed ? g.colors.pressed
+                                             : g.colors.hover);
+        }
+        int x = chip.left + S(8);
+        int height = chip.bottom - chip.top;
+        if (g.smallImages && favorite.icon >= 0) {
+            ImageList_Draw(g.smallImages, favorite.icon, dc, x,
+                           chip.top + (height - g.iconSize) / 2,
+                           favorite.pidl ? ILD_TRANSPARENT : ILD_BLEND50);
+        }
+        RECT text = {x + g.iconSize + S(6), chip.top, chip.right - S(10),
+                     chip.bottom};
+        SetTextColor(dc, favorite.pidl ? g.colors.text : g.colors.subtle);
+        DrawTextW(dc, favorite.name.c_str(),
+                  static_cast<int>(favorite.name.size()), &text,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+    }
+
+    if (!IsRectEmpty(&g_bar.overflowRect)) {
+        if (g_bar.hot == -2) {
+            FillRoundRect(dc, g_bar.overflowRect, g.colors.hover);
+        }
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, L"\u00BB", 1, &g_bar.overflowRect,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    if (g_bar.dropIndex >= 0) {
+        // Where the favorite (or the dragged folder) will go.
+        int x = FavoriteGapX(g_bar.dropIndex);
+        RECT marker = {x - std::max(1, S(1)), S(6), x + std::max(1, S(1)),
+                       rc.bottom - S(6)};
+        HBRUSH accent = CreateSolidBrush(g.colors.accent);
+        FillRect(dc, &marker, accent);
+        DeleteObject(accent);
+    }
+    SelectObject(dc, oldFont);
+}
+
+void ShowFavoritesOverflow() {
+    std::vector<MenuFolder> folders;
+    std::vector<int> indexes;
+    for (size_t i = g_bar.visibleCount; i < g_favorites.size(); i++) {
+        MenuFolder entry;
+        entry.pidl = ClonePidl(g_favorites[i].pidl.Get());
+        entry.name = g_favorites[i].name;
+        entry.icon = g_favorites[i].icon;
+        folders.push_back(std::move(entry));
+        indexes.push_back(static_cast<int>(i));
+    }
+    int choice = ShowFolderListMenu(
+        folders, nullptr, ClientToScreenRect(g.favoritesBar, g_bar.overflowRect));
+    if (choice >= 0) {
+        OpenFavorite(indexes[choice], ActivePane());
+    }
+}
+
+void ShowFavoriteContextMenu(int index, POINT screenPoint) {
+    enum : UINT {
+        kOpen = 1,
+        kOpenLeft,
+        kOpenRight,
+        kMoveLeft,
+        kMoveRight,
+        kRemove,
+        kAddCurrent,
+        kHideBar,
+    };
+    HMENU menu = CreatePopupMenu();
+    if (index >= 0) {
+        AppendMenuW(menu, MF_STRING, kOpenLeft, L"Open in left pane");
+        AppendMenuW(menu, MF_STRING, kOpenRight, L"Open in right pane");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (index == 0 ? MF_GRAYED : 0), kMoveLeft,
+                    L"Move left");
+        AppendMenuW(menu,
+                    MF_STRING | (index + 1 == static_cast<int>(g_favorites.size())
+                                     ? MF_GRAYED
+                                     : 0),
+                    kMoveRight, L"Move right");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kRemove, L"Remove from favorites");
+    } else {
+        Pidl folder = GetPaneFolder(ActivePane());
+        bool canAdd = folder && CanBeFavorite(folder.Get()) &&
+                      FindFavorite(folder.Get()) < 0;
+        std::wstring add = L"Add \"" +
+                           PidlName(folder.Get(), SIGDN_NORMALDISPLAY) +
+                           L"\"\tCtrl+D";
+        AppendMenuW(menu, MF_STRING | (canAdd ? 0 : MF_GRAYED), kAddCurrent,
+                    add.c_str());
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kHideBar, L"Hide favorites bar");
+    }
+    UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                    screenPoint.x, screenPoint.y, g.main,
+                                    nullptr);
+    DestroyMenu(menu);
+
+    switch (command) {
+        case kOpenLeft:
+        case kOpenRight:
+            OpenFavorite(index, g.panes[command == kOpenLeft ? 0 : 1]);
+            break;
+        case kMoveLeft:
+        case kMoveRight: {
+            int other = command == kMoveLeft ? index - 1 : index + 1;
+            std::swap(g_favorites[index], g_favorites[other]);
+            OnFavoritesChanged();
+            break;
+        }
+        case kRemove:
+            g_favorites.erase(g_favorites.begin() + index);
+            OnFavoritesChanged();
+            break;
+        case kAddCurrent:
+            ToggleFavorite(ActivePane());
+            break;
+        case kHideBar:
+            RunCommand(IDM_FAVORITES_BAR);
+            break;
+    }
+}
+
+// Accepts folders dragged from a pane (or File Explorer) to add them as
+// favorites. Nothing is copied or moved.
+class FavoritesDropTarget final : public IDropTarget {
+   public:
+    FavoritesDropTarget() {
+        CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(helper_.Put()));
+    }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG refs = --refs_;
+        if (refs == 0) {
+            delete this;
+        }
+        return refs;
+    }
+
+    IFACEMETHODIMP DragEnter(IDataObject* data,
+                             DWORD,
+                             POINTL pt,
+                             DWORD* effect) override {
+        folders_.clear();
+        ComPtr<IShellItemArray> items;
+        DWORD count = 0;
+        if (SUCCEEDED(SHCreateShellItemArrayFromDataObject(
+                data, IID_PPV_ARGS(items.Put()))) &&
+            SUCCEEDED(items->GetCount(&count))) {
+            for (DWORD i = 0; i < count; i++) {
+                ComPtr<IShellItem> item;
+                SFGAOF attributes = 0;
+                if (FAILED(items->GetItemAt(i, item.Put())) ||
+                    FAILED(item->GetAttributes(SFGAO_FOLDER | SFGAO_STREAM,
+                                               &attributes)) ||
+                    !(attributes & SFGAO_FOLDER) ||
+                    (attributes & SFGAO_STREAM)) {
+                    continue;
+                }
+                Pidl pidl;
+                if (SUCCEEDED(SHGetIDListFromObject(item.Get(), pidl.Put()))) {
+                    folders_.push_back(std::move(pidl));
+                }
+            }
+        }
+        if (helper_) {
+            POINT point = {pt.x, pt.y};
+            helper_->DragEnter(g.favoritesBar, data, &point, Effect(*effect));
+        }
+        return DragOver(0, pt, effect);
+    }
+
+    IFACEMETHODIMP DragOver(DWORD, POINTL pt, DWORD* effect) override {
+        *effect = Effect(*effect);
+        POINT point = {pt.x, pt.y};
+        if (helper_) {
+            helper_->DragOver(&point, *effect);
+        }
+        ScreenToClient(g.favoritesBar, &point);
+        int drop = *effect ? FavoriteDropIndexAt(point.x) : -1;
+        if (drop != g_bar.dropIndex) {
+            g_bar.dropIndex = drop;
+            InvalidateRect(g.favoritesBar, nullptr, FALSE);
+        }
+        return S_OK;
+    }
+
+    IFACEMETHODIMP DragLeave() override {
+        if (helper_) {
+            helper_->DragLeave();
+        }
+        EndDrag();
+        return S_OK;
+    }
+
+    IFACEMETHODIMP Drop(IDataObject* data,
+                        DWORD,
+                        POINTL pt,
+                        DWORD* effect) override {
+        *effect = Effect(*effect);
+        if (helper_) {
+            POINT point = {pt.x, pt.y};
+            helper_->Drop(data, &point, *effect);
+        }
+        int position = g_bar.dropIndex;
+        bool added = false;
+        for (Pidl& folder : folders_) {
+            if (AddFavorite(folder.Get(), position)) {
+                added = true;
+                if (position >= 0) {
+                    position++;
+                }
+            }
+        }
+        EndDrag();
+        if (added) {
+            OnFavoritesChanged();
+        }
+        return S_OK;
+    }
+
+   private:
+    // A link, never a move: dropping here mustn't change the folder.
+    DWORD Effect(DWORD allowed) const {
+        if (folders_.empty()) {
+            return DROPEFFECT_NONE;
+        }
+        if (allowed & DROPEFFECT_LINK) {
+            return DROPEFFECT_LINK;
+        }
+        return allowed & DROPEFFECT_COPY;
+    }
+
+    void EndDrag() {
+        folders_.clear();
+        g_bar.dropIndex = -1;
+        InvalidateRect(g.favoritesBar, nullptr, FALSE);
+    }
+
+    ULONG refs_ = 1;
+    ComPtr<IDropTargetHelper> helper_;
+    std::vector<Pidl> folders_;
+};
+
+LRESULT CALLBACK FavoritesWndProc(HWND hWnd,
+                                  UINT uMsg,
+                                  WPARAM wParam,
+                                  LPARAM lParam) {
+    switch (uMsg) {
+        case WM_CREATE: {
+            auto* target = new FavoritesDropTarget();
+            RegisterDragDrop(hWnd, target);
+            target->Release();
+            return 0;
+        }
+
+        case WM_DESTROY:
+            RevokeDragDrop(hWnd);
+            return 0;
+
+        case WM_SIZE:
+            LayoutFavoritesBar();
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            PaintFavoritesBar(dc);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (GetCapture() == hWnd && g_bar.pressed >= 0) {
+                // Dragging a favorite to a new place on the bar.
+                if (!g_bar.dragging &&
+                    (abs(pt.x - g_bar.pressPoint.x) >
+                         GetSystemMetrics(SM_CXDRAG) ||
+                     abs(pt.y - g_bar.pressPoint.y) >
+                         GetSystemMetrics(SM_CYDRAG))) {
+                    g_bar.dragging = true;
+                }
+                if (g_bar.dragging) {
+                    int drop = FavoriteDropIndexAt(pt.x);
+                    if (drop != g_bar.dropIndex) {
+                        g_bar.dropIndex = drop;
+                        InvalidateRect(hWnd, nullptr, FALSE);
+                    }
+                }
+                return 0;
+            }
+            int hot = FavoriteAt(pt);
+            if (hot != g_bar.hot) {
+                g_bar.hot = hot;
+                InvalidateRect(hWnd, nullptr, FALSE);
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hWnd, 0};
+                TrackMouseEvent(&tme);
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            g_bar.hot = -1;
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+
+        case WM_LBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            int index = FavoriteAt(pt);
+            if (index == -2) {
+                ShowFavoritesOverflow();
+                return 0;
+            }
+            if (index >= 0) {
+                g_bar.pressed = index;
+                g_bar.pressPoint = pt;
+                g_bar.dragging = false;
+                g_bar.pressedOtherPane =
+                    uMsg == WM_MBUTTONDOWN || (wParam & MK_CONTROL);
+                SetCapture(hWnd);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP:
+        case WM_MBUTTONUP: {
+            if (GetCapture() != hWnd) {
+                return 0;
+            }
+            int pressed = g_bar.pressed;
+            bool dragging = g_bar.dragging;
+            int drop = g_bar.dropIndex;
+            bool otherPane = g_bar.pressedOtherPane;
+            ReleaseCapture();  // Resets the state (WM_CAPTURECHANGED)
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (pressed < 0) {
+                return 0;
+            }
+            if (dragging) {
+                if (drop >= 0 && drop != pressed && drop != pressed + 1) {
+                    Favorite moving = std::move(g_favorites[pressed]);
+                    g_favorites.erase(g_favorites.begin() + pressed);
+                    if (drop > pressed) {
+                        drop--;
+                    }
+                    g_favorites.insert(g_favorites.begin() + drop,
+                                       std::move(moving));
+                    OnFavoritesChanged();
+                }
+            } else if (FavoriteAt(pt) == pressed) {
+                OpenFavorite(pressed, otherPane ? OtherPane() : ActivePane());
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED:
+            g_bar.pressed = -1;
+            g_bar.dragging = false;
+            g_bar.dropIndex = -1;
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+
+        case WM_RBUTTONUP: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            int index = FavoriteAt(pt);
+            ClientToScreen(hWnd, &pt);
+            ShowFavoriteContextMenu(index >= 0 ? index : -1, pt);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Sync: copies what's new or different from one pane's folder to the other's.
+// It only ever adds: nothing in the destination is replaced or deleted. A file
+// whose name is taken by a different file is copied with a number added, like
+// "Report (2).pdf".
+
+struct SyncItem {
+    enum Kind { NewFile, NewFolder, KeepBoth } kind = NewFile;
+    std::wstring relativePath;  // From the source folder, e.g. "2026\a.jpg"
+    std::wstring newName;       // For KeepBoth (and a folder whose name is taken)
+    ULONGLONG size = 0;
+    ULONGLONG modified = 0;     // FILETIME
+    int fileCount = 0;          // For NewFolder
+};
+
+struct SyncJob {
+    std::wstring source;
+    std::wstring destination;
+    bool subfolders = true;
+
+    std::atomic<bool> cancel{false};
+    std::atomic<int> checked{0};
+
+    // Filled by the scan thread; read once it's done.
+    std::vector<SyncItem> items;
+    int sameCount = 0;
+    int unreadable = 0;
+};
+
+struct DirEntry {
+    std::wstring name;
+    bool isFolder = false;
+    ULONGLONG size = 0;
+    ULONGLONG modified = 0;
+};
+
+ULONGLONG FileTimeValue(const FILETIME& time) {
+    return (static_cast<ULONGLONG>(time.dwHighDateTime) << 32) |
+           time.dwLowDateTime;
+}
+
+std::wstring LowerCase(std::wstring text) {
+    CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
+
+bool SkipInSync(const WIN32_FIND_DATAW& data) {
+    PCWSTR name = data.cFileName;
+    if (wcscmp(name, L".") == 0 || wcscmp(name, L"..") == 0) {
+        return true;
+    }
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) {
+        return true;
+    }
+    // Windows' own folder settings and thumbnail caches.
+    return _wcsicmp(name, L"desktop.ini") == 0 ||
+           _wcsicmp(name, L"Thumbs.db") == 0;
+}
+
+// Lists a folder. Returns false if it can't be read.
+bool ListFolder(const std::wstring& folder,
+                std::vector<DirEntry>& entries) {
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileExW((folder + L"\\*").c_str(), FindExInfoBasic,
+                                   &data, FindExSearchNameMatch, nullptr,
+                                   FIND_FIRST_EX_LARGE_FETCH);
+    if (find == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    do {
+        if (SkipInSync(data)) {
+            continue;
+        }
+        DirEntry entry;
+        entry.name = data.cFileName;
+        entry.isFolder = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        // Links to other folders (junctions) are skipped, to avoid loops.
+        if (entry.isFolder &&
+            (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            continue;
+        }
+        entry.size = (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) |
+                     data.nFileSizeLow;
+        entry.modified = FileTimeValue(data.ftLastWriteTime);
+        entries.push_back(std::move(entry));
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    return true;
+}
+
+bool SameFile(const DirEntry& a, const DirEntry& b) {
+    // Some drives (FAT, many USB sticks) store times to 2 seconds.
+    ULONGLONG difference = a.modified > b.modified ? a.modified - b.modified
+                                                   : b.modified - a.modified;
+    return !a.isFolder && !b.isFolder && a.size == b.size &&
+           difference <= 20000000ULL;
+}
+
+void SplitName(const std::wstring& name,
+               bool isFolder,
+               std::wstring& base,
+               std::wstring& extension) {
+    base = name;
+    extension.clear();
+    if (!isFolder) {
+        PCWSTR dot = PathFindExtensionW(name.c_str());
+        if (*dot && dot != name.c_str()) {
+            extension = dot;
+            base = name.substr(0, dot - name.c_str());
+        }
+    }
+}
+
+// Counts the files and bytes in a folder that will be copied whole.
+void CountFolder(SyncJob& job,
+                 const std::wstring& folder,
+                 int& files,
+                 ULONGLONG& bytes) {
+    std::vector<DirEntry> entries;
+    if (job.cancel || !ListFolder(folder, entries)) {
+        return;
+    }
+    for (const DirEntry& entry : entries) {
+        if (entry.isFolder) {
+            CountFolder(job, folder + L"\\" + entry.name, files, bytes);
+        } else {
+            files++;
+            bytes += entry.size;
+            job.checked++;
+        }
+    }
+}
+
+void ScanForSync(SyncJob& job, const std::wstring& relative) {
+    if (job.cancel) {
+        return;
+    }
+    std::wstring sourceFolder =
+        relative.empty() ? job.source : job.source + L"\\" + relative;
+    std::wstring destinationFolder =
+        relative.empty() ? job.destination : job.destination + L"\\" + relative;
+
+    std::vector<DirEntry> sourceEntries;
+    std::vector<DirEntry> destinationEntries;
+    if (!ListFolder(sourceFolder, sourceEntries) ||
+        !ListFolder(destinationFolder, destinationEntries)) {
+        job.unreadable++;
+        return;
+    }
+    std::map<std::wstring, const DirEntry*> there;
+    for (const DirEntry& entry : destinationEntries) {
+        there[LowerCase(entry.name)] = &entry;
+    }
+    std::set<std::wstring> planned;  // Numbered names given out in this folder
+
+    std::sort(sourceEntries.begin(), sourceEntries.end(),
+              [](const DirEntry& a, const DirEntry& b) {
+                  if (a.isFolder != b.isFolder) {
+                      return a.isFolder;
+                  }
+                  return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+              });
+
+    for (const DirEntry& entry : sourceEntries) {
+        if (job.cancel) {
+            return;
+        }
+        std::wstring path =
+            relative.empty() ? entry.name : relative + L"\\" + entry.name;
+        if (entry.isFolder && !job.subfolders) {
+            continue;
+        }
+        // If the destination is inside the source, don't copy it into itself.
+        if (entry.isFolder &&
+            _wcsicmp((job.source + L"\\" + path).c_str(),
+                     job.destination.c_str()) == 0) {
+            continue;
+        }
+        if (!entry.isFolder) {
+            job.checked++;
+        }
+
+        auto match = there.find(LowerCase(entry.name));
+        if (entry.isFolder && match != there.end() && match->second->isFolder) {
+            ScanForSync(job, path);
+            continue;
+        }
+
+        SyncItem item;
+        item.relativePath = path;
+        item.size = entry.size;
+        item.modified = entry.modified;
+        if (entry.isFolder) {
+            item.kind = SyncItem::NewFolder;
+            ULONGLONG bytes = 0;
+            CountFolder(job, sourceFolder + L"\\" + entry.name, item.fileCount,
+                        bytes);
+            item.size = bytes;
+        }
+
+        if (match == there.end()) {
+            if (!entry.isFolder) {
+                item.kind = SyncItem::NewFile;
+            }
+            job.items.push_back(std::move(item));
+            continue;
+        }
+        if (SameFile(entry, *match->second)) {
+            job.sameCount++;
+            continue;
+        }
+
+        // The name is taken by something different. If an earlier sync
+        // already copied this file as "Name (n).ext", it's done; otherwise
+        // give it the next free number.
+        std::wstring base;
+        std::wstring extension;
+        SplitName(entry.name, entry.isFolder, base, extension);
+        bool alreadyThere = false;
+        std::wstring newName;
+        for (int n = 2; n < 10000; n++) {
+            std::wstring candidate =
+                base + L" (" + std::to_wstring(n) + L")" + extension;
+            std::wstring lower = LowerCase(candidate);
+            auto variant = there.find(lower);
+            if (variant != there.end()) {
+                if (SameFile(entry, *variant->second)) {
+                    alreadyThere = true;
+                    break;
+                }
+                continue;
+            }
+            if (planned.count(lower)) {
+                continue;
+            }
+            planned.insert(lower);
+            newName = candidate;
+            break;
+        }
+        if (alreadyThere) {
+            job.sameCount++;
+            continue;
+        }
+        if (newName.empty()) {
+            continue;
+        }
+        item.kind = entry.isFolder ? SyncItem::NewFolder : SyncItem::KeepBoth;
+        item.newName = newName;
+        job.items.push_back(std::move(item));
+    }
+}
+
+constexpr UINT kSyncScanDone = WM_APP + 1;
+constexpr UINT_PTR kSyncProgressTimer = 1;
+
+enum : int {
+    ID_SYNC_GO = 1,
+    ID_SYNC_CANCEL,
+    ID_SYNC_SUBFOLDERS,
+    ID_SYNC_REVERSE,
+};
+
+struct SyncDialog {
+    HWND window = nullptr;
+    HWND list = nullptr;
+    HWND go = nullptr;
+    HWND cancelButton = nullptr;
+    HWND subfoldersButton = nullptr;
+    HWND reverseButton = nullptr;
+    HFONT boldFont = nullptr;
+
+    Pane* sourcePane = nullptr;
+    Pane* destinationPane = nullptr;
+    std::wstring source;
+    std::wstring destination;
+    bool subfolders = true;
+
+    std::shared_ptr<SyncJob> job;
+    UINT generation = 0;  // Which scan is current
+    bool scanning = false;
+    std::wstring status;
+    RECT fromRect = {};
+    RECT toRect = {};
+    RECT statusRect = {};
+    WCHAR text[1024] = {};
+
+    bool done = false;
+    bool sync = false;
+};
+
+std::wstring PaneLabel(Pane* pane) {
+    return pane->index == 0 ? L"Left pane" : L"Right pane";
+}
+
+std::wstring FormatFileTime(ULONGLONG value) {
+    FILETIME utc = {static_cast<DWORD>(value),
+                    static_cast<DWORD>(value >> 32)};
+    SYSTEMTIME universal;
+    SYSTEMTIME local;
+    if (!value || !FileTimeToSystemTime(&utc, &universal) ||
+        !SystemTimeToTzSpecificLocalTime(nullptr, &universal, &local)) {
+        return L"";
+    }
+    WCHAR date[64] = {};
+    WCHAR time[64] = {};
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &local, nullptr,
+                    date, ARRAYSIZE(date), nullptr);
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &local, nullptr,
+                    time, ARRAYSIZE(time));
+    return std::wstring(date) + L" " + time;
+}
+
+std::wstring CountText(int count, PCWSTR one, PCWSTR many) {
+    WCHAR number[32];
+    NUMBERFMTW format = {};
+    WCHAR decimal[] = L".";
+    WCHAR thousand[8] = L",";
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STHOUSAND, thousand,
+                    ARRAYSIZE(thousand));
+    format.Grouping = 3;
+    format.lpDecimalSep = decimal;
+    format.lpThousandSep = thousand;
+    std::wstring raw = std::to_wstring(count);
+    if (!GetNumberFormatEx(LOCALE_NAME_USER_DEFAULT, 0, raw.c_str(), &format,
+                           number, ARRAYSIZE(number))) {
+        wcscpy_s(number, raw.c_str());
+    }
+    return std::wstring(number) + L" " + (count == 1 ? one : many);
+}
+
+void StartSyncScan(SyncDialog* dialog) {
+    if (dialog->job) {
+        dialog->job->cancel = true;
+    }
+    auto job = std::make_shared<SyncJob>();
+    job->source = dialog->source;
+    job->destination = dialog->destination;
+    job->subfolders = dialog->subfolders;
+    dialog->job = job;
+    UINT generation = ++dialog->generation;
+    dialog->scanning = true;
+    dialog->status = L"Comparing the folders...";
+    ListView_SetItemCountEx(dialog->list, 0, 0);
+    EnableWindow(dialog->go, FALSE);
+    InvalidateRect(dialog->window, nullptr, FALSE);
+    SetTimer(dialog->window, kSyncProgressTimer, 200, nullptr);
+
+    HWND window = dialog->window;
+    std::thread([job, window, generation]() {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ScanForSync(*job, L"");
+        if (SUCCEEDED(hr)) {
+            CoUninitialize();
+        }
+        if (!job->cancel) {
+            PostMessageW(window, kSyncScanDone, generation, 0);
+        }
+    }).detach();
+}
+
+void OnSyncScanDone(SyncDialog* dialog) {
+    KillTimer(dialog->window, kSyncProgressTimer);
+    dialog->scanning = false;
+    SyncJob& job = *dialog->job;
+
+    int newFiles = 0;
+    int newFolders = 0;
+    int keepBoth = 0;
+    ULONGLONG bytes = 0;
+    std::wstring example;
+    for (const SyncItem& item : job.items) {
+        bytes += item.size;
+        if (item.kind == SyncItem::NewFolder) {
+            newFolders++;
+        } else if (item.kind == SyncItem::KeepBoth) {
+            keepBoth++;
+            if (example.empty()) {
+                example = item.newName;
+            }
+        } else {
+            newFiles++;
+        }
+    }
+
+    std::wstring status;
+    if (job.items.empty()) {
+        status = L"Everything is already there. Nothing needs to be copied.";
+        if (job.sameCount > 0) {
+            status += L" (" + CountText(job.sameCount, L"file", L"files") +
+                      L" checked.)";
+        }
+    } else {
+        std::vector<std::wstring> parts;
+        if (newFiles) {
+            parts.push_back(CountText(newFiles, L"new file", L"new files"));
+        }
+        if (newFolders) {
+            parts.push_back(CountText(newFolders, L"new folder", L"new folders"));
+        }
+        if (keepBoth) {
+            parts.push_back(CountText(keepBoth, L"changed file", L"changed files"));
+        }
+        for (size_t i = 0; i < parts.size(); i++) {
+            status += (i == 0 ? L"" : (i + 1 == parts.size() ? L" and " : L", ")) +
+                      parts[i];
+        }
+        status += L" will be copied (" + FormatBytes(bytes) + L").";
+        if (keepBoth) {
+            status += keepBoth == 1
+                          ? L" A file with the same name but different contents "
+                            L"is already there, so the copy gets a number: \"" +
+                                example + L"\"."
+                          : L" Files with the same name but different contents "
+                            L"are already there, so the copies get a number, "
+                            L"like \"" +
+                                example + L"\".";
+        }
+        if (job.sameCount) {
+            status += L" " +
+                      CountText(job.sameCount, L"file is", L"files are") +
+                      L" already the same and will be skipped.";
+        }
+    }
+    if (job.unreadable) {
+        status += L" " +
+                  CountText(job.unreadable, L"folder", L"folders") +
+                  L" couldn't be read and were skipped.";
+    }
+    status += L" Nothing in the destination is replaced or deleted.";
+    dialog->status = status;
+
+    ListView_SetItemCountEx(dialog->list, static_cast<int>(job.items.size()),
+                            0);
+    EnableWindow(dialog->go, !job.items.empty());
+    if (!job.items.empty()) {
+        SetFocus(dialog->go);
+    }
+    InvalidateRect(dialog->window, nullptr, FALSE);
+}
+
+void UpdateSyncHeader(SyncDialog* dialog) {
+    SetPropW(dialog->subfoldersButton, L"glyph",
+             reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(
+                 dialog->subfolders ? kGlyphCheckboxChecked : kGlyphCheckbox)));
+    InvalidateRect(dialog->subfoldersButton, nullptr, FALSE);
+    InvalidateRect(dialog->window, nullptr, FALSE);
+}
+
+void PaintSyncDialog(SyncDialog* dialog, HDC dc) {
+    RECT rc;
+    GetClientRect(dialog->window, &rc);
+    FillRect(dc, &rc, g.barBrush);
+    SetBkMode(dc, TRANSPARENT);
+
+    struct Line {
+        RECT rect;
+        PCWSTR label;
+        Pane* pane;
+        const std::wstring* path;
+    } lines[] = {{dialog->fromRect, L"Copy from", dialog->sourcePane,
+                  &dialog->source},
+                 {dialog->toRect, L"To", dialog->destinationPane,
+                  &dialog->destination}};
+    for (const Line& line : lines) {
+        RECT label = line.rect;
+        label.right = label.left + S(90);
+        SelectObject(dc, dialog->boldFont);
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, line.label, -1, &label,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT value = line.rect;
+        value.left = label.right;
+        SelectObject(dc, g.textFont);
+        std::wstring text = PaneLabel(line.pane) + L":  " + *line.path;
+        DrawTextW(dc, text.c_str(), -1, &value,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS |
+                      DT_NOPREFIX);
+    }
+
+    std::wstring status = dialog->status;
+    if (dialog->scanning && dialog->job) {
+        status = L"Comparing the folders... " +
+                 CountText(dialog->job->checked, L"file", L"files") +
+                 L" checked";
+    }
+    SelectObject(dc, g.textFont);
+    SetTextColor(dc, g.colors.text);
+    RECT statusRect = dialog->statusRect;
+    DrawTextW(dc, status.c_str(), -1, &statusRect,
+              DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+LRESULT CALLBACK SyncWndProc(HWND hWnd,
+                             UINT uMsg,
+                             WPARAM wParam,
+                             LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<SyncDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+            PaintSyncDialog(dialog, dc);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_TIMER:
+            if (wParam == kSyncProgressTimer) {
+                InvalidateRect(hWnd, &dialog->statusRect, FALSE);
+                return 0;
+            }
+            break;
+
+        case kSyncScanDone:
+            // Only the latest scan counts; an older one may finish late.
+            if (wParam == dialog->generation && dialog->scanning) {
+                OnSyncScanDone(dialog);
+            }
+            return 0;
+
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+
+        case WM_NOTIFY: {
+            auto* header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->hwndFrom == dialog->list &&
+                header->code == LVN_GETDISPINFOW && dialog->job &&
+                !dialog->scanning) {
+                auto* info = reinterpret_cast<NMLVDISPINFOW*>(lParam);
+                if (!(info->item.mask & LVIF_TEXT) || info->item.iItem < 0 ||
+                    info->item.iItem >=
+                        static_cast<int>(dialog->job->items.size())) {
+                    return 0;
+                }
+                const SyncItem& item = dialog->job->items[info->item.iItem];
+                std::wstring text;
+                switch (info->item.iSubItem) {
+                    case 0:
+                        if (item.kind == SyncItem::NewFolder) {
+                            text = L"New folder (" +
+                                   CountText(item.fileCount, L"file", L"files") +
+                                   L")";
+                            if (!item.newName.empty()) {
+                                text += L", as \"" + item.newName + L"\"";
+                            }
+                        } else if (item.kind == SyncItem::KeepBoth) {
+                            text = L"Changed: copy as \"" + item.newName + L"\"";
+                        } else {
+                            text = L"New";
+                        }
+                        break;
+                    case 1:
+                        text = item.relativePath;
+                        break;
+                    case 2:
+                        text = FormatBytes(item.size);
+                        break;
+                    case 3:
+                        text = item.kind == SyncItem::NewFolder
+                                   ? L""
+                                   : FormatFileTime(item.modified);
+                        break;
+                }
+                lstrcpynW(dialog->text, text.c_str(), ARRAYSIZE(dialog->text));
+                info->item.pszText = dialog->text;
+                return 0;
+            }
+            break;
+        }
+
+        case WM_COMMAND:
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            switch (LOWORD(wParam)) {
+                case ID_SYNC_GO:
+                    if (!dialog->scanning && dialog->job &&
+                        !dialog->job->items.empty()) {
+                        dialog->sync = true;
+                        dialog->done = true;
+                    }
+                    return 0;
+                case ID_SYNC_CANCEL:
+                    dialog->done = true;
+                    return 0;
+                case ID_SYNC_SUBFOLDERS:
+                    dialog->subfolders = !dialog->subfolders;
+                    UpdateSyncHeader(dialog);
+                    StartSyncScan(dialog);
+                    return 0;
+                case ID_SYNC_REVERSE:
+                    std::swap(dialog->source, dialog->destination);
+                    std::swap(dialog->sourcePane, dialog->destinationPane);
+                    UpdateSyncHeader(dialog);
+                    StartSyncScan(dialog);
+                    return 0;
+            }
+            break;
+
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void RunSync(const SyncDialog& dialog) {
+    ComPtr<IFileOperation> operation;
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(operation.Put())))) {
+        return;
+    }
+    operation->SetOwnerWindow(g.main);
+    operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR |
+                                 kFofxAddUndoRecord);
+
+    std::map<std::wstring, ComPtr<IShellItem>> folders;
+    bool any = false;
+    for (const SyncItem& item : dialog.job->items) {
+        std::wstring sourcePath = dialog.source + L"\\" + item.relativePath;
+        std::wstring parent = item.relativePath;
+        size_t slash = parent.find_last_of(L'\\');
+        parent = slash == std::wstring::npos ? L"" : parent.substr(0, slash);
+        std::wstring destinationFolder =
+            parent.empty() ? dialog.destination
+                           : dialog.destination + L"\\" + parent;
+        if (destinationFolder.size() == 2 && destinationFolder[1] == L':') {
+            destinationFolder += L'\\';  // The root of a drive
+        }
+
+        ComPtr<IShellItem>& folder = folders[LowerCase(destinationFolder)];
+        if (!folder &&
+            FAILED(SHCreateItemFromParsingName(destinationFolder.c_str(),
+                                               nullptr,
+                                               IID_PPV_ARGS(folder.Put())))) {
+            continue;
+        }
+        ComPtr<IShellItem> source;
+        if (FAILED(SHCreateItemFromParsingName(sourcePath.c_str(), nullptr,
+                                               IID_PPV_ARGS(source.Put())))) {
+            continue;
+        }
+        if (SUCCEEDED(operation->CopyItem(
+                source.Get(), folder.Get(),
+                item.newName.empty() ? nullptr : item.newName.c_str(),
+                nullptr))) {
+            any = true;
+        }
+    }
+    if (any) {
+        operation->PerformOperations();
+    }
+}
+
+void ShowSyncDialog() {
+    SyncDialog dialog;
+    dialog.sourcePane = ActivePane();
+    dialog.destinationPane = OtherPane();
+    Pidl sourceFolder = GetPaneFolder(dialog.sourcePane);
+    Pidl destinationFolder = GetPaneFolder(dialog.destinationPane);
+    dialog.source = PidlName(sourceFolder.Get(), SIGDN_FILESYSPATH);
+    dialog.destination = PidlName(destinationFolder.Get(), SIGDN_FILESYSPATH);
+    if (dialog.source.empty() || dialog.destination.empty()) {
+        MessageBoxW(g.main,
+                    L"Sync works with folders on a drive or network share. "
+                    L"Open one in each pane and try again.",
+                    kAppName, MB_ICONINFORMATION);
+        return;
+    }
+    for (std::wstring* path : {&dialog.source, &dialog.destination}) {
+        while (path->size() > 3 && path->back() == L'\\') {
+            path->pop_back();
+        }
+        if (path->size() == 3 && path->back() == L'\\') {
+            path->pop_back();  // "C:\" -> "C:" so "C:" + "\file" works
+        }
+    }
+    if (_wcsicmp(dialog.source.c_str(), dialog.destination.c_str()) == 0) {
+        MessageBoxW(g.main,
+                    L"Both panes show the same folder. Open the folder to copy "
+                    L"to in the other pane.",
+                    kAppName, MB_ICONINFORMATION);
+        return;
+    }
+    dialog.subfolders = ReadIniInt(L"SyncSubfolders", 1) != 0;
+
+    LOGFONTW bold = {};
+    GetObjectW(g.textFont, sizeof(bold), &bold);
+    bold.lfWeight = FW_SEMIBOLD;
+    dialog.boldFont = CreateFontIndirectW(&bold);
+
+    int margin = S(20);
+    int width = S(820);
+    int inner = width - 2 * margin;
+    int lineHeight = g.textHeight + S(6);
+    int y = margin;
+    dialog.fromRect = {margin, y, margin + inner, y + lineHeight};
+    y += lineHeight;
+    dialog.toRect = {margin, y, margin + inner, y + lineHeight};
+    y += lineHeight + S(10);
+    int optionsTop = y;
+    y += S(32) + S(10);
+    dialog.statusRect = {margin, y, margin + inner, y + 3 * g.textHeight + S(4)};
+    y = dialog.statusRect.bottom + S(10);
+    int listTop = y;
+    int listHeight = S(300);
+    y += listHeight + S(16);
+    int buttonsTop = y;
+    y += S(36) + margin;
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kSyncClass,
+        L"Sync to the other pane",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, top,
+        frameWidth, frameHeight, g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.boldFont);
+        return;
+    }
+    BOOL dark = g.dark;
+    DwmSetWindowAttribute(dialog.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+
+    auto makeButton = [&](int id, WCHAR glyph, PCWSTR label, int left,
+                          int buttonTop) {
+        HWND button = CreateButton(dialog.window, id, glyph, label, nullptr);
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+        int buttonWidth = LabelButtonWidth(button);
+        SetWindowPos(button, nullptr, left, buttonTop, buttonWidth, S(34),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return button;
+    };
+    dialog.subfoldersButton =
+        makeButton(ID_SYNC_SUBFOLDERS, kGlyphCheckbox, L"Include subfolders",
+                   margin - S(6), optionsTop);
+    RECT subfoldersRect;
+    GetWindowRect(dialog.subfoldersButton, &subfoldersRect);
+    dialog.reverseButton = makeButton(
+        ID_SYNC_REVERSE, kGlyphSwap, L"Reverse direction",
+        margin - S(6) + (subfoldersRect.right - subfoldersRect.left) + S(8),
+        optionsTop);
+
+    dialog.list = CreateWindowExW(
+        0, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA |
+            LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
+        margin, listTop, inner, listHeight, dialog.window, nullptr, g.instance,
+        nullptr);
+    ListView_SetExtendedListViewStyle(
+        dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(dialog.list, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
+                 FALSE);
+    if (g.dark) {
+        SetWindowTheme(dialog.list, L"DarkMode_Explorer", nullptr);
+        SetWindowTheme(ListView_GetHeader(dialog.list), L"DarkMode_ItemsView",
+                       nullptr);
+    } else {
+        SetWindowTheme(dialog.list, L"Explorer", nullptr);
+    }
+    ListView_SetBkColor(dialog.list, g.colors.editBackground);
+    ListView_SetTextBkColor(dialog.list, g.colors.editBackground);
+    ListView_SetTextColor(dialog.list, g.colors.text);
+    struct Column {
+        PCWSTR name;
+        int width;
+        int format;
+    } columns[] = {{L"What happens", S(260), LVCFMT_LEFT},
+                   {L"Name", inner - S(260) - S(90) - S(150) - S(24),
+                    LVCFMT_LEFT},
+                   {L"Size", S(90), LVCFMT_RIGHT},
+                   {L"Date modified", S(150), LVCFMT_LEFT}};
+    for (int i = 0; i < 4; i++) {
+        LVCOLUMNW column = {};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        column.pszText = const_cast<PWSTR>(columns[i].name);
+        column.cx = columns[i].width;
+        column.fmt = columns[i].format;
+        ListView_InsertColumn(dialog.list, i, &column);
+    }
+
+    dialog.cancelButton = CreateButton(dialog.window, ID_SYNC_CANCEL, 0xE711,
+                                       L"Cancel", nullptr);
+    dialog.go = CreateButton(dialog.window, ID_SYNC_GO, kGlyphSync, L"Sync",
+                             nullptr);
+    SetPropW(dialog.go, L"accent", reinterpret_cast<HANDLE>(1));
+    int cancelWidth = LabelButtonWidth(dialog.cancelButton);
+    int goWidth = std::max(LabelButtonWidth(dialog.go), S(110));
+    SetWindowPos(dialog.cancelButton, nullptr, width - margin - cancelWidth,
+                 buttonsTop, cancelWidth, S(36), SWP_NOZORDER);
+    SetWindowPos(dialog.go, nullptr, width - margin - cancelWidth - S(8) - goWidth,
+                 buttonsTop, goWidth, S(36), SWP_NOZORDER);
+    // Tab order: Sync first.
+    SetWindowPos(dialog.go, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE);
+    for (HWND button : {dialog.go, dialog.cancelButton}) {
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+    }
+
+    UpdateSyncHeader(&dialog);
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    SetFocus(dialog.cancelButton);
+    StartSyncScan(&dialog);
+
+    MSG msg;
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            IsChild(dialog.window, msg.hwnd)) {
+            SendMessageW(msg.hwnd == dialog.list ? dialog.go : msg.hwnd,
+                         BM_CLICK, 0, 0);
+            continue;
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (dialog.job) {
+        dialog.job->cancel = dialog.job->cancel || !dialog.sync;
+    }
+    KillTimer(dialog.window, kSyncProgressTimer);
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.boldFont);
+    SetActiveWindow(g.main);
+    WriteIniInt(L"SyncSubfolders", dialog.subfolders ? 1 : 0);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return;
+    }
+    if (dialog.sync) {
+        RunSync(dialog);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Preview column: a picture of the selected file (or Windows' own preview of
+// it, the same File Explorer shows) and its details.
+
+LRESULT CALLBACK PreviewHostWndProc(HWND hWnd,
+                                    UINT uMsg,
+                                    WPARAM wParam,
+                                    LPARAM lParam) {
+    if (uMsg == WM_ERASEBKGND) {
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        FillRect(reinterpret_cast<HDC>(wParam), &rc, g.windowBrush);
+        return 1;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+struct PreviewResult {
+    UINT generation = 0;
+    HBITMAP bitmap = nullptr;
+    std::vector<std::pair<std::wstring, std::wstring>> details;
+    bool hasText = false;
+    std::wstring text;
+};
+
+bool LooksLikeTextFile(PCWSTR extension) {
+    static const PCWSTR kText[] = {
+        L".txt", L".log", L".md", L".markdown", L".ini", L".cfg", L".conf",
+        L".csv", L".tsv", L".json", L".jsonc", L".xml", L".yml", L".yaml",
+        L".toml", L".html", L".htm", L".css", L".scss", L".js", L".mjs",
+        L".ts", L".tsx", L".jsx", L".c", L".cc", L".cpp", L".cxx", L".h",
+        L".hpp", L".cs", L".java", L".kt", L".py", L".rb", L".go", L".rs",
+        L".php", L".lua", L".pl", L".sh", L".bash", L".ps1", L".psm1",
+        L".bat", L".cmd", L".reg", L".sql", L".vb", L".vbs", L".swift",
+        L".gitignore", L".editorconfig", L".rc", L".manifest", L".srt",
+        L".nfo", L".tex", L".svg", L".properties", L".gradle", L".cmake"};
+    for (PCWSTR text : kText) {
+        if (_wcsicmp(extension, text) == 0) {
+            return true;
+        }
+    }
+    PERCEIVED perceived = PERCEIVED_TYPE_UNSPECIFIED;
+    PERCEIVEDFLAG flags = 0;
+    return SUCCEEDED(AssocGetPerceivedType(extension, &perceived, &flags,
+                                           nullptr)) &&
+           perceived == PERCEIVED_TYPE_TEXT;
+}
+
+// Reads the start of a text file. Returns false for binary files.
+bool ReadTextPreview(const std::wstring& path, std::wstring& text) {
+    constexpr DWORD kMax = 256 * 1024;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::string bytes(kMax, '\0');
+    DWORD read = 0;
+    BOOL ok = ReadFile(file, bytes.data(), kMax, &read, nullptr);
+    LARGE_INTEGER size = {};
+    GetFileSizeEx(file, &size);
+    CloseHandle(file);
+    if (!ok) {
+        return false;
+    }
+    bytes.resize(read);
+    bool truncated = size.QuadPart > static_cast<LONGLONG>(read);
+
+    std::wstring decoded;
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF &&
+        static_cast<unsigned char>(bytes[1]) == 0xFE) {
+        decoded.assign(reinterpret_cast<const wchar_t*>(bytes.data() + 2),
+                       (bytes.size() - 2) / 2);
+    } else {
+        size_t start = 0;
+        if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
+            static_cast<unsigned char>(bytes[1]) == 0xBB &&
+            static_cast<unsigned char>(bytes[2]) == 0xBF) {
+            start = 3;
+        }
+        if (bytes.find('\0', start) != std::string::npos) {
+            return false;  // Binary
+        }
+        auto decode = [&](UINT codePage, DWORD flags, size_t length) {
+            int count = MultiByteToWideChar(codePage, flags,
+                                            bytes.data() + start,
+                                            static_cast<int>(length), nullptr, 0);
+            if (count <= 0) {
+                return false;
+            }
+            decoded.assign(count, L'\0');
+            MultiByteToWideChar(codePage, flags, bytes.data() + start,
+                                static_cast<int>(length), decoded.data(), count);
+            return true;
+        };
+        size_t length = bytes.size() - start;
+        bool utf8 = length == 0;
+        // The read may have cut a character in half at the end.
+        for (size_t trim = 0; !utf8 && trim < 4 && trim <= length; trim++) {
+            utf8 = decode(CP_UTF8, MB_ERR_INVALID_CHARS, length - trim);
+        }
+        if (!utf8 && !decode(CP_ACP, 0, length)) {
+            return false;
+        }
+    }
+
+    // The text box wants Windows line endings.
+    text.clear();
+    text.reserve(decoded.size() + decoded.size() / 20);
+    for (size_t i = 0; i < decoded.size(); i++) {
+        if (decoded[i] == L'\n' && (i == 0 || decoded[i - 1] != L'\r')) {
+            text += L'\r';
+        }
+        text += decoded[i];
+    }
+    if (truncated) {
+        text += L"\r\n\r\n... (only the start of the file is shown)";
+    }
+    return true;
+}
+
+// Thumbnails of photos often come with an empty alpha channel; make them
+// opaque so they can be drawn with transparency support.
+void FixBitmapAlpha(HBITMAP bitmap) {
+    DIBSECTION dib = {};
+    if (GetObjectW(bitmap, sizeof(dib), &dib) != sizeof(dib) ||
+        dib.dsBm.bmBitsPixel != 32 || !dib.dsBm.bmBits) {
+        return;
+    }
+    auto* pixels = static_cast<BYTE*>(dib.dsBm.bmBits);
+    size_t count = static_cast<size_t>(dib.dsBm.bmWidth) *
+                   std::abs(dib.dsBm.bmHeight);
+    for (size_t i = 0; i < count; i++) {
+        if (pixels[i * 4 + 3] != 0) {
+            return;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        pixels[i * 4 + 3] = 255;
+    }
+}
+
+void ReadPreviewDetails(IShellItem2* item,
+                        std::vector<std::pair<std::wstring, std::wstring>>& out) {
+    ComPtr<IPropertyStore> store;
+    if (FAILED(item->GetPropertyStore(GPS_BESTEFFORT,
+                                      IID_PPV_ARGS(store.Put())))) {
+        return;
+    }
+    static const PCWSTR kProperties[] = {
+        L"System.ItemTypeText",     L"System.Size",
+        L"System.DateModified",     L"System.DateCreated",
+        L"System.Photo.DateTaken",  L"System.Image.Dimensions",
+        L"*VideoDimensions",        L"System.Media.Duration",
+        L"System.Video.FrameRate",  L"System.Photo.CameraModel",
+        L"System.Music.Artist",     L"System.Music.AlbumTitle",
+        L"System.Audio.EncodingBitrate", L"System.Title",
+        L"System.Author",           L"System.Document.PageCount",
+    };
+    for (PCWSTR name : kProperties) {
+        if (wcscmp(name, L"*VideoDimensions") == 0) {
+            PROPERTYKEY widthKey;
+            PROPERTYKEY heightKey;
+            ULONG width = 0;
+            ULONG height = 0;
+            PROPVARIANT value;
+            if (SUCCEEDED(PSGetPropertyKeyFromName(L"System.Video.FrameWidth",
+                                                   &widthKey)) &&
+                SUCCEEDED(PSGetPropertyKeyFromName(L"System.Video.FrameHeight",
+                                                   &heightKey))) {
+                PropVariantInit(&value);
+                if (SUCCEEDED(store->GetValue(widthKey, &value))) {
+                    PropVariantToUInt32(value, &width);
+                }
+                PropVariantClear(&value);
+                if (SUCCEEDED(store->GetValue(heightKey, &value))) {
+                    PropVariantToUInt32(value, &height);
+                }
+                PropVariantClear(&value);
+            }
+            if (width && height) {
+                out.emplace_back(L"Dimensions", std::to_wstring(width) +
+                                                    L" \u00D7 " +
+                                                    std::to_wstring(height));
+            }
+            continue;
+        }
+
+        PROPERTYKEY key;
+        if (FAILED(PSGetPropertyKeyFromName(name, &key))) {
+            continue;
+        }
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        if (SUCCEEDED(store->GetValue(key, &value)) && value.vt != VT_EMPTY) {
+            PWSTR text = nullptr;
+            if (SUCCEEDED(PSFormatForDisplayAlloc(key, value, PDFF_DEFAULT,
+                                                  &text)) &&
+                text && *text) {
+                std::wstring label;
+                ComPtr<IPropertyDescription> description;
+                PWSTR displayName = nullptr;
+                if (SUCCEEDED(PSGetPropertyDescription(
+                        key, IID_PPV_ARGS(description.Put()))) &&
+                    SUCCEEDED(description->GetDisplayName(&displayName)) &&
+                    displayName) {
+                    label = displayName;
+                    CoTaskMemFree(displayName);
+                }
+                if (wcscmp(name, L"System.ItemTypeText") == 0) {
+                    label = L"Type";
+                }
+                if (!label.empty()) {
+                    out.emplace_back(label, text);
+                }
+            }
+            CoTaskMemFree(text);
+        }
+        PropVariantClear(&value);
+    }
+}
+
+void ClearPreview(Pane* pane) {
+    pane->previewGeneration++;  // Ignore anything still loading
+    if (pane->previewHandler) {
+        pane->previewHandler->Unload();
+        pane->previewHandler.Reset();
+    }
+    if (pane->previewHost) {
+        ShowWindow(pane->previewHost, SW_HIDE);
+    }
+    if (pane->previewText) {
+        ShowWindow(pane->previewText, SW_HIDE);
+        SetWindowTextW(pane->previewText, L"");
+    }
+    if (pane->previewBitmap) {
+        DeleteObject(pane->previewBitmap);
+        pane->previewBitmap = nullptr;
+    }
+    pane->previewItem = Pidl();
+    pane->previewSelectedCount = -1;
+    pane->previewLoading = false;
+    pane->previewName.clear();
+    pane->previewMessage.clear();
+    pane->previewDetails.clear();
+    InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+}
+
+void LayoutPreviewContents(Pane* pane) {
+    RECT column = pane->previewRect;
+    if (IsRectEmpty(&column)) {
+        pane->previewArea = {};
+        return;
+    }
+    int pad = S(12);
+    int rowHeight = g.textHeight + S(6);
+    int details = static_cast<int>(pane->previewDetails.size()) * rowHeight;
+    int name = pane->previewName.empty() ? 0 : 2 * g.textHeight + S(10);
+    int bottom = column.bottom - pad - details - name;
+    int minimum = column.top + pad + S(80);
+    pane->previewArea = {column.left + pad, column.top + pad,
+                         column.right - pad, std::max(bottom, minimum)};
+    pane->previewArea.bottom = std::min(static_cast<LONG>(pane->previewArea.bottom),
+                                        static_cast<LONG>(column.bottom - pad));
+
+    RECT area = pane->previewArea;
+    if (pane->previewHost) {
+        SetWindowPos(pane->previewHost, nullptr, area.left, area.top,
+                     area.right - area.left, area.bottom - area.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        if (pane->previewHandler) {
+            RECT client = {0, 0, area.right - area.left, area.bottom - area.top};
+            pane->previewHandler->SetRect(&client);
+        }
+    }
+    if (pane->previewText) {
+        SetWindowPos(pane->previewText, nullptr, area.left, area.top,
+                     area.right - area.left, area.bottom - area.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+}
+
+// Tries the preview handler Windows has for this kind of file (PDFs, Office
+// files and so on). Handlers usually run in a separate Windows process, so
+// one that misbehaves can't take DualPane down.
+bool TryPreviewHandler(Pane* pane,
+                       IShellItem* item,
+                       PCWSTR extension,
+                       const std::wstring& path) {
+    WCHAR clsidText[64] = {};
+    DWORD length = ARRAYSIZE(clsidText);
+    CLSID clsid;
+    if (!*extension ||
+        FAILED(AssocQueryStringW(ASSOCF_INIT_DEFAULTTOSTAR,
+                                 ASSOCSTR_SHELLEXTENSION, extension,
+                                 L"{8895b1c6-b41f-4c1c-a562-0d564250836f}",
+                                 clsidText, &length)) ||
+        FAILED(CLSIDFromString(clsidText, &clsid))) {
+        return false;
+    }
+
+    ComPtr<IPreviewHandler> handler;
+    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(handler.Put()))) &&
+        FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(handler.Put())))) {
+        return false;
+    }
+
+    HRESULT hr = E_NOINTERFACE;
+    ComPtr<IInitializeWithItem> withItem;
+    ComPtr<IInitializeWithFile> withFile;
+    ComPtr<IInitializeWithStream> withStream;
+    if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(withItem.Put())))) {
+        hr = withItem->Initialize(item, STGM_READ);
+    } else if (!path.empty() && SUCCEEDED(handler->QueryInterface(
+                                    IID_PPV_ARGS(withFile.Put())))) {
+        hr = withFile->Initialize(path.c_str(), STGM_READ);
+    } else if (!path.empty() && SUCCEEDED(handler->QueryInterface(
+                                    IID_PPV_ARGS(withStream.Put())))) {
+        ComPtr<IStream> stream;
+        hr = SHCreateStreamOnFileEx(path.c_str(),
+                                    STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE,
+                                    nullptr, stream.Put());
+        if (SUCCEEDED(hr)) {
+            hr = withStream->Initialize(stream.Get(), STGM_READ);
+        }
+    }
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    ComPtr<IPreviewHandlerVisuals> visuals;
+    if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(visuals.Put())))) {
+        visuals->SetBackgroundColor(g.colors.window);
+        visuals->SetTextColor(g.colors.text);
+    }
+
+    if (!pane->previewHost) {
+        pane->previewHost = CreateWindowExW(
+            0, kPreviewHostClass, L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0,
+            pane->hwnd, nullptr, g.instance, nullptr);
+    }
+    RECT area = pane->previewArea;
+    SetWindowPos(pane->previewHost, nullptr, area.left, area.top,
+                 area.right - area.left, area.bottom - area.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    RECT client = {0, 0, area.right - area.left, area.bottom - area.top};
+
+    // Some handlers take the keyboard focus; keep it where it was.
+    HWND focus = GetFocus();
+    hr = handler->SetWindow(pane->previewHost, &client);
+    if (SUCCEEDED(hr)) {
+        hr = handler->DoPreview();
+    }
+    if (focus && GetFocus() != focus && IsWindow(focus)) {
+        SetFocus(focus);
+    }
+    if (FAILED(hr)) {
+        handler->Unload();
+        ShowWindow(pane->previewHost, SW_HIDE);
+        return false;
+    }
+    pane->previewHandler = std::move(handler);
+    return true;
+}
+
+void LoadPreview(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+    pane->previewItem = ClonePidl(pidl);
+    UINT generation = pane->previewGeneration;
+
+    ComPtr<IShellItem> item;
+    if (FAILED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(item.Put())))) {
+        return;
+    }
+    pane->previewName = PidlName(pidl, SIGDN_NORMALDISPLAY);
+    std::wstring path = PidlName(pidl, SIGDN_FILESYSPATH);
+    SFGAOF attributes = 0;
+    item->GetAttributes(SFGAO_FOLDER | SFGAO_STREAM, &attributes);
+    bool isFolder = (attributes & SFGAO_FOLDER) && !(attributes & SFGAO_STREAM);
+
+    std::wstring parsingName = PidlName(pidl, SIGDN_PARENTRELATIVEPARSING);
+    PCWSTR extension = PathFindExtensionW(parsingName.c_str());
+    PERCEIVED perceived = PERCEIVED_TYPE_UNSPECIFIED;
+    PERCEIVEDFLAG perceivedFlags = 0;
+    if (*extension) {
+        AssocGetPerceivedType(extension, &perceived, &perceivedFlags, nullptr);
+    }
+    LayoutPreviewContents(pane);
+
+    bool wantImage = true;
+    bool wantText = false;
+    if (!isFolder && perceived != PERCEIVED_TYPE_IMAGE) {
+        if (TryPreviewHandler(pane, item.Get(), extension, path)) {
+            wantImage = false;
+        } else if (!path.empty() && LooksLikeTextFile(extension)) {
+            wantText = true;
+            wantImage = false;
+        }
+    }
+    pane->previewLoading = wantImage || wantText;
+
+    int size = std::clamp(
+        static_cast<int>(std::max(pane->previewArea.right - pane->previewArea.left,
+                                  pane->previewArea.bottom - pane->previewArea.top)),
+        S(96), 1600);
+    PIDLIST_ABSOLUTE copy = ILCloneFull(pidl);
+    HWND window = pane->hwnd;
+    std::thread([copy, window, generation, size, wantImage, wantText, path]() {
+        HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        auto* result = new PreviewResult();
+        result->generation = generation;
+        ComPtr<IShellItem2> item;
+        if (SUCCEEDED(SHCreateItemFromIDList(copy, IID_PPV_ARGS(item.Put())))) {
+            bool image = wantImage;
+            if (wantText) {
+                result->hasText = ReadTextPreview(path, result->text);
+                image = !result->hasText;
+            }
+            if (image) {
+                ComPtr<IShellItemImageFactory> factory;
+                if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(factory.Put()))) &&
+                    SUCCEEDED(factory->GetImage(
+                        {size, size}, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+                        &result->bitmap))) {
+                    FixBitmapAlpha(result->bitmap);
+                }
+            }
+            ReadPreviewDetails(item.Get(), result->details);
+        }
+        CoTaskMemFree(copy);
+        if (!PostMessageW(window, kPreviewReady, 0,
+                          reinterpret_cast<LPARAM>(result))) {
+            if (result->bitmap) {
+                DeleteObject(result->bitmap);
+            }
+            delete result;
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+    }).detach();
+}
+
+void OnPreviewReady(Pane* pane, LPARAM lParam) {
+    std::unique_ptr<PreviewResult> result(
+        reinterpret_cast<PreviewResult*>(lParam));
+    if (result->generation != pane->previewGeneration || !g.showPreview) {
+        if (result->bitmap) {
+            DeleteObject(result->bitmap);
+        }
+        return;
+    }
+    pane->previewLoading = false;
+    pane->previewBitmap = result->bitmap;
+    pane->previewDetails = std::move(result->details);
+    if (result->hasText) {
+        if (!pane->previewText) {
+            pane->previewText = CreateWindowExW(
+                0, L"EDIT", L"",
+                WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
+                    ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
+                    ES_NOHIDESEL,
+                0, 0, 0, 0, pane->hwnd, nullptr, g.instance, nullptr);
+            SendMessageW(pane->previewText, EM_SETLIMITTEXT, 0, 0);
+            SetWindowTheme(pane->previewText,
+                           g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+        }
+        SendMessageW(pane->previewText, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(g.monoFont), FALSE);
+        SetWindowTextW(pane->previewText, result->text.c_str());
+        ShowWindow(pane->previewText, SW_SHOWNA);
+    }
+    LayoutPreviewContents(pane);
+}
+
+void UpdatePreview(Pane* pane) {
+    if (!g.showPreview || !pane->browser) {
+        return;
+    }
+    ComPtr<IFolderView2> folderView;
+    if (FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put())))) {
+        return;
+    }
+    int count = 0;
+    int total = 0;
+    folderView->ItemCount(SVGIO_SELECTION, &count);
+    folderView->ItemCount(SVGIO_ALLVIEW, &total);
+    Pidl selected;
+    if (count == 1) {
+        ComPtr<IShellItemArray> selection;
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(folderView->GetSelection(FALSE, selection.Put())) &&
+            selection && SUCCEEDED(selection->GetItemAt(0, item.Put()))) {
+            SHGetIDListFromObject(item.Get(), selected.Put());
+        }
+    }
+
+    bool same = count == pane->previewSelectedCount &&
+                (selected ? (pane->previewItem &&
+                             ILIsEqual(selected.Get(), pane->previewItem.Get()))
+                          : !pane->previewItem);
+    if (!same) {
+        ClearPreview(pane);
+        pane->previewSelectedCount = count;
+        if (count == 1 && selected) {
+            LoadPreview(pane, selected.Get());
+        }
+    }
+
+    if (count != 1) {
+        std::wstring message;
+        if (count == 0) {
+            message = total == 0 ? L"This folder is empty."
+                                 : L"Select a file to see a preview.";
+        } else {
+            message = CountText(count, L"item", L"items") + L" selected";
+            if (!pane->selectedSizeText.empty()) {
+                message += L"\n" + pane->selectedSizeText;
+            }
+        }
+        if (message != pane->previewMessage) {
+            pane->previewMessage = message;
+            InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+        }
+    }
+}
+
+void PaintPreview(Pane* pane, HDC dc) {
+    RECT column = pane->previewRect;
+    if (IsRectEmpty(&column)) {
+        return;
+    }
+    FillRect(dc, &pane->previewSplitter, g.barBrush);
+    RECT line = {pane->previewSplitter.left + S(3), column.top,
+                 pane->previewSplitter.left + S(3) + std::max(1, S(1)),
+                 column.bottom};
+    HBRUSH border = CreateSolidBrush(pane->draggingSplitter ? g.colors.accent
+                                                            : g.colors.border);
+    FillRect(dc, &line, border);
+    DeleteObject(border);
+    FillRect(dc, &column, g.windowBrush);
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+
+    int pad = S(12);
+    if (!pane->previewMessage.empty() && !pane->previewItem) {
+        RECT text = column;
+        InflateRect(&text, -pad, -pad);
+        SetTextColor(dc, g.colors.subtle);
+        RECT measure = text;
+        DrawTextW(dc, pane->previewMessage.c_str(), -1, &measure,
+                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        int height = measure.bottom - measure.top;
+        text.top = column.top + (column.bottom - column.top - height) / 2;
+        DrawTextW(dc, pane->previewMessage.c_str(), -1, &text,
+                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        return;
+    }
+
+    RECT area = pane->previewArea;
+    if (pane->previewBitmap) {
+        BITMAP info = {};
+        GetObjectW(pane->previewBitmap, sizeof(info), &info);
+        int width = info.bmWidth;
+        int height = std::abs(info.bmHeight);
+        int areaWidth = area.right - area.left;
+        int areaHeight = area.bottom - area.top;
+        if (width > 0 && height > 0 && areaWidth > 0 && areaHeight > 0) {
+            double scale = std::min({1.0, areaWidth / static_cast<double>(width),
+                                     areaHeight / static_cast<double>(height)});
+            int drawWidth = std::max(1, static_cast<int>(width * scale));
+            int drawHeight = std::max(1, static_cast<int>(height * scale));
+            int x = area.left + (areaWidth - drawWidth) / 2;
+            int y = area.top + (areaHeight - drawHeight) / 2;
+            HDC memory = CreateCompatibleDC(dc);
+            HGDIOBJ old = SelectObject(memory, pane->previewBitmap);
+            SetStretchBltMode(dc, HALFTONE);
+            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            AlphaBlend(dc, x, y, drawWidth, drawHeight, memory, 0, 0, width,
+                       height, blend);
+            SelectObject(memory, old);
+            DeleteDC(memory);
+        }
+    } else if (pane->previewLoading) {
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, L"Loading preview...", -1, &area,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    int y = area.bottom + S(10);
+    if (!pane->previewName.empty()) {
+        RECT name = {column.left + pad, y, column.right - pad,
+                     y + 2 * g.textHeight + S(2)};
+        SelectObject(dc, g.boldFont);
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, pane->previewName.c_str(), -1, &name,
+                  DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX |
+                      DT_EDITCONTROL);
+        y = name.bottom + S(8);
+    }
+
+    SelectObject(dc, g.textFont);
+    int rowHeight = g.textHeight + S(6);
+    int labelWidth =
+        std::min(S(120), static_cast<int>(column.right - column.left) * 2 / 5);
+    for (const auto& [label, value] : pane->previewDetails) {
+        if (y + rowHeight > column.bottom) {
+            break;
+        }
+        RECT labelRect = {column.left + pad, y, column.left + pad + labelWidth,
+                          y + rowHeight};
+        RECT valueRect = {labelRect.right + S(8), y, column.right - pad,
+                          y + rowHeight};
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, label.c_str(), -1, &labelRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, value.c_str(), -1, &valueRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        y += rowHeight;
+    }
+    SelectObject(dc, oldFont);
+}
+
+void TogglePreview() {
+    g.showPreview = !g.showPreview;
+    if (g.showPreview) {
+        SetPropW(g.previewButton, L"checked", reinterpret_cast<HANDLE>(1));
+    } else {
+        RemovePropW(g.previewButton, L"checked");
+    }
+    InvalidateRect(g.previewButton, nullptr, FALSE);
+    for (Pane* pane : g.panes) {
+        if (!pane) {
+            continue;
+        }
+        if (!g.showPreview) {
+            ClearPreview(pane);
+        }
+        LayoutPane(pane);
+        if (g.showPreview) {
+            UpdatePreview(pane);
+        }
+    }
+    SaveSettings();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Layout
+
+void LayoutPane(Pane* pane) {
+    RECT rc;
+    GetClientRect(pane->hwnd, &rc);
+
+    // A thin frame around the pane, drawn in the accent color when it's the
+    // active pane.
+    int frame = std::max(2, S(2));
+    RECT inner = {frame, frame, std::max(frame, static_cast<int>(rc.right) - frame),
+                  std::max(frame, static_cast<int>(rc.bottom) - frame)};
+    int innerWidth = std::max(0, static_cast<int>(inner.right - inner.left));
+
+    int barHeight = S(44);
+    int buttonSize = S(32);
+    int gap = S(2);
+    int top = inner.top + (barHeight - buttonSize) / 2;
+    int x = inner.left + S(4);
+
+    for (HWND button : {pane->back, pane->forward, pane->up}) {
+        SetWindowPos(button, nullptr, x, top, buttonSize, buttonSize,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        x += buttonSize + gap;
+    }
+
+    int searchWidth = std::clamp(innerWidth * 28 / 100, S(120), S(280));
+    pane->searchBox = {inner.right - S(6) - searchWidth, top,
+                       inner.right - S(6), top + buttonSize};
+    int refreshX = pane->searchBox.left - S(6) - buttonSize;
+    SetWindowPos(pane->refresh, nullptr, refreshX, top, buttonSize,
+                 buttonSize, SWP_NOZORDER | SWP_NOACTIVATE);
+    int starX = refreshX - gap - buttonSize;
+    SetWindowPos(pane->star, nullptr, starX, top, buttonSize, buttonSize,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+
+    pane->pathBox = {x + S(4), top, std::max(x + S(4), starX - S(4)),
+                     top + buttonSize};
+    int pathWidth = std::max(0, static_cast<int>(pane->pathBox.right -
+                                                 pane->pathBox.left));
+    SetWindowPos(pane->crumbs, nullptr, pane->pathBox.left + S(2),
+                 pane->pathBox.top + S(2), std::max(0, pathWidth - S(4)),
+                 buttonSize - S(4), SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutCrumbs(pane);
+
+    int editHeight = g.textHeight + S(2);
+    int editTop = top + (buttonSize - editHeight) / 2;
+    SetWindowPos(pane->path, nullptr, pane->pathBox.left + S(10), editTop,
+                 std::max(0, pathWidth - S(20)), editHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(pane->search, nullptr, pane->searchBox.left + S(32), editTop,
+                 std::max(0, static_cast<int>(pane->searchBox.right -
+                                              pane->searchBox.left) -
+                                 S(40)),
+                 editHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    int statusTop = std::max(static_cast<int>(inner.top) + barHeight,
+                             static_cast<int>(inner.bottom) - S(26));
+    pane->statusRect = {inner.left, statusTop, inner.right, inner.bottom};
+    int viewRight = inner.right;
+    pane->previewRect = {};
+    pane->previewSplitter = {};
+    if (g.showPreview) {
+        int previewWidth = static_cast<int>(innerWidth * g.previewRatio);
+        previewWidth = std::clamp(previewWidth, S(160),
+                                  std::max(S(160), innerWidth - S(220)));
+        pane->previewRect = {inner.right - previewWidth, inner.top + barHeight,
+                             inner.right, statusTop};
+        pane->previewSplitter = {pane->previewRect.left - S(6),
+                                 pane->previewRect.top, pane->previewRect.left,
+                                 pane->previewRect.bottom};
+        viewRight = pane->previewSplitter.left;
+    }
+    if (pane->browser) {
+        RECT view = {inner.left, inner.top + barHeight, viewRight,
+                     pane->statusRect.top};
+        pane->browser->SetRect(nullptr, view);
+    }
+    LayoutPreviewContents(pane);
+    InvalidateRect(pane->hwnd, nullptr, FALSE);
+}
+
+void LayoutMain() {
+    RECT rc;
+    GetClientRect(g.main, &rc);
+    int width = rc.right;
+    int height = rc.bottom;
+
+    int toolbarHeight = S(48);
+    int favoritesHeight = g.showFavoritesBar ? S(36) : 0;
+    int topBar = toolbarHeight + favoritesHeight;
+    if (g.favoritesBar) {
+        SetWindowPos(g.favoritesBar, nullptr, 0, toolbarHeight, width,
+                     favoritesHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    int buttonHeight = S(32);
+    int x = S(8);
+    for (HWND button : g.topButtons) {
+        if (button == g.topButtons[5]) {
+            // A thin line between the pane actions and Sort/View.
+            x += S(6);
+            g.toolbarSeparatorX = x;
+            x += S(1) + S(10);
+        }
+        int buttonWidth = LabelButtonWidth(button);
+        SetWindowPos(button, nullptr, x, (toolbarHeight - buttonHeight) / 2,
+                     buttonWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+        x += buttonWidth + S(4);
+    }
+    if (g.previewButton) {
+        // At the right end, like File Explorer's Details button.
+        int buttonWidth = LabelButtonWidth(g.previewButton);
+        int previewX = std::max(x + S(8), width - S(8) - buttonWidth);
+        SetWindowPos(g.previewButton, nullptr, previewX,
+                     (toolbarHeight - buttonHeight) / 2, buttonWidth,
+                     buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    int divider = S(8);
+    int available = std::max(0, width - divider);
+    int minWidth = S(220);
+    int leftWidth =
+        available < 2 * minWidth
+            ? available / 2
+            : std::clamp(static_cast<int>(available * g.ratio + 0.5), minWidth,
+                         available - minWidth);
+
+    g.dividerRect = {leftWidth, topBar, leftWidth + divider, height};
+    SetWindowPos(g.panes[0]->hwnd, nullptr, 0, topBar, leftWidth,
+                 std::max(0, height - topBar), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(g.panes[1]->hwnd, nullptr, leftWidth + divider, topBar,
+                 std::max(0, width - leftWidth - divider),
+                 std::max(0, height - topBar), SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(g.main, nullptr, FALSE);
+}
+
+void ApplyTheme() {
+    UpdateColors();
+
+    BOOL dark = g.dark;
+    DwmSetWindowAttribute(g.main, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+    AllowDarkModeForWindow(g.main, g.dark);
+    SetWindowTheme(g.tooltip, g.dark ? L"DarkMode_Explorer" : nullptr,
+                   nullptr);
+    for (Pane* pane : g.panes) {
+        if (pane) {
+            AllowDarkModeForWindow(pane->hwnd, g.dark);
+            SetWindowTheme(pane->path, g.dark ? L"DarkMode_CFD" : nullptr,
+                           nullptr);
+            if (pane->previewText) {
+                SetWindowTheme(pane->previewText,
+                               g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+            }
+            SetWindowTheme(pane->search, g.dark ? L"DarkMode_CFD" : nullptr,
+                           nullptr);
+        }
+    }
+    RedrawWindow(g.main, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Pane window
+
+LRESULT CALLBACK PaneWndProc(HWND hWnd,
+                             UINT uMsg,
+                             WPARAM wParam,
+                             LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+
+    auto* pane =
+        reinterpret_cast<Pane*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!pane) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+
+    switch (uMsg) {
+        case WM_SIZE:
+            LayoutPane(pane);
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+
+            if (pane == ActivePane()) {
+                // Outline the active pane in the accent color.
+                int frame = std::max(2, S(2));
+                HBRUSH accent = CreateSolidBrush(g.colors.accent);
+                RECT edges[4] = {{0, 0, rc.right, frame},
+                                 {0, rc.bottom - frame, rc.right, rc.bottom},
+                                 {0, 0, frame, rc.bottom},
+                                 {rc.right - frame, 0, rc.right, rc.bottom}};
+                for (const RECT& edge : edges) {
+                    FillRect(dc, &edge, accent);
+                }
+                DeleteObject(accent);
+            }
+
+            HPEN pen = CreatePen(PS_SOLID, 1, g.colors.border);
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            HGDIOBJ oldBrush = SelectObject(dc, g.editBrush);
+            RoundRect(dc, pane->pathBox.left, pane->pathBox.top,
+                      pane->pathBox.right, pane->pathBox.bottom, S(8), S(8));
+            RoundRect(dc, pane->searchBox.left, pane->searchBox.top,
+                      pane->searchBox.right, pane->searchBox.bottom, S(8),
+                      S(8));
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+
+            SetBkMode(dc, TRANSPARENT);
+            RECT searchIcon = {pane->searchBox.left + S(6), pane->searchBox.top,
+                               pane->searchBox.left + S(30),
+                               pane->searchBox.bottom};
+            DrawGlyph(dc, kGlyphSearch, g.smallIconFont, searchIcon,
+                      g.colors.subtle);
+
+            RECT status = pane->statusRect;
+            status.left += S(10);
+            status.right -= S(10);
+            HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, pane->statusText.c_str(),
+                      static_cast<int>(pane->statusText.size()), &status,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                          DT_NOPREFIX);
+            SelectObject(dc, oldFont);
+            PaintPreview(pane, dc);
+
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_SETCURSOR:
+            if (reinterpret_cast<HWND>(wParam) == hWnd &&
+                LOWORD(lParam) == HTCLIENT) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hWnd, &pt);
+                if (PtInRect(&pane->previewSplitter, pt)) {
+                    SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            break;
+
+        case WM_MOUSEMOVE:
+            if (pane->draggingSplitter) {
+                RECT rc;
+                GetClientRect(hWnd, &rc);
+                int width = std::max(1, static_cast<int>(rc.right) - S(4));
+                int x = GET_X_LPARAM(lParam);
+                g.previewRatio = std::clamp(
+                    (rc.right - S(2) - x) / static_cast<double>(width), 0.15,
+                    0.75);
+                LayoutPane(pane);
+                UpdateWindow(hWnd);
+            }
+            return 0;
+
+        case WM_LBUTTONUP:
+            if (pane->draggingSplitter) {
+                ReleaseCapture();
+            }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (pane->draggingSplitter) {
+                pane->draggingSplitter = false;
+                for (Pane* other : g.panes) {
+                    if (other && other != pane) {
+                        LayoutPane(other);
+                    }
+                }
+            }
+            return 0;
+
+        case kPreviewReady:
+            OnPreviewReady(pane, lParam);
+            return 0;
+
+        case WM_CTLCOLORSTATIC:
+            if (reinterpret_cast<HWND>(lParam) == pane->previewText) {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, g.colors.text);
+                SetBkColor(dc, g.colors.window);
+                return reinterpret_cast<LRESULT>(g.windowBrush);
+            }
+            break;
+
+        case WM_LBUTTONDOWN:
+            if (PtInRect(&pane->previewSplitter,
+                         {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+                pane->draggingSplitter = true;
+                SetCapture(hWnd);
+                return 0;
+            }
+            if (PtInRect(&pane->pathBox,
+                         {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+                BeginPathEdit(pane);
+            } else if (PtInRect(&pane->searchBox,
+                                {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+                FocusSearchBox(pane);
+            } else {
+                SetActivePane(pane->index);
+                FocusView(pane);
+            }
+            return 0;
+
+        case WM_COMMAND:
+            switch (LOWORD(wParam)) {
+                case ID_BACK:
+                    GoBack(pane);
+                    FocusView(pane);
+                    return 0;
+                case ID_FORWARD:
+                    GoForward(pane);
+                    FocusView(pane);
+                    return 0;
+                case ID_UP:
+                    GoUp(pane);
+                    FocusView(pane);
+                    return 0;
+                case ID_REFRESH:
+                    Refresh(pane);
+                    FocusView(pane);
+                    return 0;
+                case ID_FAVORITE:
+                    SetActivePane(pane->index);
+                    ToggleFavorite(pane);
+                    FocusView(pane);
+                    return 0;
+                case ID_PATH:
+                    if (HIWORD(wParam) == EN_SETFOCUS) {
+                        SetActivePane(pane->index);
+                    } else if (HIWORD(wParam) == EN_KILLFOCUS) {
+                        EndPathEdit(pane);
+                    }
+                    return 0;
+                case ID_SEARCH:
+                    if (HIWORD(wParam) == EN_SETFOCUS) {
+                        SetActivePane(pane->index);
+                    } else if (HIWORD(wParam) == EN_CHANGE &&
+                               !pane->suppressSearchChange) {
+                        // Filter once typing pauses.
+                        SetTimer(hWnd, kFilterTimer, 250, nullptr);
+                    }
+                    return 0;
+            }
+            break;
+
+        case WM_TIMER:
+            if (wParam == kFilterTimer) {
+                KillTimer(hWnd, kFilterTimer);
+                ApplyFilter(pane);
+                return 0;
+            }
+            break;
+
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, g.colors.text);
+            SetBkColor(dc, g.colors.editBackground);
+            return reinterpret_cast<LRESULT>(g.editBrush);
+        }
+
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+    }
+
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+Pane* CreatePane(int index) {
+    auto* pane = new Pane();
+    pane->index = index;
+    pane->hwnd = CreateWindowExW(
+        0, kPaneClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        0, 0, 0, 0, g.main, nullptr, g.instance, pane);
+
+    pane->back = CreateButton(pane->hwnd, ID_BACK, kGlyphBack, L"",
+                              L"Back (Alt+Left)");
+    pane->forward = CreateButton(pane->hwnd, ID_FORWARD, kGlyphForward, L"",
+                                 L"Forward (Alt+Right)");
+    pane->up = CreateButton(pane->hwnd, ID_UP, kGlyphUp, L"",
+                            L"Up a folder (Alt+Up)");
+    pane->refresh = CreateButton(pane->hwnd, ID_REFRESH, kGlyphRefresh, L"",
+                                 L"Refresh (F5)");
+    pane->star = CreateButton(pane->hwnd, ID_FAVORITE, kGlyphStar, L"",
+                              L"Add to favorites (Ctrl+D)");
+
+    pane->crumbs = CreateWindowExW(0, kCrumbClass, L"", WS_CHILD | WS_VISIBLE, 0,
+                                   0, 0, 0, pane->hwnd, nullptr, g.instance,
+                                   pane);
+
+    pane->search = CreateWindowExW(
+        0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0,
+        pane->hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_SEARCH)),
+        g.instance, nullptr);
+    SendMessageW(pane->search, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
+                 FALSE);
+    AddTooltip(pane->search,
+               L"Type to filter this folder. Press Enter to search subfolders "
+               L"too (Ctrl+F)");
+
+    // Hidden until you click the path bar's empty space to type a path.
+    pane->path = CreateWindowExW(
+        0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0,
+        pane->hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_PATH)),
+        g.instance, nullptr);
+    SendMessageW(pane->path, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
+                 FALSE);
+    SHAutoComplete(pane->path, SHACF_FILESYS_DIRS);
+
+    HRESULT hr = CoCreateInstance(CLSID_ExplorerBrowser, nullptr,
+                                  CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(pane->browser.Put()));
+    if (SUCCEEDED(hr)) {
+        RECT rc = {};
+        FOLDERSETTINGS folderSettings = {};
+        folderSettings.ViewMode = FVM_DETAILS;
+        hr = pane->browser->Initialize(pane->hwnd, &rc, &folderSettings);
+    }
+    if (FAILED(hr)) {
+        pane->browser.Reset();
+        return pane;
+    }
+
+    int options = kEboNoBorder;
+    if (g.showNavigationPane) {
+        options |= EBO_SHOWFRAMES;
+    }
+    pane->browser->SetOptions(static_cast<EXPLORER_BROWSER_OPTIONS>(options));
+    // Lets Windows remember each folder's view settings (sort, columns, icon
+    // size) separately for each pane.
+    pane->browser->SetPropertyBag(index == 0 ? L"DualPane.Left"
+                                             : L"DualPane.Right");
+
+    // Filtering as you type uses the folder view's filter hook.
+    if (SUCCEEDED(pane->browser->QueryInterface(
+            IID_PPV_ARGS(pane->filterSite.Put())))) {
+        pane->filter = new NameFilter();
+        if (FAILED(pane->filterSite->SetFilter(
+                static_cast<IFolderFilter*>(pane->filter)))) {
+            pane->filter->Release();
+            pane->filter = nullptr;
+            pane->filterSite.Reset();
+        }
+    }
+
+    pane->events = new BrowserEvents(pane);
+    pane->browser->Advise(pane->events, &pane->eventsCookie);
+    return pane;
+}
+
+void DestroyPane(Pane* pane) {
+    ClearPreview(pane);
+    if (pane->filterSite) {
+        pane->filterSite->SetFilter(nullptr);
+        pane->filterSite.Reset();
+    }
+    if (pane->filter) {
+        pane->filter->Release();
+        pane->filter = nullptr;
+    }
+    if (pane->browser) {
+        if (pane->eventsCookie) {
+            pane->browser->Unadvise(pane->eventsCookie);
+        }
+        pane->browser->Destroy();
+        pane->browser.Reset();
+    }
+    if (pane->events) {
+        pane->events->Detach();
+        pane->events->Release();
+        pane->events = nullptr;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Sort and View menus (for the active pane)
+
+const GUID kFmtidStorage = {
+    0xB725F130,
+    0x47EF,
+    0x101A,
+    {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}};
+
+struct SortField {
+    PCWSTR name;
+    PROPERTYKEY key;
+    bool inMoreMenu;
+};
+
+// The standard file system columns (PKEY_ItemNameDisplay, PKEY_DateModified,
+// PKEY_ItemTypeText, PKEY_Size, PKEY_DateCreated).
+const SortField kSortFields[] = {
+    {L"Name", {kFmtidStorage, 10}, false},
+    {L"Date modified", {kFmtidStorage, 14}, false},
+    {L"Type", {kFmtidStorage, 4}, false},
+    {L"Size", {kFmtidStorage, 12}, true},
+    {L"Date created", {kFmtidStorage, 15}, true},
+};
+
+struct ViewMode {
+    PCWSTR name;
+    FOLDERVIEWMODE mode;
+    int iconSize;
+};
+
+const ViewMode kViewModes[] = {
+    {L"Extra large icons\tCtrl+Shift+1", FVM_ICON, 256},
+    {L"Large icons\tCtrl+Shift+2", FVM_ICON, 96},
+    {L"Medium icons\tCtrl+Shift+3", FVM_ICON, 48},
+    {L"Small icons\tCtrl+Shift+4", FVM_SMALLICON, 16},
+    {L"List\tCtrl+Shift+5", FVM_LIST, 16},
+    {L"Details\tCtrl+Shift+6", FVM_DETAILS, 16},
+    {L"Tiles\tCtrl+Shift+7", FVM_TILE, 48},
+    {L"Content\tCtrl+Shift+8", FVM_CONTENT, 32},
+};
+
+bool SameKey(const PROPERTYKEY& a, const PROPERTYKEY& b) {
+    return IsEqualGUID(a.fmtid, b.fmtid) && a.pid == b.pid;
+}
+
+bool GetActiveFolderView(ComPtr<IFolderView2>& folderView) {
+    Pane* pane = ActivePane();
+    return pane->browser &&
+           SUCCEEDED(pane->browser->GetCurrentView(
+               IID_PPV_ARGS(folderView.Put()))) &&
+           folderView;
+}
+
+void AppendMenuItem(HMENU menu,
+                    UINT id,
+                    PCWSTR text,
+                    bool checked,
+                    bool radio = true) {
+    MENUITEMINFOW mii = {sizeof(mii)};
+    mii.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE | MIIM_STATE;
+    mii.fType = MFT_STRING | (radio ? MFT_RADIOCHECK : 0);
+    mii.fState = checked ? MFS_CHECKED : MFS_UNCHECKED;
+    mii.wID = id;
+    mii.dwTypeData = const_cast<PWSTR>(text);
+    InsertMenuItemW(menu, GetMenuItemCount(menu), TRUE, &mii);
+}
+
+UINT ShowMenuUnderButton(HMENU menu, HWND button) {
+    RECT rc;
+    GetWindowRect(button, &rc);
+    TPMPARAMS params = {sizeof(params), rc};
+    return TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        rc.left, rc.bottom, g.main, &params);
+}
+
+void ShowSortMenu(HWND button) {
+    ComPtr<IFolderView2> folderView;
+    if (!GetActiveFolderView(folderView)) {
+        MessageBeep(MB_ICONINFORMATION);
+        return;
+    }
+
+    SORTCOLUMN current = {kSortFields[0].key, SORT_ASCENDING};
+    int sortCount = 0;
+    if (SUCCEEDED(folderView->GetSortColumnCount(&sortCount)) &&
+        sortCount > 0) {
+        folderView->GetSortColumns(&current, 1);
+    }
+    PROPERTYKEY groupKey = {};
+    BOOL groupAscending = TRUE;
+    if (FAILED(folderView->GetGroupBy(&groupKey, &groupAscending))) {
+        groupKey = {};
+    }
+
+    HMENU menu = CreatePopupMenu();
+    HMENU moreMenu = CreatePopupMenu();
+    HMENU groupMenu = CreatePopupMenu();
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kSortFields)); i++) {
+        const SortField& field = kSortFields[i];
+        bool checked = SameKey(field.key, current.propkey);
+        AppendMenuItem(field.inMoreMenu ? moreMenu : menu,
+                       IDM_SORT_FIELD + i, field.name, checked);
+        AppendMenuItem(groupMenu, IDM_GROUP_FIELD + i, field.name,
+                       SameKey(field.key, groupKey));
+    }
+    AppendMenuW(menu, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(moreMenu),
+                L"More");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(menu, IDM_SORT_ASCENDING, L"Ascending",
+                   current.direction == SORT_ASCENDING);
+    AppendMenuItem(menu, IDM_SORT_DESCENDING, L"Descending",
+                   current.direction == SORT_DESCENDING);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    InsertMenuW(groupMenu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+    MENUITEMINFOW none = {sizeof(none)};
+    none.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE | MIIM_STATE;
+    none.fType = MFT_STRING | MFT_RADIOCHECK;
+    none.fState = IsEqualGUID(groupKey.fmtid, GUID_NULL) ? MFS_CHECKED : 0;
+    none.wID = IDM_GROUP_NONE;
+    none.dwTypeData = const_cast<PWSTR>(L"(None)");
+    InsertMenuItemW(groupMenu, 0, TRUE, &none);
+    AppendMenuW(menu, MF_POPUP | MF_STRING,
+                reinterpret_cast<UINT_PTR>(groupMenu), L"Group by");
+
+    UINT command = ShowMenuUnderButton(menu, button);
+    DestroyMenu(menu);  // Also destroys the submenus.
+
+    if (command >= IDM_SORT_FIELD &&
+        command < IDM_SORT_FIELD + ARRAYSIZE(kSortFields)) {
+        SORTCOLUMN column = {kSortFields[command - IDM_SORT_FIELD].key,
+                             current.direction};
+        folderView->SetSortColumns(&column, 1);
+    } else if (command == IDM_SORT_ASCENDING ||
+               command == IDM_SORT_DESCENDING) {
+        SORTCOLUMN column = {current.propkey,
+                             command == IDM_SORT_ASCENDING ? SORT_ASCENDING
+                                                           : SORT_DESCENDING};
+        folderView->SetSortColumns(&column, 1);
+    } else if (command == IDM_GROUP_NONE) {
+        PROPERTYKEY noGroup = {GUID_NULL, 0};
+        folderView->SetGroupBy(noGroup, TRUE);
+    } else if (command >= IDM_GROUP_FIELD &&
+               command < IDM_GROUP_FIELD + ARRAYSIZE(kSortFields)) {
+        folderView->SetGroupBy(kSortFields[command - IDM_GROUP_FIELD].key,
+                               TRUE);
+    }
+}
+
+void SetViewMode(int index) {
+    ComPtr<IFolderView2> folderView;
+    if (index < 0 || index >= static_cast<int>(ARRAYSIZE(kViewModes)) ||
+        !GetActiveFolderView(folderView)) {
+        return;
+    }
+    folderView->SetViewModeAndIconSize(kViewModes[index].mode,
+                                       kViewModes[index].iconSize);
+}
+
+int CurrentViewModeIndex(IFolderView2* folderView) {
+    FOLDERVIEWMODE mode = FVM_AUTO;
+    int iconSize = 0;
+    if (FAILED(folderView->GetViewModeAndIconSize(&mode, &iconSize))) {
+        return -1;
+    }
+    switch (mode) {
+        case FVM_ICON:
+        case FVM_THUMBNAIL:
+        case FVM_THUMBSTRIP:
+            return iconSize >= 256 ? 0 : iconSize >= 96 ? 1 : 2;
+        case FVM_SMALLICON:
+            return 3;
+        case FVM_LIST:
+            return 4;
+        case FVM_DETAILS:
+            return 5;
+        case FVM_TILE:
+            return 6;
+        case FVM_CONTENT:
+            return 7;
+        default:
+            return -1;
+    }
+}
+
+int PaneBrowserOptions() {
+    int options = kEboNoBorder;
+    if (g.showNavigationPane) {
+        options |= EBO_SHOWFRAMES;
+    }
+    return options;
+}
+
+void ToggleNavigationPane() {
+    g.showNavigationPane = !g.showNavigationPane;
+    for (Pane* pane : g.panes) {
+        if (!pane->browser) {
+            continue;
+        }
+        pane->browser->SetOptions(
+            static_cast<EXPLORER_BROWSER_OPTIONS>(PaneBrowserOptions()));
+        // Reopen the folder so the change shows right away.
+        Pidl folder = GetPaneFolder(pane);
+        Navigate(pane, folder.Get());
+    }
+}
+
+// These are Windows-wide settings, the same ones File Explorer's View > Show
+// menu changes, so File Explorer follows them too.
+void ToggleShellSetting(UINT command) {
+    SHELLSTATEW state = {};
+    DWORD mask = command == IDM_SHOW_EXTENSIONS   ? SSF_SHOWEXTENSIONS
+                 : command == IDM_SHOW_HIDDEN     ? SSF_SHOWALLOBJECTS
+                                                  : SSF_AUTOCHECKSELECT;
+    SHGetSetSettings(&state, mask, FALSE);
+    if (command == IDM_SHOW_EXTENSIONS) {
+        state.fShowExtensions = !state.fShowExtensions;
+    } else if (command == IDM_SHOW_HIDDEN) {
+        state.fShowAllObjects = !state.fShowAllObjects;
+    } else {
+        state.fAutoCheckSelect = !state.fAutoCheckSelect;
+    }
+    SHGetSetSettings(&state, mask, TRUE);
+
+    DWORD_PTR result;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                        reinterpret_cast<LPARAM>(L"ShellState"),
+                        SMTO_ABORTIFHUNG, 200, &result);
+    for (Pane* pane : g.panes) {
+        Refresh(pane);
+    }
+}
+
+void ShowViewMenu(HWND button) {
+    ComPtr<IFolderView2> folderView;
+    if (!GetActiveFolderView(folderView)) {
+        MessageBeep(MB_ICONINFORMATION);
+        return;
+    }
+
+    int currentMode = CurrentViewModeIndex(folderView.Get());
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kViewModes)); i++) {
+        AppendMenuItem(menu, IDM_VIEW_MODE + i, kViewModes[i].name,
+                       i == currentMode);
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(menu, IDM_NAVIGATION_PANE, L"Navigation pane",
+                   g.showNavigationPane, false);
+    AppendMenuItem(menu, IDM_FAVORITES_BAR, L"Favorites bar",
+                   g.showFavoritesBar, false);
+
+    SHELLSTATEW state = {};
+    SHGetSetSettings(&state,
+                     SSF_SHOWEXTENSIONS | SSF_SHOWALLOBJECTS |
+                         SSF_AUTOCHECKSELECT,
+                     FALSE);
+    HMENU showMenu = CreatePopupMenu();
+    AppendMenuItem(showMenu, IDM_SHOW_CHECKBOXES, L"Item check boxes",
+                   state.fAutoCheckSelect, false);
+    AppendMenuItem(showMenu, IDM_SHOW_EXTENSIONS, L"File name extensions",
+                   state.fShowExtensions, false);
+    AppendMenuItem(showMenu, IDM_SHOW_HIDDEN, L"Hidden items",
+                   state.fShowAllObjects, false);
+    AppendMenuW(menu, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(showMenu),
+                L"Show");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(menu, IDM_KEEP_BOTH_ALWAYS,
+                   L"Always keep both when names match (F7/F8)",
+                   g.keepBothOnConflict, false);
+
+    UINT command = ShowMenuUnderButton(menu, button);
+    DestroyMenu(menu);
+
+    if (command >= IDM_VIEW_MODE &&
+        command < IDM_VIEW_MODE + ARRAYSIZE(kViewModes)) {
+        SetViewMode(command - IDM_VIEW_MODE);
+    } else if (command == IDM_KEEP_BOTH_ALWAYS) {
+        g.keepBothOnConflict = !g.keepBothOnConflict;
+        SaveSettings();
+    } else if (command == IDM_NAVIGATION_PANE) {
+        ToggleNavigationPane();
+    } else if (command == IDM_FAVORITES_BAR) {
+        RunCommand(IDM_FAVORITES_BAR);
+    } else if (command == IDM_SHOW_EXTENSIONS || command == IDM_SHOW_HIDDEN ||
+               command == IDM_SHOW_CHECKBOXES) {
+        ToggleShellSetting(command);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Main window
+
+void RunCommand(int id) {
+    switch (id) {
+        case ID_SORT:
+            ShowSortMenu(g.topButtons[5]);
+            break;
+        case ID_VIEW:
+            ShowViewMenu(g.topButtons[6]);
+            break;
+        case ID_SWAP:
+            SwapPanes();
+            break;
+        case ID_MIRROR:
+            ShowInOtherPane();
+            break;
+        case ID_COPY:
+            TransferSelection(false);
+            break;
+        case ID_MOVE:
+            TransferSelection(true);
+            break;
+        case ID_SYNC:
+            ShowSyncDialog();
+            break;
+        case ID_PREVIEW:
+            TogglePreview();
+            break;
+        case IDM_FAVORITES_BAR:
+            g.showFavoritesBar = !g.showFavoritesBar;
+            ShowWindow(g.favoritesBar,
+                       g.showFavoritesBar ? SW_SHOW : SW_HIDE);
+            LayoutMain();
+            SaveSettings();
+            break;
+    }
+}
+
+LRESULT CALLBACK MainWndProc(HWND hWnd,
+                             UINT uMsg,
+                             WPARAM wParam,
+                             LPARAM lParam) {
+    switch (uMsg) {
+        case WM_SIZE:
+            if (g.panes[0] && g.panes[1]) {
+                LayoutMain();
+            }
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            RECT topBar = {0, 0, rc.right, S(48)};
+            FillRect(dc, &topBar, g.barBrush);
+            if (g.toolbarSeparatorX) {
+                RECT separator = {g.toolbarSeparatorX, S(14),
+                                  g.toolbarSeparatorX + std::max(1, S(1)),
+                                  S(34)};
+                HBRUSH separatorBrush = CreateSolidBrush(g.colors.border);
+                FillRect(dc, &separator, separatorBrush);
+                DeleteObject(separatorBrush);
+            }
+            FillRect(dc, &g.dividerRect, g.windowBrush);
+            RECT line = g.dividerRect;
+            line.left = (g.dividerRect.left + g.dividerRect.right) / 2;
+            line.right = line.left + 1;
+            HBRUSH border = CreateSolidBrush(
+                g.draggingDivider ? g.colors.accent : g.colors.border);
+            FillRect(dc, &line, border);
+            DeleteObject(border);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_SETCURSOR:
+            if (reinterpret_cast<HWND>(wParam) == hWnd &&
+                LOWORD(lParam) == HTCLIENT) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hWnd, &pt);
+                if (PtInRect(&g.dividerRect, pt)) {
+                    SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            break;
+
+        case WM_LBUTTONDOWN:
+            if (PtInRect(&g.dividerRect,
+                         {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+                g.draggingDivider = true;
+                SetCapture(hWnd);
+                InvalidateRect(hWnd, &g.dividerRect, FALSE);
+            }
+            return 0;
+
+        case WM_LBUTTONDBLCLK:
+            if (PtInRect(&g.dividerRect,
+                         {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+                g.ratio = 0.5;
+                LayoutMain();
+            }
+            return 0;
+
+        case WM_MOUSEMOVE:
+            if (g.draggingDivider) {
+                RECT rc;
+                GetClientRect(hWnd, &rc);
+                int divider = S(8);
+                int available = rc.right - divider;
+                if (available > 0) {
+                    g.ratio = std::clamp(
+                        (GET_X_LPARAM(lParam) - divider / 2) /
+                            static_cast<double>(available),
+                        0.1, 0.9);
+                    LayoutMain();
+                    UpdateWindow(hWnd);
+                }
+            }
+            return 0;
+
+        case WM_LBUTTONUP:
+            if (g.draggingDivider) {
+                ReleaseCapture();
+            }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (g.draggingDivider) {
+                g.draggingDivider = false;
+                InvalidateRect(hWnd, &g.dividerRect, FALSE);
+            }
+            return 0;
+
+        case WM_COMMAND:
+            if (LOWORD(wParam) >= ID_SWAP && LOWORD(wParam) <= ID_PREVIEW) {
+                RunCommand(LOWORD(wParam));
+                FocusView(ActivePane());
+                return 0;
+            }
+            break;
+
+        case WM_MEASUREITEM: {
+            auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+            if (measure->CtlType == ODT_MENU) {
+                MeasureFolderMenuItem(measure);
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_DRAWITEM: {
+            auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (draw->CtlType == ODT_MENU) {
+                DrawFolderMenuItem(draw);
+                return TRUE;
+            }
+            DrawButton(draw);
+            return TRUE;
+        }
+
+        case WM_TIMER:
+            if (wParam == kStatusTimer) {
+                for (Pane* pane : g.panes) {
+                    if (pane) {
+                        UpdateStatus(pane);
+                        UpdatePreview(pane);
+                    }
+                }
+                return 0;
+            }
+            break;
+
+        case WM_ACTIVATE:
+            // Put the keyboard focus back where it was when the window is
+            // activated again.
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                HWND focus = GetFocus();
+                if (focus && IsChild(hWnd, focus)) {
+                    g.lastFocus = focus;
+                }
+            } else if (g.lastFocus && IsWindow(g.lastFocus) &&
+                       IsChild(hWnd, g.lastFocus)) {
+                SetFocus(g.lastFocus);
+                return 0;
+            }
+            break;
+
+        case WM_GETMINMAXINFO: {
+            auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+            info->ptMinTrackSize = {S(640), S(400)};
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            g.dpi = HIWORD(wParam);
+            UpdateFonts();
+            for (Pane* pane : g.panes) {
+                SendMessageW(pane->path, WM_SETFONT,
+                             reinterpret_cast<WPARAM>(g.textFont), FALSE);
+                SendMessageW(pane->search, WM_SETFONT,
+                             reinterpret_cast<WPARAM>(g.textFont), FALSE);
+            }
+            SendMessageW(g.tooltip, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(g.textFont), FALSE);
+            auto* suggested = reinterpret_cast<RECT*>(lParam);
+            SetWindowPos(hWnd, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            LayoutMain();
+            LayoutFavoritesBar();
+            return 0;
+        }
+
+        case WM_SETTINGCHANGE:
+            if (lParam &&
+                wcscmp(reinterpret_cast<PCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                ApplyTheme();
+            }
+            break;
+
+        case WM_ENDSESSION:
+            // Windows is shutting down or signing out: no WM_CLOSE comes.
+            if (wParam) {
+                SaveSettings();
+            }
+            return 0;
+
+        case WM_CLOSE:
+            SaveSettings();
+            DestroyWindow(hWnd);
+            return 0;
+
+        case WM_DESTROY:
+            for (Pane* pane : g.panes) {
+                if (pane) {
+                    DestroyPane(pane);
+                }
+            }
+            PostQuitMessage(0);
+            return 0;
+    }
+
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Keyboard
+
+Pane* PaneFromWindow(HWND hWnd) {
+    for (Pane* pane : g.panes) {
+        if (pane && (hWnd == pane->hwnd || IsChild(pane->hwnd, hWnd))) {
+            return pane;
+        }
+    }
+    return nullptr;
+}
+
+// App-wide shortcuts. Returns true if the key was handled.
+bool HandleAppKeys(const MSG& msg) {
+    if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN) {
+        return false;
+    }
+
+    bool ctrl = IsKeyDown(VK_CONTROL);
+    bool alt = IsKeyDown(VK_MENU);
+    bool shift = IsKeyDown(VK_SHIFT);
+    WPARAM key = msg.wParam;
+    Pane* pane = ActivePane();
+    bool inTextBox = IsWindowClass(msg.hwnd, L"Edit");
+
+    // The path box.
+    Pane* pathPane = PaneFromWindow(msg.hwnd);
+    if (pathPane && msg.hwnd == pathPane->path) {
+        if (key == VK_RETURN) {
+            WCHAR text[4096];
+            GetWindowTextW(pathPane->path, text, ARRAYSIZE(text));
+            if (OpenPath(pathPane, text)) {
+                FocusView(pathPane);
+            } else {
+                MessageBeep(MB_ICONWARNING);
+            }
+            return true;
+        }
+        if (key == VK_ESCAPE) {
+            EndPathEdit(pathPane);
+            FocusView(pathPane);
+            return true;
+        }
+    }
+
+    // The search box.
+    if (pathPane && msg.hwnd == pathPane->search) {
+        if (key == VK_RETURN) {
+            SearchSubfolders(pathPane);
+            return true;
+        }
+        if (key == VK_ESCAPE) {
+            ClearSearch(pathPane);
+            return true;
+        }
+    }
+    if ((ctrl && !alt && !shift && (key == 'F' || key == 'E')) ||
+        (key == VK_F3 && !ctrl && !alt && !shift)) {
+        FocusSearchBox(pane);
+        return true;
+    }
+
+    if (key == VK_F6 && !ctrl && !alt) {
+        int next = 1 - g.active;
+        SetActivePane(next);
+        FocusView(g.panes[next]);
+        return true;
+    }
+    if ((ctrl && !alt && key == 'L') || (alt && !ctrl && key == 'D') ||
+        (key == VK_F4 && !alt && !ctrl)) {
+        FocusPathBox(pane);
+        return true;
+    }
+    if (alt && !ctrl && !shift) {
+        switch (key) {
+            case VK_LEFT:
+                GoBack(pane);
+                return true;
+            case VK_RIGHT:
+                GoForward(pane);
+                return true;
+            case VK_UP:
+                GoUp(pane);
+                return true;
+        }
+    }
+    if (key == VK_BACK && !inTextBox && !ctrl && !alt) {
+        GoBack(pane);
+        return true;
+    }
+    if (key == VK_F5 && !ctrl && !alt && !shift) {
+        Refresh(pane);
+        return true;
+    }
+    if (ctrl && !alt && !shift && key == 'U') {
+        SwapPanes();
+        return true;
+    }
+    if (ctrl && !alt && !shift && key == 'M') {
+        ShowInOtherPane();
+        return true;
+    }
+    if (ctrl && shift && !alt && key >= '1' && key <= '8') {
+        SetViewMode(static_cast<int>(key - '1'));
+        return true;
+    }
+    if (ctrl && !alt && !shift && key == 'D') {
+        ToggleFavorite(pane);
+        return true;
+    }
+    if (ctrl && !alt && !shift && key >= '1' && key <= '9' && !inTextBox) {
+        // Ctrl+1 to Ctrl+9 open the first nine favorites.
+        int index = static_cast<int>(key - '1');
+        if (index < static_cast<int>(g_favorites.size())) {
+            OpenFavorite(index, pane);
+        } else {
+            MessageBeep(MB_ICONINFORMATION);
+        }
+        return true;
+    }
+    if (alt && !ctrl && !shift && key == 'P') {
+        TogglePreview();
+        return true;
+    }
+    if (key == VK_F9 && !ctrl && !alt && !shift) {
+        ShowSyncDialog();
+        return true;
+    }
+    if ((key == VK_F7 || key == VK_F8) && !ctrl && !alt && !shift) {
+        TransferSelection(key == VK_F8);
+        return true;
+    }
+    return false;
+}
+
+// Lets the folder view handle its own shortcuts (Ctrl+C, Delete, F2, ...).
+bool TranslateForView(MSG* msg) {
+    if (msg->message < WM_KEYFIRST || msg->message > WM_KEYLAST) {
+        return false;
+    }
+    Pane* pane = PaneFromWindow(msg->hwnd);
+    if (!pane || !pane->browser || msg->hwnd == pane->path ||
+        msg->hwnd == pane->search || msg->hwnd == pane->crumbs) {
+        return false;
+    }
+    ComPtr<IShellView> view;
+    return SUCCEEDED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) &&
+           view->TranslateAccelerator(msg) == S_OK;
+}
+
+void TrackActivePaneFromFocus() {
+    if (Pane* pane = PaneFromWindow(GetFocus())) {
+        SetActivePane(pane->index);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Startup
+
+Pidl ParsePath(const std::wstring& path) {
+    Pidl pidl;
+    if (!path.empty()) {
+        SHParseDisplayName(path.c_str(), nullptr, pidl.Put(), 0, nullptr);
+    }
+    return pidl;
+}
+
+Pidl KnownFolder(REFKNOWNFOLDERID id) {
+    Pidl pidl;
+    SHGetKnownFolderIDList(id, 0, nullptr, pidl.Put());
+    return pidl;
+}
+
+bool RegisterClasses() {
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = g.instance;
+    wc.hIcon = LoadIconW(g.instance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        g.instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = kMainClass;
+    if (!RegisterClassExW(&wc)) {
+        return false;
+    }
+
+    WNDCLASSEXW pane = {sizeof(pane)};
+    pane.lpfnWndProc = PaneWndProc;
+    pane.hInstance = g.instance;
+    pane.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    pane.lpszClassName = kPaneClass;
+    if (!RegisterClassExW(&pane)) {
+        return false;
+    }
+
+    WNDCLASSEXW crumbs = {sizeof(crumbs)};
+    crumbs.lpfnWndProc = CrumbWndProc;
+    crumbs.hInstance = g.instance;
+    crumbs.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    crumbs.lpszClassName = kCrumbClass;
+    if (!RegisterClassExW(&crumbs)) {
+        return false;
+    }
+
+    WNDCLASSEXW favorites = {sizeof(favorites)};
+    favorites.lpfnWndProc = FavoritesWndProc;
+    favorites.hInstance = g.instance;
+    favorites.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    favorites.lpszClassName = kFavoritesClass;
+    if (!RegisterClassExW(&favorites)) {
+        return false;
+    }
+
+    WNDCLASSEXW host = {sizeof(host)};
+    host.lpfnWndProc = PreviewHostWndProc;
+    host.hInstance = g.instance;
+    host.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    host.lpszClassName = kPreviewHostClass;
+    if (!RegisterClassExW(&host)) {
+        return false;
+    }
+
+    WNDCLASSEXW sync = {sizeof(sync)};
+    sync.lpfnWndProc = SyncWndProc;
+    sync.hInstance = g.instance;
+    sync.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    sync.lpszClassName = kSyncClass;
+    if (!RegisterClassExW(&sync)) {
+        return false;
+    }
+
+    WNDCLASSEXW conflict = {sizeof(conflict)};
+    conflict.lpfnWndProc = ConflictWndProc;
+    conflict.hInstance = g.instance;
+    conflict.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    conflict.lpszClassName = kConflictClass;
+    return RegisterClassExW(&conflict) != 0;
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+    g.instance = instance;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // OLE (not just COM) is needed for drag and drop and the clipboard.
+    if (FAILED(OleInitialize(nullptr))) {
+        return 1;
+    }
+
+    INITCOMMONCONTROLSEX icc = {sizeof(icc),
+                                ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
+    InitCommonControlsEx(&icc);
+    AllowDarkModeForApp();
+
+    if (!RegisterClasses()) {
+        return 1;
+    }
+
+    ChooseIniPath();
+    g.ratio = std::clamp(ReadIniInt(L"SplitPercent", 50), 10, 90) / 100.0;
+    g.active = ReadIniInt(L"ActivePane", 0) == 1 ? 1 : 0;
+    g.showNavigationPane = ReadIniInt(L"ShowNavigationPane", 0) != 0;
+    g.keepBothOnConflict = ReadIniInt(L"KeepBothOnConflict", 0) != 0;
+    g.showFavoritesBar = ReadIniInt(L"ShowFavoritesBar", 1) != 0;
+    g.showPreview = ReadIniInt(L"ShowPreviewPane", 0) != 0;
+    g.previewRatio = std::clamp(ReadIniInt(L"PreviewPercent", 36), 15, 75) / 100.0;
+
+    g.dpi = GetDpiForSystem();
+    UpdateColors();
+    UpdateFonts();
+
+    g.main = CreateWindowExW(
+        0, kMainClass, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, S(1200), S(760), nullptr, nullptr,
+        instance, nullptr);
+    if (!g.main) {
+        return 1;
+    }
+
+    // The window may have opened on a monitor with a different scale.
+    UINT windowDpi = GetDpiForWindow(g.main);
+    if (windowDpi != g.dpi) {
+        g.dpi = windowDpi;
+        UpdateFonts();
+    }
+
+    g.tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                CW_USEDEFAULT, g.main, nullptr, instance,
+                                nullptr);
+    SendMessageW(g.tooltip, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
+                 FALSE);
+
+    g.topButtons[0] = CreateButton(g.main, ID_SWAP, kGlyphSwap, L"Swap panes",
+                                   L"Swap the two folders (Ctrl+U)");
+    g.topButtons[1] = CreateButton(
+        g.main, ID_MIRROR, kGlyphMirror, L"Open in other pane",
+        L"Show the selected folder, or this folder, in the other pane (Ctrl+M)");
+    g.topButtons[2] =
+        CreateButton(g.main, ID_COPY, kGlyphCopy, L"Copy to other pane",
+                     L"Copy the selected items to the other pane's folder (F7)");
+    g.topButtons[3] =
+        CreateButton(g.main, ID_MOVE, kGlyphMove, L"Move to other pane",
+                     L"Move the selected items to the other pane's folder (F8)");
+    g.topButtons[4] = CreateButton(
+        g.main, ID_SYNC, kGlyphSync, L"Sync",
+        L"Copy what's new or different to the other pane's folder (F9)");
+    g.topButtons[5] = CreateButton(g.main, ID_SORT, kGlyphSort, L"Sort",
+                                   L"Sort and group the active pane");
+    g.topButtons[6] = CreateButton(g.main, ID_VIEW, kGlyphView, L"View",
+                                   L"Change how the active pane shows items");
+    g.previewButton = CreateButton(
+        g.main, ID_PREVIEW, kGlyphPreview, L"Preview",
+        L"Show a preview and details of the selected file (Alt+P)");
+    if (g.showPreview) {
+        SetPropW(g.previewButton, L"checked", reinterpret_cast<HANDLE>(1));
+    }
+    for (HWND dropdown : {g.topButtons[5], g.topButtons[6]}) {
+        SetPropW(dropdown, L"dropdown", reinterpret_cast<HANDLE>(1));
+    }
+
+    // The system's small icon list, for folder icons in the path bar.
+    SHFILEINFOW iconInfo = {};
+    g.smallImages = reinterpret_cast<HIMAGELIST>(
+        SHGetFileInfoW(L"C:\\", 0, &iconInfo, sizeof(iconInfo),
+                       SHGFI_SYSICONINDEX | SHGFI_SMALLICON));
+    if (g.smallImages) {
+        int width = 16;
+        int height = 16;
+        ImageList_GetIconSize(g.smallImages, &width, &height);
+        g.iconSize = height;
+    }
+
+    LoadFavorites();
+    g.favoritesBar = CreateWindowExW(
+        0, kFavoritesClass, L"",
+        WS_CHILD | (g.showFavoritesBar ? WS_VISIBLE : 0), 0, 0, 0, 0, g.main,
+        nullptr, instance, nullptr);
+
+    g.panes[0] = CreatePane(0);
+    g.panes[1] = CreatePane(1);
+    if (!g.panes[0]->browser || !g.panes[1]->browser) {
+        MessageBoxW(g.main, L"Couldn't create the folder views.", kAppName,
+                    MB_ICONERROR);
+        DestroyWindow(g.main);
+        OleUninitialize();
+        return 1;
+    }
+
+    ApplyTheme();
+
+    // Folders: command line, then last session, then This PC and Downloads.
+    int argc = 0;
+    PWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring startPaths[2] = {ReadIniString(L"LeftFolder"),
+                                  ReadIniString(L"RightFolder")};
+    for (int i = 0; i < 2 && argv && i + 1 < argc; i++) {
+        startPaths[i] = argv[i + 1];
+    }
+    LocalFree(argv);
+
+    const KNOWNFOLDERID* fallbacks[2] = {&FOLDERID_ComputerFolder,
+                                         &FOLDERID_Downloads};
+    for (int i = 0; i < 2; i++) {
+        Pidl pidl = ParsePath(startPaths[i]);
+        if (!pidl) {
+            pidl = KnownFolder(*fallbacks[i]);
+        }
+        Navigate(g.panes[i], pidl.Get());
+    }
+
+    // Restore the window's last position, if it's still on a screen.
+    RECT saved = {ReadIniInt(L"WindowLeft", 0), ReadIniInt(L"WindowTop", 0),
+                  ReadIniInt(L"WindowRight", 0),
+                  ReadIniInt(L"WindowBottom", 0)};
+    if (saved.right - saved.left >= 200 && saved.bottom - saved.top >= 150 &&
+        MonitorFromRect(&saved, MONITOR_DEFAULTTONULL)) {
+        WINDOWPLACEMENT wp = {sizeof(wp)};
+        GetWindowPlacement(g.main, &wp);
+        wp.rcNormalPosition = saved;
+        wp.showCmd = ReadIniInt(L"WindowMaximized", 0) ? SW_SHOWMAXIMIZED
+                                                       : SW_SHOWNORMAL;
+        if (showCommand == SW_SHOWMINIMIZED || showCommand == SW_MINIMIZE ||
+            showCommand == SW_SHOWMINNOACTIVE) {
+            wp.showCmd = showCommand;
+        }
+        SetWindowPlacement(g.main, &wp);
+    } else {
+        ShowWindow(g.main, showCommand);
+    }
+
+    LayoutMain();
+    UpdateTitle();
+    FocusView(ActivePane());
+    SetTimer(g.main, kStatusTimer, 200, nullptr);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!HandleAppKeys(msg) && !TranslateForView(&msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        TrackActivePaneFromFocus();
+    }
+
+    for (Pane* pane : g.panes) {
+        delete pane;
+    }
+    OleUninitialize();
+    return 0;
+}

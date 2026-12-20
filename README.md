@@ -1,0 +1,157 @@
+# DualPane
+
+A small, portable dual-pane file manager for Windows 10 and 11.
+
+Each pane is a real Windows folder view, the same one File Explorer and the
+Open/Save dialogs use. So thumbnails, right-click menus (including 7-Zip and
+similar), drag and drop, rename, undo and copy progress all work as usual.
+DualPane runs as its own program, so if it ever crashes, File Explorer, the
+taskbar and the desktop aren't affected.
+
+## Using it
+
+Copy `DualPane.exe` anywhere, such as a USB stick, and run it. There's nothing
+to install.
+
+The first time you run it, Windows SmartScreen may warn you because the app
+isn't code-signed. Click **More info**, then **Run anyway**.
+
+### Toolbar
+
+| Button | What it does | Shortcut |
+| --- | --- | --- |
+| Swap panes | Swaps the two folders | Ctrl+U |
+| Open in other pane | Shows the selected folder (or, with nothing selected, this folder) in the other pane | Ctrl+M |
+| Copy to other pane | Copies the selected items to the other pane's folder | F7 |
+| Move to other pane | Moves the selected items to the other pane's folder | F8 |
+| Sync | Copies what's new or different from the active pane's folder to the other pane's folder (see below) | F9 |
+| Preview (right end) | Shows a preview and details of the selected file in each pane | Alt+P |
+| Sort ˅ | Sort by name, date modified, type, size or date created; ascending or descending; group by | |
+| View ˅ | Extra large, large, medium or small icons, list, details, tiles or content; navigation pane; show file name extensions, hidden items or item check boxes | Ctrl+Shift+1 to 8 |
+
+### Preview
+
+Click **Preview** at the right end of the toolbar (or press Alt+P) to add a
+preview column to each pane. Select a file to see:
+
+* **Pictures:** a large preview.
+* **PDFs, Word, Excel, PowerPoint and other files:** Windows' own preview, the
+  same one File Explorer shows, when the app for that kind of file provides
+  one.
+* **Text and code files:** the text, in a scrollable box (the first 256 KB of
+  large files).
+* **Videos:** a still frame. Double-click the video to play it.
+* **Details:** type, size and dates, plus dimensions, date taken, camera,
+  length, artist, album or page count when the file has them.
+
+With several items selected, it shows how many and their total size. Drag the
+line on the left of the preview to make it wider or narrower.
+
+### Sync
+
+**Sync** (F9) copies from the active pane's folder to the other pane's
+folder, one way only. It never replaces or deletes anything in the other
+folder. First it compares the two folders and shows what it will do:
+
+* **New:** files and folders that aren't in the other folder yet are copied.
+* **Changed:** when the other folder has a file with the same name but
+  different contents (a different size or date modified), the copy gets a
+  number added, like `Report (2).pdf`, so both are kept.
+* **Already the same:** files with the same name, size and date are skipped.
+  So is a file that an earlier sync already copied as `Report (2).pdf`, so
+  running Sync again doesn't pile up copies.
+
+**Include subfolders** compares and copies the folders inside too (on by
+default). **Reverse direction** swaps which way it copies. Click **Sync** to
+start; Windows shows its usual progress window, and Ctrl+Z undoes it.
+
+Windows' own `desktop.ini` and `Thumbs.db` files, system files and folder
+links (junctions) are left out.
+
+### Favorites
+
+The favorites bar under the toolbar holds your pinned folders.
+
+* **Add a folder:** click the ☆ star in a pane's bar (or press Ctrl+D) to add
+  the folder that pane shows. The star turns solid for a favorite; click it
+  again to remove it. You can also drag folders from a pane, or from File
+  Explorer, onto the bar. Dragging only adds a favorite; nothing is copied or
+  moved.
+* **Open one:** click it to open it in the active pane. Ctrl+click or
+  middle-click opens it in the other pane. Ctrl+1 to Ctrl+9 open the first
+  nine.
+* **Rearrange:** drag a favorite along the bar, or right-click it for Move
+  left, Move right, Open in left or right pane, and Remove.
+* When there are more than fit, **»** at the right end lists the rest.
+* Your favorites are also at the top of the path bar's first **›** menu.
+* To hide the bar, use **View > Favorites bar**.
+
+A favorite on a drive that isn't connected, such as a USB stick, is greyed out
+until the drive is back.
+
+### When names clash
+
+When you copy or move with F7/F8 or the toolbar buttons and a file with the
+same name is already in the other pane's folder, DualPane asks first, with a
+one-click **Keep both**: the new copy gets a number added to its name, like
+`Report (2).pdf`. You can also choose Replace, Skip, Windows' own **Compare
+info for both files**, or **Always keep both, and don't ask again**. To turn
+that back off, use **View > Always keep both when names match**.
+
+If both panes show the same folder, copying makes a numbered copy right away,
+like `Report (2).pdf`, and moving does nothing, since the file is already there.
+
+Drag and drop is handled by Windows itself, so it still shows Windows' usual
+dialog.
+
+Sort and View apply to the active pane. The **Show** options are Windows-wide
+settings, the same ones File Explorer's View > Show menu changes, so File
+Explorer follows them too.
+
+### Each pane
+
+* **Back, Forward, Up:** Alt+Left, Alt+Right, Alt+Up (Backspace also goes back).
+* **Path bar:** click any folder in the path to go there. Click the **›** after
+  a folder to pick one of its subfolders; the folder you came from is shown in
+  bold. The **›** at the far left lists the top-level places (Home, This PC,
+  Network and so on). When the path is too long to fit, **«** lists the
+  folders that are hidden.
+* **Typing a path:** click the empty space in the path bar (or press Ctrl+L,
+  Alt+D or F4), type a folder path and press Enter. Typing a file's path opens
+  it. Esc goes back to the clickable path.
+* **Search box:** type to filter the current folder by name as you type. Press
+  Enter to search this folder and all its subfolders with Windows Search; the
+  results show in the pane. Esc clears the search and returns to the folder.
+  Ctrl+F, Ctrl+E or F3 jumps to it. Going to another folder clears the filter.
+* **Status bar:** shows how many items there are, how many are selected and
+  their total size, and the free space on the drive. Folder sizes aren't
+  counted, because adding them up can take a long time.
+* **Refresh:** F5.
+* The active pane has a colored outline. F6 switches panes.
+* Drag the divider to resize the panes. Double-click it to make them equal.
+
+Everything else works as in File Explorer: Ctrl+C, Ctrl+V, Delete, F2,
+right-click, and drag and drop between the panes or to other apps.
+
+## Settings
+
+DualPane keeps its settings in `DualPane.ini` next to the .exe. If that folder
+can't be written to, it uses `%APPDATA%\DualPane\DualPane.ini` instead. It
+remembers each pane's folder, the window position and size, the divider
+position, the active pane and your favorites.
+
+To show a navigation pane (the folder tree) in each pane, choose
+**View > Navigation pane**. DualPane remembers it.
+
+You can also start it with folders: `DualPane.exe "C:\Left folder" "D:\Right folder"`.
+
+## Building
+
+DualPane is one C++ file with no dependencies beyond Windows itself.
+
+On Linux, or on Windows with [MSYS2](https://www.msys2.org/), install the
+MinGW-w64 toolchain and run `./build.sh`. The result is
+`build/DualPane.exe`.
+
+To redraw the icon (needs Python with Pillow):
+`python3 tools/make_icon.py src/dualpane.ico`
