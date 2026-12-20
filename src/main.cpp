@@ -353,6 +353,7 @@ struct Pane {
     std::wstring pendingSelectFolder;
     ULONGLONG pendingSelectUntil = 0;
     bool pendingMove = false;
+    bool sortNewestFirst = false;  // Sort the Recent view once it opens
 
     // Status bar
     std::wstring statusText;
@@ -410,6 +411,7 @@ void SaveInboxSettings();
 void HideSuggestions();
 void UpdateSuggestions(Pane* pane);
 void ShowRecentFiles(Pane* pane);
+void ApplyRecentSort(Pane* pane);
 void SetInboxButtonShown(bool show);
 bool ShowBatchRename(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
@@ -987,6 +989,7 @@ void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     UpdateFavoriteButton(pane);
     HookPaneView(pane);
     RememberFolder(pidl);
+    ApplyRecentSort(pane);
     if (pane == ActivePane()) {
         UpdateTitle();
     }
@@ -8106,6 +8109,47 @@ bool MakeRecentCondition(ULONGLONG since, ComPtr<ICondition>& result) {
     return ok && result;
 }
 
+// The same list as a Windows Search link, as "Search all your files" uses:
+// files in the user folder changed or created on or after a date. The date
+// is written the way this PC writes dates, which is how Windows Search reads
+// them.
+bool RecentFilesSearchLink(const std::wstring& profile,
+                           ULONGLONG since,
+                           Pidl& results) {
+    FILETIME utc = {static_cast<DWORD>(since), static_cast<DWORD>(since >> 32)};
+    SYSTEMTIME systemTime, localTime;
+    WCHAR date[64] = {};
+    if (!FileTimeToSystemTime(&utc, &systemTime) ||
+        !SystemTimeToTzSpecificLocalTime(nullptr, &systemTime, &localTime) ||
+        !GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &localTime,
+                         nullptr, date, ARRAYSIZE(date), nullptr)) {
+        return false;
+    }
+    std::wstring query = std::wstring(L"System.DateModified:>=") + date +
+                         L" OR System.DateCreated:>=" + date;
+    std::wstring url = L"search-ms:displayname=" + UrlEncode(L"Recent files") +
+                       L"&query=" + UrlEncode(query) +
+                       L"&crumb=location:" + UrlEncode(profile);
+    return SUCCEEDED(SHParseDisplayName(url.c_str(), nullptr, results.Put(), 0,
+                                        nullptr)) &&
+           results;
+}
+
+// Once the Recent view has opened: newest first, with details.
+void ApplyRecentSort(Pane* pane) {
+    if (!pane->sortNewestFirst) {
+        return;
+    }
+    pane->sortNewestFirst = false;
+    ComPtr<IFolderView2> folderView;
+    if (pane->browser && SUCCEEDED(pane->browser->GetCurrentView(
+                             IID_PPV_ARGS(folderView.Put())))) {
+        folderView->SetCurrentViewMode(FVM_DETAILS);
+        SORTCOLUMN sort = {kKeyDateModified, SORT_DESCENDING};
+        folderView->SetSortColumns(&sort, 1);
+    }
+}
+
 // Shows recent files in a pane. Back, or Esc, returns to the folder.
 void ShowRecentFiles(Pane* pane) {
     HideSuggestions();
@@ -8127,6 +8171,7 @@ void ShowRecentFiles(Pane* pane) {
         SUCCEEDED(CoCreateInstance(CLSID_SearchFolderItemFactory, nullptr,
                                    CLSCTX_INPROC_SERVER,
                                    IID_PPV_ARGS(search.Put())));
+    bool fromFactory = ok;
     if (ok) {
         search->SetDisplayName(L"Recent files");
         search->SetFolderLogicalViewMode(FLVM_DETAILS);
@@ -8138,6 +8183,10 @@ void ShowRecentFiles(Pane* pane) {
         ok = SUCCEEDED(search->SetScope(scope.Get())) &&
              SUCCEEDED(search->SetCondition(condition.Get())) &&
              SUCCEEDED(search->GetIDList(results.Put())) && results;
+        fromFactory = ok;
+    }
+    if (!ok && !profile.empty()) {
+        ok = RecentFilesSearchLink(profile, since, results);
     }
     if (!ok) {
         ShowMessage(L"Couldn't show recent files",
@@ -8158,6 +8207,7 @@ void ShowRecentFiles(Pane* pane) {
                       : GetPaneFolder(pane);
     pane->searchOrigin = std::move(origin);
     pane->expectSearchResults = true;
+    pane->sortNewestFirst = !fromFactory;
     SetActivePane(pane->index);
     Navigate(pane, results.Get());
     FocusView(pane);
