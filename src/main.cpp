@@ -8109,30 +8109,59 @@ bool MakeRecentCondition(ULONGLONG since, ComPtr<ICondition>& result) {
     return ok && result;
 }
 
+// True if Windows sees the item as a folder the pane can show. Anything
+// else given to the pane is opened, which means a File Explorer window.
+bool IsBrowsableFolder(PCIDLIST_ABSOLUTE pidl) {
+    ComPtr<IShellItem> item;
+    SFGAOF attributes = 0;
+    return pidl &&
+           SUCCEEDED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(item.Put()))) &&
+           SUCCEEDED(item->GetAttributes(SFGAO_FOLDER, &attributes)) &&
+           (attributes & SFGAO_FOLDER);
+}
+
 // The same list as a Windows Search link, as "Search all your files" uses:
-// files in the user folder changed or created on or after a date. The date
-// is written the way this PC writes dates, which is how Windows Search reads
-// them.
+// files in the user folder changed or created after a date. Windows reads
+// some ways of writing the query better than others, so this tries a few and
+// keeps the first that Windows opens as a folder.
 bool RecentFilesSearchLink(const std::wstring& profile,
                            ULONGLONG since,
                            Pidl& results) {
     FILETIME utc = {static_cast<DWORD>(since), static_cast<DWORD>(since >> 32)};
     SYSTEMTIME systemTime, localTime;
-    WCHAR date[64] = {};
     if (!FileTimeToSystemTime(&utc, &systemTime) ||
-        !SystemTimeToTzSpecificLocalTime(nullptr, &systemTime, &localTime) ||
-        !GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &localTime,
-                         nullptr, date, ARRAYSIZE(date), nullptr)) {
+        !SystemTimeToTzSpecificLocalTime(nullptr, &systemTime, &localTime)) {
         return false;
     }
-    std::wstring query = std::wstring(L"System.DateModified:>=") + date +
-                         L" OR System.DateCreated:>=" + date;
-    std::wstring url = L"search-ms:displayname=" + UrlEncode(L"Recent files") +
-                       L"&query=" + UrlEncode(query) +
-                       L"&crumb=location:" + UrlEncode(profile);
-    return SUCCEEDED(SHParseDisplayName(url.c_str(), nullptr, results.Put(), 0,
-                                        nullptr)) &&
-           results;
+    WCHAR iso[32];
+    swprintf_s(iso, L"%04u-%02u-%02u", localTime.wYear, localTime.wMonth,
+               localTime.wDay);
+    WCHAR local[64] = {};
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &localTime,
+                    nullptr, local, ARRAYSIZE(local), nullptr);
+    std::vector<std::wstring> queries = {
+        std::wstring(L"datemodified:>=") + iso,
+        std::wstring(L"System.DateModified:>=") + iso,
+    };
+    if (local[0]) {
+        queries.push_back(std::wstring(L"datemodified:>=") + local);
+        queries.push_back(std::wstring(L"System.DateModified:>=") + local +
+                          L" OR System.DateCreated:>=" + local);
+    }
+    for (const std::wstring& query : queries) {
+        std::wstring url = L"search-ms:displayname=" +
+                           UrlEncode(L"Recent files") + L"&query=" +
+                           UrlEncode(query) + L"&crumb=location:" +
+                           UrlEncode(profile);
+        Pidl candidate;
+        if (SUCCEEDED(SHParseDisplayName(url.c_str(), nullptr, candidate.Put(),
+                                         0, nullptr)) &&
+            IsBrowsableFolder(candidate.Get())) {
+            results = std::move(candidate);
+            return true;
+        }
+    }
+    return false;
 }
 
 // Once the Recent view has opened: newest first, with details.
@@ -8187,6 +8216,22 @@ void ShowRecentFiles(Pane* pane) {
     }
     if (!ok && !profile.empty()) {
         ok = RecentFilesSearchLink(profile, since, results);
+    }
+    if (ok && !IsBrowsableFolder(results.Get())) {
+        ok = !profile.empty() && RecentFilesSearchLink(profile, since, results);
+        fromFactory = false;
+    }
+    // Without Windows Search: Windows' own Recent items folder, the files
+    // you opened lately.
+    if (!ok) {
+        Pidl recent;
+        if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_Recent, 0, nullptr,
+                                             recent.Put())) &&
+            IsBrowsableFolder(recent.Get())) {
+            results = std::move(recent);
+            ok = true;
+            fromFactory = false;
+        }
     }
     if (!ok) {
         ShowMessage(L"Couldn't show recent files",
