@@ -18,12 +18,15 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <uxtheme.h>
+#include <wincodec.h>
 
 #include <algorithm>
 #include <cmath>
 #include <atomic>
 #include <functional>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <thread>
 #include <set>
@@ -6503,6 +6506,11 @@ std::wstring HandlerPath(IAssocHandler* handler) {
 }
 
 void HookPaneView(Pane* pane);
+HMENU BuildConvertMenu(const std::vector<std::wstring>& files);
+bool HandleConvertCommand(UINT command,
+                          Pane* pane,
+                          const std::vector<std::wstring>& files);
+constexpr WCHAR kGlyphConvertMenu = 0xE8AB;
 
 // Shows DualPane's menu for the selected items. Returns false to let the
 // folder view show its own menu instead (with nothing selected, it shows the
@@ -6556,6 +6564,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     std::wstring extension;
     std::wstring firstPath;
     Pidl firstPidl;
+    std::vector<std::wstring> filePaths;  // For "Convert to"
     for (DWORD i = 0; i < count; i++) {
         ComPtr<IShellItem> item;
         if (FAILED(items->GetItemAt(i, item.Put()))) {
@@ -6573,6 +6582,13 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         if (SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &name))) {
             itemExtension = LowerText(PathFindExtensionW(name));
             CoTaskMemFree(name);
+        }
+        if (!folder && (attributes & SFGAO_FILESYSTEM)) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                filePaths.push_back(path);
+                CoTaskMemFree(path);
+            }
         }
         if (folder || itemExtension.empty() ||
             (i > 0 && itemExtension != extension)) {
@@ -6741,6 +6757,12 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
             g_compact.items.back()->glyph = kGlyphAdmin;
         }
     }
+    if (HMENU convert = BuildConvertMenu(filePaths)) {
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = L"Convert to";
+        item->glyph = kGlyphConvertMenu;
+        AddCompactItem(menu, 0, std::move(item), convert);
+    }
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
     if (nanaZip && g.menuNanaZip) {
@@ -6816,7 +6838,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     g_compact.items.clear();
 
     HWND owner = viewWindow ? viewWindow : source;
-    if (command >= kClassicFirst && command <= kClassicLast) {
+    if (HandleConvertCommand(command, pane, filePaths)) {
+        // Done
+    } else if (command >= kClassicFirst && command <= kClassicLast) {
         InvokeClassicCommand(contextMenu.Get(), owner, command, pt);
     } else if (command == IDC_TOP_ROW && hot >= 0 &&
                hot < static_cast<int>(g_compact.buttons.size())) {
@@ -8976,6 +9000,1833 @@ bool ShowBatchRename(Pane* pane) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Converting files
+//
+// Right-click files and choose "Convert to". Pictures are converted with
+// Windows' own picture codecs; sound and video with FFmpeg (shipped next to
+// DualPane, or downloaded the first time it's needed); Word, Excel and
+// PowerPoint files are saved in the new format by the Office apps
+// themselves, out of sight. The copies go to the other pane's folder or the
+// same folder, and the originals aren't changed. Files are converted one at
+// a time on a background thread, with a small panel showing progress.
+
+enum class ConvertKind { Picture, Video, Sound, Word, Excel, PowerPoint, None };
+
+struct ConvertTarget {
+    ConvertKind kind;
+    PCWSTR extension;  // Without the dot
+    PCWSTR label;
+};
+
+const ConvertTarget kConvertTargets[] = {
+    {ConvertKind::Picture, L"jpg", L"JPG"},
+    {ConvertKind::Picture, L"png", L"PNG"},
+    {ConvertKind::Picture, L"webp", L"WebP"},
+    {ConvertKind::Picture, L"heic", L"HEIC"},
+    {ConvertKind::Picture, L"gif", L"GIF"},
+    {ConvertKind::Picture, L"bmp", L"BMP"},
+    {ConvertKind::Picture, L"tif", L"TIFF"},
+    {ConvertKind::Video, L"mp4", L"MP4 video"},
+    {ConvertKind::Video, L"mkv", L"MKV video"},
+    {ConvertKind::Video, L"webm", L"WebM video"},
+    {ConvertKind::Video, L"mov", L"MOV video"},
+    {ConvertKind::Video, L"gif", L"GIF animation"},
+    {ConvertKind::Video, L"mp3", L"MP3 (sound only)"},
+    {ConvertKind::Video, L"m4a", L"M4A (sound only)"},
+    {ConvertKind::Video, L"wav", L"WAV (sound only)"},
+    {ConvertKind::Sound, L"mp3", L"MP3"},
+    {ConvertKind::Sound, L"m4a", L"M4A"},
+    {ConvertKind::Sound, L"wav", L"WAV"},
+    {ConvertKind::Sound, L"flac", L"FLAC"},
+    {ConvertKind::Sound, L"ogg", L"OGG"},
+    {ConvertKind::Sound, L"wma", L"WMA"},
+    {ConvertKind::Word, L"pdf", L"PDF"},
+    {ConvertKind::Word, L"docx", L"Word document (DOCX)"},
+    {ConvertKind::Word, L"doc", L"Word 97-2003 (DOC)"},
+    {ConvertKind::Word, L"rtf", L"Rich Text (RTF)"},
+    {ConvertKind::Word, L"odt", L"OpenDocument (ODT)"},
+    {ConvertKind::Word, L"txt", L"Plain text (TXT)"},
+    {ConvertKind::Excel, L"pdf", L"PDF"},
+    {ConvertKind::Excel, L"xlsx", L"Excel workbook (XLSX)"},
+    {ConvertKind::Excel, L"xls", L"Excel 97-2003 (XLS)"},
+    {ConvertKind::Excel, L"csv", L"CSV (one sheet)"},
+    {ConvertKind::Excel, L"ods", L"OpenDocument (ODS)"},
+    {ConvertKind::PowerPoint, L"pdf", L"PDF"},
+    {ConvertKind::PowerPoint, L"pptx", L"PowerPoint (PPTX)"},
+    {ConvertKind::PowerPoint, L"ppt", L"PowerPoint 97-2003 (PPT)"},
+    {ConvertKind::PowerPoint, L"odp", L"OpenDocument (ODP)"},
+};
+
+constexpr WCHAR kGlyphConvert = 0xE8AB;
+constexpr WCHAR kGlyphPicture = 0xEB9F;
+constexpr WCHAR kGlyphVideo = 0xE714;
+constexpr WCHAR kGlyphSound = 0xE8D6;
+constexpr WCHAR kGlyphDocument = 0xE8A5;
+
+constexpr UINT kConvertChanged = WM_APP + 40;
+constexpr UINT kConvertFinished = WM_APP + 41;
+
+const int kPictureSizes[] = {0, 3840, 1920, 1280, 800};  // Longest side
+const int kVideoSizes[] = {0, 1080, 720, 480};           // Shorter side
+PCWSTR const kQualityNames[] = {L"Best", L"Balanced", L"Smaller files"};
+
+// HEIF's container, which mingw's headers may not have.
+const GUID kContainerFormatHeif = {
+    0xe1e62521, 0x6787, 0x405b, {0xa3, 0x39, 0x50, 0x07, 0x15, 0xb5, 0x76, 0x3f}};
+
+struct ConvertOptions {
+    bool loaded = false;
+    bool toOtherPane = true;
+    int pictureSize = 0;  // Index into kPictureSizes
+    int videoSize = 0;    // Index into kVideoSizes
+    int quality = 1;      // Index into kQualityNames
+} g_convertOptions;
+
+void LoadConvertOptions() {
+    if (g_convertOptions.loaded) {
+        return;
+    }
+    g_convertOptions.loaded = true;
+    g_convertOptions.toOtherPane = ReadIniInt(L"ConvertToOtherPane", 1) != 0;
+    g_convertOptions.pictureSize =
+        std::clamp(ReadIniInt(L"ConvertPictureSize", 0), 0,
+                   static_cast<int>(ARRAYSIZE(kPictureSizes)) - 1);
+    g_convertOptions.videoSize =
+        std::clamp(ReadIniInt(L"ConvertVideoSize", 0), 0,
+                   static_cast<int>(ARRAYSIZE(kVideoSizes)) - 1);
+    g_convertOptions.quality = std::clamp(ReadIniInt(L"ConvertQuality", 1), 0, 2);
+}
+
+void SaveConvertOptions() {
+    WriteIniInt(L"ConvertToOtherPane", g_convertOptions.toOtherPane ? 1 : 0);
+    WriteIniInt(L"ConvertPictureSize", g_convertOptions.pictureSize);
+    WriteIniInt(L"ConvertVideoSize", g_convertOptions.videoSize);
+    WriteIniInt(L"ConvertQuality", g_convertOptions.quality);
+}
+
+ConvertKind ConvertKindOf(const std::wstring& path) {
+    std::wstring ext = LowerText(PathFindExtensionW(path.c_str()));
+    static const std::map<std::wstring, ConvertKind> kinds = {
+        {L".jpg", ConvertKind::Picture},  {L".jpeg", ConvertKind::Picture},
+        {L".jpe", ConvertKind::Picture},  {L".jfif", ConvertKind::Picture},
+        {L".png", ConvertKind::Picture},  {L".bmp", ConvertKind::Picture},
+        {L".dib", ConvertKind::Picture},  {L".gif", ConvertKind::Picture},
+        {L".tif", ConvertKind::Picture},  {L".tiff", ConvertKind::Picture},
+        {L".heic", ConvertKind::Picture}, {L".heif", ConvertKind::Picture},
+        {L".hif", ConvertKind::Picture},  {L".webp", ConvertKind::Picture},
+        {L".avif", ConvertKind::Picture}, {L".jxr", ConvertKind::Picture},
+        {L".wdp", ConvertKind::Picture},  {L".ico", ConvertKind::Picture},
+        {L".dds", ConvertKind::Picture},  {L".tga", ConvertKind::Picture},
+        {L".mp4", ConvertKind::Video},    {L".m4v", ConvertKind::Video},
+        {L".mov", ConvertKind::Video},    {L".mkv", ConvertKind::Video},
+        {L".webm", ConvertKind::Video},   {L".avi", ConvertKind::Video},
+        {L".wmv", ConvertKind::Video},    {L".flv", ConvertKind::Video},
+        {L".mpg", ConvertKind::Video},    {L".mpeg", ConvertKind::Video},
+        {L".m2v", ConvertKind::Video},    {L".ts", ConvertKind::Video},
+        {L".mts", ConvertKind::Video},    {L".m2ts", ConvertKind::Video},
+        {L".3gp", ConvertKind::Video},    {L".3g2", ConvertKind::Video},
+        {L".ogv", ConvertKind::Video},    {L".vob", ConvertKind::Video},
+        {L".asf", ConvertKind::Video},    {L".divx", ConvertKind::Video},
+        {L".mp3", ConvertKind::Sound},    {L".m4a", ConvertKind::Sound},
+        {L".aac", ConvertKind::Sound},    {L".wav", ConvertKind::Sound},
+        {L".flac", ConvertKind::Sound},   {L".ogg", ConvertKind::Sound},
+        {L".oga", ConvertKind::Sound},    {L".opus", ConvertKind::Sound},
+        {L".wma", ConvertKind::Sound},    {L".aif", ConvertKind::Sound},
+        {L".aiff", ConvertKind::Sound},   {L".amr", ConvertKind::Sound},
+        {L".ac3", ConvertKind::Sound},    {L".mka", ConvertKind::Sound},
+        {L".doc", ConvertKind::Word},     {L".docx", ConvertKind::Word},
+        {L".docm", ConvertKind::Word},    {L".dot", ConvertKind::Word},
+        {L".dotx", ConvertKind::Word},    {L".rtf", ConvertKind::Word},
+        {L".odt", ConvertKind::Word},     {L".wpd", ConvertKind::Word},
+        {L".xls", ConvertKind::Excel},    {L".xlsx", ConvertKind::Excel},
+        {L".xlsm", ConvertKind::Excel},   {L".xlsb", ConvertKind::Excel},
+        {L".csv", ConvertKind::Excel},    {L".ods", ConvertKind::Excel},
+        {L".ppt", ConvertKind::PowerPoint},  {L".pptx", ConvertKind::PowerPoint},
+        {L".pptm", ConvertKind::PowerPoint}, {L".pps", ConvertKind::PowerPoint},
+        {L".ppsx", ConvertKind::PowerPoint}, {L".odp", ConvertKind::PowerPoint},
+    };
+    auto found = kinds.find(ext);
+    return found == kinds.end() ? ConvertKind::None : found->second;
+}
+
+PCWSTR OfficeProgId(ConvertKind kind) {
+    switch (kind) {
+        case ConvertKind::Word:
+            return L"Word.Application";
+        case ConvertKind::Excel:
+            return L"Excel.Application";
+        case ConvertKind::PowerPoint:
+            return L"PowerPoint.Application";
+        default:
+            return nullptr;
+    }
+}
+
+bool IsOfficeKind(ConvertKind kind) {
+    return OfficeProgId(kind) != nullptr;
+}
+
+// Whether the Office app is installed (asked once).
+bool OfficeAppInstalled(ConvertKind kind) {
+    static int known[3] = {-1, -1, -1};
+    int index = static_cast<int>(kind) - static_cast<int>(ConvertKind::Word);
+    if (index < 0 || index > 2) {
+        return false;
+    }
+    if (known[index] < 0) {
+        CLSID clsid;
+        known[index] = SUCCEEDED(CLSIDFromProgID(OfficeProgId(kind), &clsid));
+    }
+    return known[index] == 1;
+}
+
+// Whether Windows can save HEIC pictures (it needs the HEIF Image
+// Extensions from the Microsoft Store).
+bool CanSaveHeic() {
+    static int known = -1;
+    if (known < 0) {
+        known = 0;
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICBitmapEncoder> encoder;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                       CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(factory.Put()))) &&
+            SUCCEEDED(factory->CreateEncoder(kContainerFormatHeif, nullptr,
+                                             encoder.Put()))) {
+            known = 1;
+        }
+    }
+    return known == 1;
+}
+
+bool IsSoundExtension(const std::wstring& ext) {
+    return ext == L"mp3" || ext == L"m4a" || ext == L"wav" || ext == L"flac" ||
+           ext == L"ogg" || ext == L"wma";
+}
+
+// Where FFmpeg is: next to DualPane, in DualPane's folder in AppData, or
+// anywhere on the PATH. Empty if it isn't anywhere.
+std::wstring FindFfmpeg() {
+    std::wstring exe = ExePath();
+    std::wstring folder = exe.substr(0, exe.find_last_of(L'\\'));
+    std::vector<std::wstring> places = {
+        folder + L"\\ffmpeg.exe",
+        folder + L"\\ffmpeg\\ffmpeg.exe",
+        folder + L"\\ffmpeg\\bin\\ffmpeg.exe",
+    };
+    std::wstring appData = KnownFolderPath(FOLDERID_LocalAppData);
+    if (!appData.empty()) {
+        places.push_back(appData + L"\\DualPane\\ffmpeg.exe");
+    }
+    for (const std::wstring& place : places) {
+        DWORD attributes = GetFileAttributesW(place.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            return place;
+        }
+    }
+    WCHAR found[MAX_PATH] = {};
+    if (SearchPathW(nullptr, L"ffmpeg.exe", nullptr, ARRAYSIZE(found), found,
+                    nullptr)) {
+        return found;
+    }
+    return L"";
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Getting FFmpeg: DualPane's releases carry ffmpeg.exe as well as
+// DualPane.exe, so it comes from the same place, checked the same way.
+
+struct FfmpegDownload {
+    std::atomic<bool> cancel{false};
+    std::wstring error;
+};
+
+void RunFfmpegDownload(FfmpegDownload& download,
+                       const std::wstring& target,
+                       HWND progressWindow) {
+    std::string body;
+    if (!HttpGet(kLatestReleaseApi,
+                 L"Accept: application/vnd.github+json\r\n"
+                 L"X-GitHub-Api-Version: 2022-11-28",
+                 4 * 1024 * 1024, 0, &download.cancel, nullptr, body,
+                 download.error)) {
+        return;
+    }
+    update::ReleaseInfo release;
+    if (!update::ParseLatestRelease(body, release) ||
+        release.ffmpegUrl.empty() || release.ffmpegSha256.empty()) {
+        download.error = L"DualPane's latest release on GitHub doesn't "
+                         L"include FFmpeg.";
+        return;
+    }
+    std::string data;
+    if (!HttpGet(Widen(release.ffmpegUrl), L"Accept: application/octet-stream",
+                 512 * 1024 * 1024, release.ffmpegSize, &download.cancel,
+                 progressWindow, data, download.error)) {
+        return;
+    }
+    if (release.ffmpegSize > 0 &&
+        static_cast<int64_t>(data.size()) != release.ffmpegSize) {
+        download.error = L"The download was incomplete. Try again.";
+        return;
+    }
+    if (Sha256Hex(data) != release.ffmpegSha256) {
+        download.error = L"The downloaded file doesn't match the checksum "
+                         L"GitHub lists for it, so DualPane didn't use it.";
+        return;
+    }
+    if (data.size() < 2 || data[0] != 'M' || data[1] != 'Z') {
+        download.error = L"The downloaded file isn't a Windows program.";
+        return;
+    }
+    if (download.cancel) {
+        return;
+    }
+    std::wstring partial = target + L".download";
+    HANDLE file = CreateFileW(partial.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        download.error = L"DualPane couldn't save FFmpeg.";
+        return;
+    }
+    DWORD written = 0;
+    bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()),
+                        &written, nullptr) &&
+              written == data.size() && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!ok || !MoveFileExW(partial.c_str(), target.c_str(),
+                            MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(partial.c_str());
+        download.error = L"DualPane couldn't save FFmpeg. Is the drive full?";
+    }
+}
+
+// Offers to download FFmpeg. Returns its path, or empty if it wasn't got.
+std::wstring GetFfmpeg() {
+    std::wstring found = FindFfmpeg();
+    if (!found.empty()) {
+        return found;
+    }
+    if (ShowMessage(L"Get FFmpeg for sound and video",
+                    L"DualPane converts sound and video with FFmpeg, a free "
+                    L"converter that handles almost every format, WebM "
+                    L"included. It isn't next to DualPane yet. Download it "
+                    L"from DualPane's page on GitHub? It's a large download "
+                    L"(over 100 MB), saved next to DualPane, and only needed "
+                    L"once.",
+                    {{kGlyphDownload, L"Download FFmpeg"},
+                     {kGlyphClose, L"Not now"}}) != 0) {
+        return L"";
+    }
+    std::wstring exe = ExePath();
+    std::wstring target =
+        exe.substr(0, exe.find_last_of(L'\\')) + L"\\ffmpeg.exe";
+    if (!CanWriteFile(target + L".download")) {
+        std::wstring appData = KnownFolderPath(FOLDERID_LocalAppData);
+        if (appData.empty()) {
+            return L"";
+        }
+        CreateDirectoryW((appData + L"\\DualPane").c_str(), nullptr);
+        target = appData + L"\\DualPane\\ffmpeg.exe";
+    }
+
+    auto download = std::make_shared<FfmpegDownload>();
+    MessageDialog progress;
+    progress.heading = L"Downloading FFmpeg";
+    progress.progressBody = L"Downloading from GitHub and checking it...";
+    progress.body = progress.progressBody;
+    progress.buttons = {{kGlyphClose, L"Cancel"}};
+    progress.start = [download, target](HWND window) {
+        std::thread([download, target, window]() {
+            RunFfmpegDownload(*download, target, window);
+            PostMessageW(window, kDialogFinish, kDialogFinished, 0);
+        }).detach();
+    };
+    if (ShowMessageDialog(progress) != kDialogFinished) {
+        download->cancel = true;
+        return L"";
+    }
+    if (!download->error.empty()) {
+        ShowMessage(L"FFmpeg wasn't downloaded", download->error,
+                    {{kGlyphClose, L"Close"}});
+        return L"";
+    }
+    return FindFfmpeg();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The work list, shared by the window and the converting thread.
+
+struct ConvertJob {
+    ConvertKind kind = ConvertKind::None;
+    std::wstring input;
+    std::wstring extension;  // Of the new file, without the dot
+    std::wstring folder;     // Where the new file goes
+    std::wstring ffmpeg;
+    ConvertOptions options;
+};
+
+struct ConvertState {
+    std::mutex mutex;
+    std::deque<ConvertJob> jobs;
+    bool running = false;
+    std::atomic<bool> cancel{false};
+    HANDLE process = nullptr;  // FFmpeg, while it runs
+    // What the panel shows.
+    int total = 0;
+    int done = 0;
+    int percent = -1;
+    std::wstring current;
+    std::vector<std::wstring> failures;
+    std::vector<std::wstring> outputs;
+    bool cancelled = false;
+} g_convert;
+
+HWND g_convertPanel = nullptr;
+HWND g_convertCancel = nullptr;
+constexpr WCHAR kConvertPanelClass[] = L"DualPaneConvert";
+
+void PostConvertChanged() {
+    if (g.main) {
+        PostMessageW(g.main, kConvertChanged, 0, 0);
+    }
+}
+
+// The new file's name: the old name with the new extension, and (2), (3)...
+// if that's taken.
+std::wstring ConvertOutputPath(const std::wstring& input,
+                               const std::wstring& folder,
+                               const std::wstring& extension) {
+    std::wstring name = input.substr(input.find_last_of(L'\\') + 1);
+    size_t dot = name.find_last_of(L'.');
+    std::wstring base = dot == std::wstring::npos ? name : name.substr(0, dot);
+    std::wstring prefix = folder;
+    if (prefix.empty() || prefix.back() != L'\\') {
+        prefix += L'\\';
+    }
+    std::wstring path = prefix + base + L"." + extension;
+    for (int n = 2; GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+         n++) {
+        path = prefix + base + L" (" + std::to_wstring(n) + L")." + extension;
+    }
+    return path;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Pictures, with Windows' picture codecs (WIC)
+
+const GUID* PictureContainer(const std::wstring& extension) {
+    if (extension == L"jpg") return &GUID_ContainerFormatJpeg;
+    if (extension == L"png") return &GUID_ContainerFormatPng;
+    if (extension == L"gif") return &GUID_ContainerFormatGif;
+    if (extension == L"bmp") return &GUID_ContainerFormatBmp;
+    if (extension == L"tif") return &GUID_ContainerFormatTiff;
+    if (extension == L"heic") return &kContainerFormatHeif;
+    return nullptr;
+}
+
+enum class PictureResult { Done, CantRead, Failed };
+
+// Reads the first frame, turned the right way up (phones save pictures
+// sideways with a note saying which way is up) and made smaller if asked.
+// Pixels are 32-bit BGRA.
+PictureResult ReadPicture(IWICImagingFactory* factory,
+                          const std::wstring& input,
+                          int maxSide,
+                          ComPtr<IWICBitmap>& result) {
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(factory->CreateDecoderFromFilename(
+            input.c_str(), nullptr, GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
+        FAILED(decoder->GetFrame(0, frame.Put()))) {
+        return PictureResult::CantRead;
+    }
+    int orientation = 1;
+    ComPtr<IWICMetadataQueryReader> metadata;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(metadata.Put()))) {
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        if (SUCCEEDED(metadata->GetMetadataByName(L"System.Photo.Orientation",
+                                                  &value)) &&
+            value.vt == VT_UI2) {
+            orientation = value.uiVal;
+        }
+        PropVariantClear(&value);
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(converter.Put())) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return PictureResult::CantRead;
+    }
+    ComPtr<IWICBitmapSource> source;
+    converter->QueryInterface(IID_PPV_ARGS(source.Put()));
+
+    UINT width = 0, height = 0;
+    source->GetSize(&width, &height);
+    if (!width || !height) {
+        return PictureResult::CantRead;
+    }
+    UINT longest = std::max(width, height);
+    if (maxSide > 0 && longest > static_cast<UINT>(maxSide)) {
+        UINT newWidth = std::max<UINT>(1, static_cast<UINT>(
+            static_cast<double>(width) * maxSide / longest + 0.5));
+        UINT newHeight = std::max<UINT>(1, static_cast<UINT>(
+            static_cast<double>(height) * maxSide / longest + 0.5));
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(factory->CreateBitmapScaler(scaler.Put())) &&
+            SUCCEEDED(scaler->Initialize(source.Get(), newWidth, newHeight,
+                                         WICBitmapInterpolationModeFant))) {
+            source.Reset();
+            scaler->QueryInterface(IID_PPV_ARGS(source.Put()));
+        }
+    }
+
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(factory->CreateBitmapFromSource(source.Get(), WICBitmapCacheOnLoad,
+                                               bitmap.Put()))) {
+        return PictureResult::Failed;
+    }
+    WICBitmapTransformOptions transform = WICBitmapTransformRotate0;
+    switch (orientation) {
+        case 2: transform = WICBitmapTransformFlipHorizontal; break;
+        case 3: transform = WICBitmapTransformRotate180; break;
+        case 4: transform = WICBitmapTransformFlipVertical; break;
+        case 5:
+            transform = static_cast<WICBitmapTransformOptions>(
+                WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+            break;
+        case 6: transform = WICBitmapTransformRotate90; break;
+        case 7:
+            transform = static_cast<WICBitmapTransformOptions>(
+                WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
+            break;
+        case 8: transform = WICBitmapTransformRotate270; break;
+    }
+    if (transform != WICBitmapTransformRotate0) {
+        ComPtr<IWICBitmapFlipRotator> rotator;
+        ComPtr<IWICBitmap> turned;
+        if (SUCCEEDED(factory->CreateBitmapFlipRotator(rotator.Put())) &&
+            SUCCEEDED(rotator->Initialize(bitmap.Get(), transform)) &&
+            SUCCEEDED(factory->CreateBitmapFromSource(
+                rotator.Get(), WICBitmapCacheOnLoad, turned.Put()))) {
+            bitmap = std::move(turned);
+        }
+    }
+    result = std::move(bitmap);
+    return PictureResult::Done;
+}
+
+PictureResult WritePicture(IWICImagingFactory* factory,
+                           IWICBitmap* bitmap,
+                           const std::wstring& output,
+                           const std::wstring& extension,
+                           int quality,
+                           std::wstring& error) {
+    const GUID* container = PictureContainer(extension);
+    if (!container) {
+        error = L"DualPane can't save this kind of picture.";
+        return PictureResult::Failed;
+    }
+    UINT width = 0, height = 0;
+    bitmap->GetSize(&width, &height);
+    bool keepsTransparency =
+        extension == L"png" || extension == L"tif" || extension == L"gif";
+
+    // Formats without transparency get a white background, as in Paint.
+    ComPtr<IWICBitmapSource> source;
+    ComPtr<IWICPalette> palette;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (!keepsTransparency) {
+        WICRect all = {0, 0, static_cast<INT>(width), static_cast<INT>(height)};
+        ComPtr<IWICBitmapLock> lock;
+        if (SUCCEEDED(bitmap->Lock(&all, WICBitmapLockWrite, lock.Put()))) {
+            UINT size = 0, stride = 0;
+            BYTE* pixels = nullptr;
+            lock->GetStride(&stride);
+            if (SUCCEEDED(lock->GetDataPointer(&size, &pixels)) && pixels) {
+                for (UINT y = 0; y < height; y++) {
+                    BYTE* p = pixels + static_cast<size_t>(y) * stride;
+                    for (UINT x = 0; x < width; x++, p += 4) {
+                        UINT a = p[3];
+                        if (a != 255) {
+                            for (int c = 0; c < 3; c++) {
+                                p[c] = static_cast<BYTE>(
+                                    (p[c] * a + 255 * (255 - a) + 127) / 255);
+                            }
+                            p[3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        lock.Reset();
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(factory->CreateFormatConverter(converter.Put())) ||
+            FAILED(converter->Initialize(bitmap, GUID_WICPixelFormat24bppBGR,
+                                         WICBitmapDitherTypeNone, nullptr, 0,
+                                         WICBitmapPaletteTypeCustom))) {
+            error = L"Windows couldn't prepare the picture.";
+            return PictureResult::Failed;
+        }
+        converter->QueryInterface(IID_PPV_ARGS(source.Put()));
+        format = GUID_WICPixelFormat24bppBGR;
+    } else if (extension == L"gif") {
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(factory->CreatePalette(palette.Put())) ||
+            FAILED(palette->InitializeFromBitmap(bitmap, 256, TRUE)) ||
+            FAILED(factory->CreateFormatConverter(converter.Put())) ||
+            FAILED(converter->Initialize(
+                bitmap, GUID_WICPixelFormat8bppIndexed,
+                WICBitmapDitherTypeErrorDiffusion, palette.Get(), 0,
+                WICBitmapPaletteTypeCustom))) {
+            error = L"Windows couldn't prepare the picture.";
+            return PictureResult::Failed;
+        }
+        converter->QueryInterface(IID_PPV_ARGS(source.Put()));
+        format = GUID_WICPixelFormat8bppIndexed;
+    } else {
+        bitmap->QueryInterface(IID_PPV_ARGS(source.Put()));
+    }
+
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(*container, nullptr, encoder.Put()))) {
+        error = extension == L"heic"
+                    ? L"Windows can't save HEIC pictures yet. Install \"HEIF "
+                      L"Image Extensions\" from the Microsoft Store."
+                    : L"Windows can't save this kind of picture.";
+        return PictureResult::Failed;
+    }
+    bool ok = false;
+    {
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> properties;
+        if (SUCCEEDED(factory->CreateStream(stream.Put())) &&
+            SUCCEEDED(stream->InitializeFromFilename(output.c_str(),
+                                                     GENERIC_WRITE)) &&
+            SUCCEEDED(encoder->Initialize(stream.Get(),
+                                          WICBitmapEncoderNoCache)) &&
+            SUCCEEDED(encoder->CreateNewFrame(frame.Put(), properties.Put()))) {
+            if (properties && (extension == L"jpg" || extension == L"heic")) {
+                const float kQualities[] = {0.95f, 0.88f, 0.75f};
+                PROPBAG2 option = {};
+                option.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+                VARIANT value;
+                VariantInit(&value);
+                value.vt = VT_R4;
+                value.fltVal = kQualities[std::clamp(quality, 0, 2)];
+                properties->Write(1, &option, &value);
+            }
+            WICPixelFormatGUID wanted = format;
+            ok = SUCCEEDED(frame->Initialize(properties.Get())) &&
+                 SUCCEEDED(frame->SetSize(width, height)) &&
+                 SUCCEEDED(frame->SetPixelFormat(&wanted));
+            if (ok && palette) {
+                frame->SetPalette(palette.Get());
+            }
+            ok = ok && SUCCEEDED(frame->SetResolution(96, 96)) &&
+                 SUCCEEDED(frame->WriteSource(source.Get(), nullptr)) &&
+                 SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+        }
+    }
+    if (!ok) {
+        DeleteFileW(output.c_str());
+        error = L"Windows couldn't save the picture.";
+        return PictureResult::Failed;
+    }
+    return PictureResult::Done;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Sound and video, with FFmpeg
+
+HANDLE ConvertJobObject() {
+    // FFmpeg stops if DualPane closes.
+    static HANDLE job = []() {
+        HANDLE created = CreateJobObjectW(nullptr, nullptr);
+        if (created) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(created, JobObjectExtendedLimitInformation,
+                                    &limits, sizeof(limits));
+        }
+        return created;
+    }();
+    return job;
+}
+
+std::wstring QuoteArgument(const std::wstring& argument) {
+    if (!argument.empty() &&
+        argument.find_first_of(L" \t\"") == std::wstring::npos) {
+        return argument;
+    }
+    std::wstring quoted = L"\"";
+    size_t backslashes = 0;
+    for (WCHAR c : argument) {
+        if (c == L'\\') {
+            backslashes++;
+            continue;
+        }
+        if (c == L'"') {
+            quoted.append(backslashes * 2 + 1, L'\\');
+        } else {
+            quoted.append(backslashes, L'\\');
+        }
+        backslashes = 0;
+        quoted += c;
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted += L'"';
+    return quoted;
+}
+
+// "00:01:02.50" in microseconds, or -1.
+int64_t ParseClock(const std::string& text) {
+    int hours = 0, minutes = 0;
+    double seconds = 0;
+    if (sscanf(text.c_str(), "%d:%d:%lf", &hours, &minutes, &seconds) != 3) {
+        return -1;
+    }
+    return static_cast<int64_t>(
+        ((hours * 60.0 + minutes) * 60.0 + seconds) * 1000000.0);
+}
+
+// Runs FFmpeg and follows its progress. Returns an error, or empty.
+std::wstring RunFfmpeg(const std::wstring& ffmpeg,
+                       const std::vector<std::wstring>& arguments) {
+    std::wstring commandLine = QuoteArgument(ffmpeg);
+    for (const std::wstring& argument : arguments) {
+        commandLine += L" " + QuoteArgument(argument);
+    }
+    SECURITY_ATTRIBUTES inherit = {sizeof(inherit), nullptr, TRUE};
+    HANDLE readEnd = nullptr, writeEnd = nullptr;
+    if (!CreatePipe(&readEnd, &writeEnd, &inherit, 0)) {
+        return L"DualPane couldn't start FFmpeg.";
+    }
+    SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW startup = {sizeof(startup)};
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = writeEnd;
+    startup.hStdError = writeEnd;
+    PROCESS_INFORMATION info = {};
+    std::vector<WCHAR> buffer(commandLine.begin(), commandLine.end());
+    buffer.push_back(0);
+    BOOL started = CreateProcessW(
+        nullptr, buffer.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS,
+        nullptr, nullptr, &startup, &info);
+    CloseHandle(writeEnd);
+    if (!started) {
+        CloseHandle(readEnd);
+        return L"DualPane couldn't start FFmpeg (" + ffmpeg + L").";
+    }
+    if (HANDLE job = ConvertJobObject()) {
+        AssignProcessToJobObject(job, info.hProcess);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_convert.mutex);
+        g_convert.process = info.hProcess;
+        if (g_convert.cancel) {
+            TerminateProcess(info.hProcess, 1);
+        }
+    }
+    ResumeThread(info.hThread);
+    CloseHandle(info.hThread);
+
+    int64_t duration = -1;
+    int lastPercent = -1;
+    std::string pending;
+    std::deque<std::string> messages;  // FFmpeg's last few words, for errors
+    char chunk[4096];
+    DWORD read = 0;
+    while (ReadFile(readEnd, chunk, sizeof(chunk), &read, nullptr) && read) {
+        pending.append(chunk, read);
+        size_t end;
+        while ((end = pending.find_first_of("\r\n")) != std::string::npos) {
+            std::string line = pending.substr(0, end);
+            pending.erase(0, end + 1);
+            size_t start = line.find_first_not_of(' ');
+            if (start == std::string::npos) {
+                continue;
+            }
+            line.erase(0, start);
+            if (duration < 0 && line.rfind("Duration: ", 0) == 0) {
+                duration = ParseClock(line.substr(10));
+            } else if (line.rfind("out_time_us=", 0) == 0 ||
+                       line.rfind("out_time_ms=", 0) == 0) {
+                long long done = atoll(line.c_str() + 12);
+                if (duration > 0 && done >= 0) {
+                    int percent = static_cast<int>(
+                        std::min<long long>(99, done * 100 / duration));
+                    if (percent != lastPercent) {
+                        lastPercent = percent;
+                        {
+                            std::lock_guard<std::mutex> lock(g_convert.mutex);
+                            g_convert.percent = percent;
+                        }
+                        PostConvertChanged();
+                    }
+                }
+            } else if (line.find('=') == std::string::npos ||
+                       line.find(' ') < line.find('=')) {
+                messages.push_back(line);
+                if (messages.size() > 3) {
+                    messages.pop_front();
+                }
+            }
+        }
+    }
+    CloseHandle(readEnd);
+    WaitForSingleObject(info.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(info.hProcess, &exitCode);
+    {
+        std::lock_guard<std::mutex> lock(g_convert.mutex);
+        g_convert.process = nullptr;
+    }
+    CloseHandle(info.hProcess);
+    if (g_convert.cancel) {
+        return L"Cancelled.";
+    }
+    if (exitCode != 0) {
+        // The last thing FFmpeg said, other than that it failed.
+        std::wstring detail;
+        for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+            if (it->rfind("Conversion failed", 0) != 0) {
+                detail = Widen(*it);
+                break;
+            }
+        }
+        return detail.empty() ? L"FFmpeg couldn't convert it."
+                              : L"FFmpeg couldn't convert it: " + detail;
+    }
+    return L"";
+}
+
+// FFmpeg's instructions for a sound or video file.
+std::vector<std::wstring> MediaArguments(const ConvertJob& job,
+                                         const std::wstring& output) {
+    int quality = std::clamp(job.options.quality, 0, 2);
+    const PCWSTR kAudioBitrates[] = {L"256k", L"192k", L"128k"};
+    std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-y",
+                                   L"-i", job.input};
+    const std::wstring& ext = job.extension;
+    if (IsSoundExtension(ext)) {
+        a.insert(a.end(), {L"-map", L"0:a:0", L"-map_metadata", L"0"});
+        if (ext == L"mp3") {
+            const PCWSTR kLevels[] = {L"0", L"2", L"5"};
+            a.insert(a.end(), {L"-c:a", L"libmp3lame", L"-q:a", kLevels[quality]});
+        } else if (ext == L"m4a") {
+            a.insert(a.end(), {L"-c:a", L"aac", L"-b:a", kAudioBitrates[quality],
+                               L"-movflags", L"+faststart"});
+        } else if (ext == L"wav") {
+            a.insert(a.end(), {L"-c:a", L"pcm_s16le"});
+        } else if (ext == L"flac") {
+            a.insert(a.end(), {L"-c:a", L"flac"});
+        } else if (ext == L"ogg") {
+            const PCWSTR kLevels[] = {L"8", L"6", L"4"};
+            a.insert(a.end(), {L"-c:a", L"libvorbis", L"-q:a", kLevels[quality]});
+        } else if (ext == L"wma") {
+            a.insert(a.end(), {L"-c:a", L"wmav2", L"-b:a", kAudioBitrates[quality]});
+        }
+    } else if (ext == L"gif") {
+        // An animation: fewer frames, at most 480 pixels wide (or the size
+        // picked), with its own 256 colors.
+        int height = kVideoSizes[std::clamp(job.options.videoSize, 0, 3)];
+        int width = height ? height * 4 / 3 : 480;
+        a.insert(a.end(),
+                 {L"-an", L"-vf",
+                  L"fps=12,scale='min(" + std::to_wstring(width) +
+                      L",iw)':-1:flags=lanczos,split[a][b];[a]palettegen[p];"
+                      L"[b][p]paletteuse",
+                  L"-loop", L"0"});
+    } else {
+        // Video: the shorter side at most the size picked, and always even
+        // (which the H.264 encoder needs).
+        int size = kVideoSizes[std::clamp(job.options.videoSize, 0, 3)];
+        std::wstring scale;
+        if (size == 0) {
+            scale = L"scale=trunc(iw/2)*2:trunc(ih/2)*2";
+        } else {
+            std::wstring s = std::to_wstring(size);
+            scale = L"scale='if(gt(iw,ih),-2,trunc(min(" + s +
+                    L",iw)/2)*2)':'if(gt(iw,ih),trunc(min(" + s +
+                    L",ih)/2)*2,-2)'";
+        }
+        a.insert(a.end(), {L"-map", L"0:v:0", L"-map", L"0:a:0?",
+                           L"-map_metadata", L"0", L"-vf", scale});
+        if (ext == L"webm") {
+            const PCWSTR kCrf[] = {L"28", L"32", L"38"};
+            a.insert(a.end(), {L"-c:v", L"libvpx-vp9", L"-crf", kCrf[quality],
+                               L"-b:v", L"0", L"-row-mt", L"1", L"-deadline",
+                               L"good", L"-cpu-used", L"3", L"-pix_fmt",
+                               L"yuv420p", L"-c:a", L"libopus", L"-b:a",
+                               kAudioBitrates[quality]});
+        } else {
+            const PCWSTR kCrf[] = {L"18", L"21", L"26"};
+            a.insert(a.end(), {L"-c:v", L"libx264", L"-preset", L"medium",
+                               L"-crf", kCrf[quality], L"-pix_fmt", L"yuv420p",
+                               L"-c:a", L"aac", L"-b:a",
+                               kAudioBitrates[quality]});
+            if (ext == L"mp4" || ext == L"mov") {
+                a.insert(a.end(), {L"-movflags", L"+faststart"});
+            }
+        }
+    }
+    a.insert(a.end(), {L"-progress", L"pipe:1", L"-nostats", output});
+    return a;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Word, Excel and PowerPoint, through their automation interface
+
+// Office is sometimes busy for a moment and turns calls away; this asks COM
+// to try again rather than fail.
+class RetryMessageFilter : public IMessageFilter {
+public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** object) override {
+        if (riid == IID_IUnknown || riid == IID_IMessageFilter) {
+            *object = static_cast<IMessageFilter*>(this);
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP_(DWORD) HandleInComingCall(DWORD, HTASK, DWORD,
+                                            LPINTERFACEINFO) override {
+        return SERVERCALL_ISHANDLED;
+    }
+    STDMETHODIMP_(DWORD) RetryRejectedCall(HTASK, DWORD elapsed,
+                                           DWORD type) override {
+        return type == SERVERCALL_RETRYLATER && elapsed < 60000 ? 250 : -1;
+    }
+    STDMETHODIMP_(DWORD) MessagePending(HTASK, DWORD, DWORD) override {
+        return PENDINGMSG_WAITDEFPROCESS;
+    }
+};
+
+VARIANT VariantText(const std::wstring& text) {
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_BSTR;
+    v.bstrVal = SysAllocString(text.c_str());
+    return v;
+}
+
+VARIANT VariantInt(int value) {
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_I4;
+    v.lVal = value;
+    return v;
+}
+
+VARIANT VariantBool(bool value) {
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_BOOL;
+    v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
+    return v;
+}
+
+VARIANT VariantMissing() {
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_ERROR;
+    v.scode = DISP_E_PARAMNOTFOUND;
+    return v;
+}
+
+// Calls a method or property by name. Arguments are given in order (and
+// cleared). Fills error with Office's own explanation, if it gave one.
+HRESULT DispatchCall(IDispatch* object,
+                     PCWSTR name,
+                     WORD flags,
+                     std::vector<VARIANT> arguments,
+                     VARIANT* result,
+                     std::wstring* error = nullptr) {
+    DISPID id = 0;
+    LPOLESTR names[] = {const_cast<LPOLESTR>(name)};
+    HRESULT hr = object->GetIDsOfNames(IID_NULL, names, 1,
+                                       LOCALE_USER_DEFAULT, &id);
+    if (SUCCEEDED(hr)) {
+        std::reverse(arguments.begin(), arguments.end());
+        DISPPARAMS params = {};
+        params.cArgs = static_cast<UINT>(arguments.size());
+        params.rgvarg = arguments.empty() ? nullptr : arguments.data();
+        DISPID put = DISPID_PROPERTYPUT;
+        if (flags & DISPATCH_PROPERTYPUT) {
+            params.cNamedArgs = 1;
+            params.rgdispidNamedArgs = &put;
+        }
+        EXCEPINFO exception = {};
+        hr = object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, flags, &params,
+                            result, &exception, nullptr);
+        if (hr == DISP_E_EXCEPTION && error && exception.bstrDescription) {
+            *error = exception.bstrDescription;
+        }
+        SysFreeString(exception.bstrSource);
+        SysFreeString(exception.bstrDescription);
+        SysFreeString(exception.bstrHelpFile);
+    }
+    for (VARIANT& argument : arguments) {
+        VariantClear(&argument);
+    }
+    return hr;
+}
+
+ComPtr<IDispatch> DispatchObject(IDispatch* object,
+                                 PCWSTR name,
+                                 std::vector<VARIANT> arguments = {},
+                                 std::wstring* error = nullptr) {
+    VARIANT result;
+    VariantInit(&result);
+    ComPtr<IDispatch> found;
+    WORD flags = arguments.empty() ? DISPATCH_PROPERTYGET
+                                   : DISPATCH_METHOD | DISPATCH_PROPERTYGET;
+    if (SUCCEEDED(DispatchCall(object, name, flags, std::move(arguments),
+                               &result, error)) &&
+        result.vt == VT_DISPATCH && result.pdispVal) {
+        result.pdispVal->QueryInterface(IID_PPV_ARGS(found.Put()));
+    }
+    VariantClear(&result);
+    return found;
+}
+
+void DispatchPut(IDispatch* object, PCWSTR name, VARIANT value) {
+    DispatchCall(object, name, DISPATCH_PROPERTYPUT, {value}, nullptr);
+}
+
+// The Office apps used while converting, started when first needed and
+// closed when the work list is done.
+struct OfficeApps {
+    ComPtr<IDispatch> word;
+    ComPtr<IDispatch> excel;
+    ComPtr<IDispatch> powerPoint;
+    bool powerPointWasOpen = false;
+
+    IDispatch* Get(ConvertKind kind, std::wstring& error) {
+        ComPtr<IDispatch>& app = kind == ConvertKind::Word    ? word
+                                 : kind == ConvertKind::Excel ? excel
+                                                              : powerPoint;
+        if (app) {
+            return app.Get();
+        }
+        CLSID clsid;
+        if (FAILED(CLSIDFromProgID(OfficeProgId(kind), &clsid))) {
+            error = L"The Office app for this file isn't installed.";
+            return nullptr;
+        }
+        if (kind == ConvertKind::PowerPoint) {
+            // PowerPoint runs once for everyone, so if it's open already,
+            // DualPane borrows it and leaves it open afterwards.
+            ComPtr<IUnknown> running;
+            powerPointWasOpen =
+                SUCCEEDED(GetActiveObject(clsid, nullptr, running.Put())) &&
+                running;
+        }
+        if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER,
+                                    IID_PPV_ARGS(app.Put())))) {
+            error = L"The Office app didn't start.";
+            return nullptr;
+        }
+        const int kForceDisableMacros = 3;  // msoAutomationSecurityForceDisable
+        if (kind == ConvertKind::Word) {
+            DispatchPut(app.Get(), L"Visible", VariantBool(false));
+            DispatchPut(app.Get(), L"DisplayAlerts", VariantInt(0));
+            DispatchPut(app.Get(), L"AutomationSecurity",
+                        VariantInt(kForceDisableMacros));
+        } else if (kind == ConvertKind::Excel) {
+            DispatchPut(app.Get(), L"Visible", VariantBool(false));
+            DispatchPut(app.Get(), L"DisplayAlerts", VariantBool(false));
+            DispatchPut(app.Get(), L"AskToUpdateLinks", VariantBool(false));
+            DispatchPut(app.Get(), L"ScreenUpdating", VariantBool(false));
+            DispatchPut(app.Get(), L"AutomationSecurity",
+                        VariantInt(kForceDisableMacros));
+        } else if (!powerPointWasOpen) {
+            DispatchPut(app.Get(), L"DisplayAlerts", VariantInt(1));
+            DispatchPut(app.Get(), L"AutomationSecurity",
+                        VariantInt(kForceDisableMacros));
+        }
+        return app.Get();
+    }
+
+    void Close() {
+        if (word) {
+            DispatchCall(word.Get(), L"Quit", DISPATCH_METHOD, {VariantInt(0)},
+                         nullptr);
+            word.Reset();
+        }
+        if (excel) {
+            DispatchCall(excel.Get(), L"Quit", DISPATCH_METHOD, {}, nullptr);
+            excel.Reset();
+        }
+        if (powerPoint) {
+            if (!powerPointWasOpen) {
+                DispatchCall(powerPoint.Get(), L"Quit", DISPATCH_METHOD, {},
+                             nullptr);
+            }
+            powerPoint.Reset();
+        }
+    }
+};
+
+// A made-up password: Office ignores it for ordinary files, and for files
+// that need a password it fails instead of asking (no one would see it ask).
+constexpr WCHAR kNoPassword[] = L"DualPane-no-password";
+
+std::wstring ConvertOffice(OfficeApps& apps,
+                           const ConvertJob& job,
+                           const std::wstring& output) {
+    std::wstring error;
+    IDispatch* app = apps.Get(job.kind, error);
+    if (!app) {
+        return error;
+    }
+    const std::wstring& ext = job.extension;
+    std::wstring openError;
+    if (job.kind == ConvertKind::Word) {
+        ComPtr<IDispatch> documents = DispatchObject(app, L"Documents");
+        ComPtr<IDispatch> document;
+        if (documents) {
+            document = DispatchObject(
+                documents.Get(), L"Open",
+                {VariantText(job.input), VariantBool(false), VariantBool(true),
+                 VariantBool(false), VariantText(kNoPassword), VariantMissing(),
+                 VariantMissing(), VariantMissing(), VariantMissing(),
+                 VariantMissing(), VariantMissing(), VariantBool(false)},
+                &openError);
+        }
+        if (!document) {
+            return L"Word couldn't open it." +
+                   (openError.empty() ? L"" : L" " + openError);
+        }
+        // WdSaveFormat
+        int format = ext == L"pdf"    ? 17
+                     : ext == L"docx" ? 16
+                     : ext == L"doc"  ? 0
+                     : ext == L"rtf"  ? 6
+                     : ext == L"odt"  ? 23
+                                      : 2;  // Text
+        std::vector<VARIANT> args = {VariantText(output), VariantInt(format),
+                                     VariantMissing(), VariantMissing(),
+                                     VariantBool(false)};
+        if (ext == L"txt") {
+            for (int i = 0; i < 6; i++) {
+                args.push_back(VariantMissing());
+            }
+            args.push_back(VariantInt(65001));  // UTF-8
+        }
+        HRESULT hr = DispatchCall(document.Get(), L"SaveAs2", DISPATCH_METHOD,
+                                  std::move(args), nullptr, &error);
+        DispatchCall(document.Get(), L"Close", DISPATCH_METHOD, {VariantInt(0)},
+                     nullptr);
+        if (FAILED(hr)) {
+            return L"Word couldn't save it." +
+                   (error.empty() ? L"" : L" " + error);
+        }
+    } else if (job.kind == ConvertKind::Excel) {
+        ComPtr<IDispatch> workbooks = DispatchObject(app, L"Workbooks");
+        ComPtr<IDispatch> workbook;
+        if (workbooks) {
+            workbook = DispatchObject(
+                workbooks.Get(), L"Open",
+                {VariantText(job.input), VariantInt(0), VariantBool(true),
+                 VariantMissing(), VariantText(kNoPassword), VariantMissing(),
+                 VariantBool(true), VariantMissing(), VariantMissing(),
+                 VariantMissing(), VariantBool(false), VariantMissing(),
+                 VariantBool(false)},
+                &openError);
+        }
+        if (!workbook) {
+            return L"Excel couldn't open it." +
+                   (openError.empty() ? L"" : L" " + openError);
+        }
+        HRESULT hr;
+        if (ext == L"pdf") {
+            hr = DispatchCall(workbook.Get(), L"ExportAsFixedFormat",
+                              DISPATCH_METHOD,
+                              {VariantInt(0), VariantText(output)}, nullptr,
+                              &error);
+        } else {
+            // XlFileFormat. CSV is the UTF-8 kind (Excel 2016 and later),
+            // with this PC's list separator.
+            auto saveAs = [&](int format) {
+                std::vector<VARIANT> args = {VariantText(output),
+                                             VariantInt(format)};
+                for (int i = 0; i < 6; i++) {
+                    args.push_back(VariantMissing());
+                }
+                args.push_back(VariantBool(false));  // AddToMru
+                args.push_back(VariantMissing());
+                args.push_back(VariantMissing());
+                args.push_back(VariantBool(ext == L"csv"));  // Local
+                return DispatchCall(workbook.Get(), L"SaveAs", DISPATCH_METHOD,
+                                    std::move(args), nullptr, &error);
+            };
+            int format = ext == L"xlsx"  ? 51
+                         : ext == L"xls" ? 56
+                         : ext == L"ods" ? 60
+                                         : 62;
+            hr = saveAs(format);
+            if (FAILED(hr) && format == 62) {
+                error.clear();
+                hr = saveAs(6);  // Older Excel: plain CSV
+            }
+        }
+        DispatchCall(workbook.Get(), L"Close", DISPATCH_METHOD,
+                     {VariantBool(false)}, nullptr);
+        if (FAILED(hr)) {
+            return L"Excel couldn't save it." +
+                   (error.empty() ? L"" : L" " + error);
+        }
+    } else {
+        ComPtr<IDispatch> presentations = DispatchObject(app, L"Presentations");
+        ComPtr<IDispatch> presentation;
+        if (presentations) {
+            const int kTrue = -1, kFalse = 0;  // MsoTriState
+            presentation = DispatchObject(
+                presentations.Get(), L"Open",
+                {VariantText(job.input), VariantInt(kTrue), VariantInt(kFalse),
+                 VariantInt(kFalse)},
+                &openError);
+        }
+        if (!presentation) {
+            return L"PowerPoint couldn't open it." +
+                   (openError.empty() ? L"" : L" " + openError);
+        }
+        // PpSaveAsFileType
+        int format = ext == L"pdf"    ? 32
+                     : ext == L"pptx" ? 24
+                     : ext == L"ppt"  ? 1
+                                      : 35;  // OpenDocument
+        HRESULT hr = DispatchCall(presentation.Get(), L"SaveAs",
+                                  DISPATCH_METHOD,
+                                  {VariantText(output), VariantInt(format)},
+                                  nullptr, &error);
+        DispatchCall(presentation.Get(), L"Close", DISPATCH_METHOD, {},
+                     nullptr);
+        if (FAILED(hr)) {
+            return L"PowerPoint couldn't save it." +
+                   (error.empty() ? L"" : L" " + error);
+        }
+    }
+    if (GetFileAttributesW(output.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return L"The Office app didn't save the new file.";
+    }
+    return L"";
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The converting thread
+
+std::wstring ConvertPicture(const ConvertJob& job, const std::wstring& output) {
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.Put())))) {
+        return L"Windows' picture converter isn't available.";
+    }
+    int maxSide = kPictureSizes[std::clamp(job.options.pictureSize, 0, 4)];
+    ComPtr<IWICBitmap> bitmap;
+    PictureResult read = ReadPicture(factory.Get(), job.input, maxSide, bitmap);
+    if (read == PictureResult::Failed) {
+        return L"Windows couldn't read the picture.";
+    }
+    std::wstring error;
+    if (read == PictureResult::Done && job.extension != L"webp") {
+        WritePicture(factory.Get(), bitmap.Get(), output, job.extension,
+                     job.options.quality, error);
+        return error;
+    }
+
+    // WebP, or a picture Windows can't read: FFmpeg. Pictures Windows can
+    // read go through a PNG first, so they're the right way up.
+    if (job.ffmpeg.empty()) {
+        return read == PictureResult::CantRead
+                   ? L"Windows can't read this picture."
+                   : L"Saving WebP pictures needs FFmpeg.";
+    }
+    std::wstring input = job.input;
+    std::wstring temporary;
+    if (read == PictureResult::Done) {
+        WCHAR folder[MAX_PATH] = {}, name[MAX_PATH] = {};
+        GetTempPathW(ARRAYSIZE(folder), folder);
+        if (!GetTempFileNameW(folder, L"DP", 0, name)) {
+            return L"DualPane couldn't make a temporary file.";
+        }
+        DeleteFileW(name);
+        temporary = std::wstring(name) + L".png";
+        if (WritePicture(factory.Get(), bitmap.Get(), temporary, L"png", 0,
+                         error) != PictureResult::Done) {
+            return error;
+        }
+        input = temporary;
+    }
+    std::vector<std::wstring> args = {L"-hide_banner", L"-nostdin", L"-y",
+                                      L"-i", input, L"-frames:v", L"1"};
+    if (read == PictureResult::CantRead && maxSide > 0) {
+        std::wstring s = std::to_wstring(maxSide);
+        args.insert(args.end(),
+                    {L"-vf", L"scale='if(gt(iw,ih),min(" + s +
+                                 L",iw),-1)':'if(gt(iw,ih),-1,min(" + s +
+                                 L",ih))'"});
+    }
+    if (job.extension == L"webp") {
+        const PCWSTR kQualities[] = {L"95", L"85", L"70"};
+        args.insert(args.end(),
+                    {L"-c:v", L"libwebp", L"-quality",
+                     kQualities[std::clamp(job.options.quality, 0, 2)]});
+    } else if (job.extension == L"jpg") {
+        args.insert(args.end(), {L"-q:v", L"2"});
+    }
+    args.insert(args.end(), {L"-progress", L"pipe:1", L"-nostats", output});
+    error = RunFfmpeg(job.ffmpeg, args);
+    if (!temporary.empty()) {
+        DeleteFileW(temporary.c_str());
+    }
+    return error;
+}
+
+void ConvertThread() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    RetryMessageFilter filter;
+    IMessageFilter* oldFilter = nullptr;
+    CoRegisterMessageFilter(&filter, &oldFilter);
+    OfficeApps office;
+    for (;;) {
+        ConvertJob job;
+        {
+            std::lock_guard<std::mutex> lock(g_convert.mutex);
+            if (g_convert.jobs.empty() || g_convert.cancel) {
+                g_convert.jobs.clear();
+                g_convert.running = false;
+                break;
+            }
+            job = std::move(g_convert.jobs.front());
+            g_convert.jobs.pop_front();
+            g_convert.current = job.input.substr(job.input.find_last_of(L'\\') + 1);
+            g_convert.percent = -1;
+        }
+        PostConvertChanged();
+
+        std::wstring output = ConvertOutputPath(job.input, job.folder,
+                                                job.extension);
+        std::wstring error;
+        if (job.kind == ConvertKind::Picture) {
+            error = ConvertPicture(job, output);
+        } else if (job.kind == ConvertKind::Video ||
+                   job.kind == ConvertKind::Sound) {
+            error = RunFfmpeg(job.ffmpeg, MediaArguments(job, output));
+        } else {
+            error = ConvertOffice(office, job, output);
+        }
+        if (!error.empty()) {
+            DeleteFileW(output.c_str());
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_convert.mutex);
+            g_convert.done++;
+            g_convert.percent = -1;
+            if (error.empty()) {
+                g_convert.outputs.push_back(output);
+            } else if (!g_convert.cancel) {
+                g_convert.failures.push_back(
+                    job.input.substr(job.input.find_last_of(L'\\') + 1) +
+                    L": " + error);
+            }
+        }
+        PostConvertChanged();
+    }
+    office.Close();
+    CoRegisterMessageFilter(oldFilter, nullptr);
+    CoUninitialize();
+    if (g.main) {
+        PostMessageW(g.main, kConvertFinished, 0, 0);
+    }
+}
+
+bool ConversionsRunning() {
+    std::lock_guard<std::mutex> lock(g_convert.mutex);
+    return g_convert.running;
+}
+
+void CancelConversions() {
+    std::lock_guard<std::mutex> lock(g_convert.mutex);
+    if (!g_convert.running) {
+        return;
+    }
+    g_convert.cancel = true;
+    g_convert.cancelled = true;
+    g_convert.jobs.clear();
+    if (g_convert.process) {
+        TerminateProcess(g_convert.process, 1);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The progress panel, at the bottom right of the window
+
+void PlaceConvertPanel() {
+    if (!g_convertPanel || !IsWindowVisible(g_convertPanel)) {
+        return;
+    }
+    RECT client;
+    GetClientRect(g.main, &client);
+    POINT corner = {client.right, client.bottom};
+    ClientToScreen(g.main, &corner);
+    int width = S(360), height = S(84);
+    SetWindowPos(g_convertPanel, nullptr, corner.x - width - S(16),
+                 corner.y - height - S(40), width, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(g_convertCancel, nullptr, width - S(12) - S(92), S(10), S(92),
+                 S(30), SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void ShowConvertPanel() {
+    if (!g_convertPanel) {
+        g_convertPanel = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kConvertPanelClass, L"",
+            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN, 0, 0, 0, 0, g.main,
+            nullptr, g.instance, nullptr);
+        if (!g_convertPanel) {
+            return;
+        }
+        StyleDialogWindow(g_convertPanel, true);
+        g_convertCancel = CreateButton(g_convertPanel, 1, kGlyphClose,
+                                       L"Cancel", L"Stop converting");
+    }
+    if (!IsWindowVisible(g_convertPanel)) {
+        ShowWindow(g_convertPanel, SW_SHOWNOACTIVATE);
+    }
+    PlaceConvertPanel();
+    InvalidateRect(g_convertPanel, nullptr, FALSE);
+}
+
+void PaintConvertPanel(HWND hWnd, HDC dc) {
+    RECT rc;
+    GetClientRect(hWnd, &rc);
+    FillRect(dc, &rc, g.barBrush);
+    int total, done, percent;
+    std::wstring current;
+    {
+        std::lock_guard<std::mutex> lock(g_convert.mutex);
+        total = g_convert.total;
+        done = g_convert.done;
+        percent = g_convert.percent;
+        current = g_convert.current;
+    }
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    int margin = S(14);
+    RECT heading = {margin, S(10), rc.right - S(12) - S(92) - S(8), S(30)};
+    std::wstring title =
+        total > 1 ? L"Converting " + std::to_wstring(std::min(done + 1, total)) +
+                        L" of " + std::to_wstring(total)
+                  : L"Converting";
+    SetTextColor(dc, g.colors.text);
+    DrawTextW(dc, title.c_str(), -1, &heading,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+    RECT detail = {margin, S(32), rc.right - margin, S(52)};
+    std::wstring line = current;
+    if (percent >= 0) {
+        line += L"  \x00B7  " + std::to_wstring(percent) + L"%";
+    }
+    SetTextColor(dc, g.colors.subtle);
+    DrawTextW(dc, line.c_str(), -1, &detail,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS |
+                  DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+
+    // The bar: files done, plus how far along the current one is.
+    RECT track = {margin, S(60), rc.right - margin, S(60) + S(4)};
+    HBRUSH trackBrush = CreateSolidBrush(g.colors.border);
+    FillRect(dc, &track, trackBrush);
+    DeleteObject(trackBrush);
+    double fraction =
+        total > 0 ? (done + std::max(percent, 0) / 100.0) / total : 0;
+    RECT fill = track;
+    fill.right = track.left + static_cast<LONG>((track.right - track.left) *
+                                                std::clamp(fraction, 0.0, 1.0));
+    HBRUSH accent = CreateSolidBrush(g.colors.accent);
+    FillRect(dc, &fill, accent);
+    DeleteObject(accent);
+}
+
+LRESULT CALLBACK ConvertPanelProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                  LPARAM lParam) {
+    switch (uMsg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            HDC memory = CreateCompatibleDC(dc);
+            HBITMAP bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ old = SelectObject(memory, bitmap);
+            PaintConvertPanel(hWnd, memory);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, old);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == 1 && HIWORD(wParam) == BN_CLICKED) {
+                CancelConversions();
+                return 0;
+            }
+            break;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// When the work list is done: select the new files and say what didn't work.
+void OnConvertFinished() {
+    std::vector<std::wstring> outputs;
+    std::vector<std::wstring> failures;
+    {
+        std::lock_guard<std::mutex> lock(g_convert.mutex);
+        if (g_convert.running) {
+            return;  // More was added; it carries on
+        }
+        outputs = std::move(g_convert.outputs);
+        failures = std::move(g_convert.failures);
+        g_convert.outputs.clear();
+        g_convert.failures.clear();
+        g_convert.total = 0;
+        g_convert.done = 0;
+        g_convert.percent = -1;
+        g_convert.current.clear();
+        g_convert.cancel = false;
+        g_convert.cancelled = false;
+    }
+    if (g_convertPanel) {
+        ShowWindow(g_convertPanel, SW_HIDE);
+    }
+
+    // Select the new files in a pane showing their folder.
+    if (!outputs.empty()) {
+        std::wstring folder =
+            outputs.front().substr(0, outputs.front().find_last_of(L'\\'));
+        for (Pane* pane : g.panes) {
+            Pidl shown = GetPaneFolder(pane);
+            std::wstring shownPath = PidlName(shown.Get(), SIGDN_FILESYSPATH);
+            while (!shownPath.empty() && shownPath.back() == L'\\') {
+                shownPath.pop_back();
+            }
+            if (_wcsicmp(shownPath.c_str(), folder.c_str()) != 0) {
+                continue;
+            }
+            pane->pendingSelect.clear();
+            for (const std::wstring& output : outputs) {
+                size_t slash = output.find_last_of(L'\\');
+                if (_wcsicmp(output.substr(0, slash).c_str(), folder.c_str()) ==
+                    0) {
+                    pane->pendingSelect.push_back(output.substr(slash + 1));
+                }
+            }
+            pane->pendingSelectFolder = folder;
+            pane->pendingSelectUntil = GetTickCount64() + 10000;
+            pane->pendingMove = false;
+            break;
+        }
+    }
+
+    if (!failures.empty()) {
+        std::wstring body;
+        size_t shown = std::min<size_t>(failures.size(), 6);
+        for (size_t i = 0; i < shown; i++) {
+            body += failures[i] + L"\n";
+        }
+        if (failures.size() > shown) {
+            body += L"And " + std::to_wstring(failures.size() - shown) +
+                    L" more.";
+        }
+        ShowMessage(failures.size() == 1 && outputs.empty()
+                        ? L"The file wasn't converted"
+                        : std::to_wstring(failures.size()) +
+                              (failures.size() == 1 ? L" file wasn't converted"
+                                                    : L" files weren't converted"),
+                    body, {{kGlyphClose, L"Close"}});
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The "Convert to" menu
+
+enum : UINT {
+    kConvertTargetFirst = 0x7200,  // + index into kConvertTargets
+    kConvertToOtherPane = 0x7280,
+    kConvertPictureSizeFirst = 0x7290,
+    kConvertVideoSizeFirst = 0x72A0,
+    kConvertQualityFirst = 0x72B0,
+};
+
+PCWSTR ConvertKindHeading(ConvertKind kind) {
+    switch (kind) {
+        case ConvertKind::Picture: return L"Pictures";
+        case ConvertKind::Video: return L"Videos";
+        case ConvertKind::Sound: return L"Sound";
+        case ConvertKind::Word: return L"Word documents";
+        case ConvertKind::Excel: return L"Excel workbooks";
+        case ConvertKind::PowerPoint: return L"PowerPoint presentations";
+        default: return L"";
+    }
+}
+
+WCHAR ConvertKindGlyph(ConvertKind kind) {
+    switch (kind) {
+        case ConvertKind::Picture: return kGlyphPicture;
+        case ConvertKind::Video: return kGlyphVideo;
+        case ConvertKind::Sound: return kGlyphSound;
+        default: return kGlyphDocument;
+    }
+}
+
+// Whether a target is worth offering for these files: not the format they're
+// all in already (pictures and videos excepted, as they may be made
+// smaller), and only what this PC can do.
+bool OfferConvertTarget(const ConvertTarget& target,
+                        const std::vector<std::wstring>& files) {
+    if (target.kind == ConvertKind::Picture && target.extension ==
+                                                   std::wstring(L"heic") &&
+        !CanSaveHeic()) {
+        return false;
+    }
+    if (target.kind == ConvertKind::Picture ||
+        target.kind == ConvertKind::Video) {
+        return true;
+    }
+    auto same = [](std::wstring ext, const std::wstring& target) {
+        if (ext == L"jpeg") ext = L"jpg";
+        return ext == target;
+    };
+    for (const std::wstring& file : files) {
+        if (ConvertKindOf(file) != target.kind) {
+            continue;
+        }
+        std::wstring ext = LowerText(PathFindExtensionW(file.c_str()));
+        if (!ext.empty()) {
+            ext.erase(0, 1);
+        }
+        if (!same(ext, target.extension)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AddConvertTargets(HMENU menu,
+                       ConvertKind kind,
+                       const std::vector<std::wstring>& files) {
+    for (size_t i = 0; i < ARRAYSIZE(kConvertTargets); i++) {
+        const ConvertTarget& target = kConvertTargets[i];
+        if (target.kind == kind && OfferConvertTarget(target, files)) {
+            AddCompactCommand(menu, kConvertTargetFirst + static_cast<UINT>(i),
+                              target.label, 0);
+        }
+    }
+}
+
+// The submenu for the selected files, or nullptr if none can be converted.
+HMENU BuildConvertMenu(const std::vector<std::wstring>& files) {
+    LoadConvertOptions();
+    std::vector<ConvertKind> kinds;
+    for (const std::wstring& file : files) {
+        ConvertKind kind = ConvertKindOf(file);
+        if (kind == ConvertKind::None ||
+            (IsOfficeKind(kind) && !OfficeAppInstalled(kind))) {
+            continue;
+        }
+        if (std::find(kinds.begin(), kinds.end(), kind) == kinds.end()) {
+            kinds.push_back(kind);
+        }
+    }
+    if (kinds.empty()) {
+        return nullptr;
+    }
+    std::sort(kinds.begin(), kinds.end());
+    HMENU menu = CreateCompactPopup();
+    if (kinds.size() == 1) {
+        AddConvertTargets(menu, kinds[0], files);
+    } else {
+        for (ConvertKind kind : kinds) {
+            HMENU sub = CreateCompactPopup();
+            AddConvertTargets(sub, kind, files);
+            if (GetMenuItemCount(sub) == 0) {
+                DestroyMenu(sub);
+                continue;
+            }
+            auto item = std::make_unique<CompactMenuItem>();
+            item->text = ConvertKindHeading(kind);
+            item->glyph = ConvertKindGlyph(kind);
+            AddCompactItem(menu, 0, std::move(item), sub);
+        }
+    }
+    if (GetMenuItemCount(menu) == 0) {
+        DestroyMenu(menu);
+        return nullptr;
+    }
+
+    AddCompactSeparator(menu);
+    AddCompactCommand(menu, kConvertToOtherPane, L"Put copies in the other pane",
+                      0)
+        ->checked = g_convertOptions.toOtherPane;
+    auto has = [&](ConvertKind kind) {
+        return std::find(kinds.begin(), kinds.end(), kind) != kinds.end();
+    };
+    if (has(ConvertKind::Picture)) {
+        HMENU sizes = CreateCompactPopup();
+        for (size_t i = 0; i < ARRAYSIZE(kPictureSizes); i++) {
+            std::wstring label =
+                kPictureSizes[i] ? L"Longest side " +
+                                       std::to_wstring(kPictureSizes[i]) +
+                                       L" pixels"
+                                 : L"Original size";
+            AddCompactCommand(sizes, kConvertPictureSizeFirst + static_cast<UINT>(i),
+                              label, 0)
+                ->checked = g_convertOptions.pictureSize == static_cast<int>(i);
+        }
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = L"Picture size";
+        AddCompactItem(menu, 0, std::move(item), sizes);
+    }
+    if (has(ConvertKind::Video)) {
+        HMENU sizes = CreateCompactPopup();
+        for (size_t i = 0; i < ARRAYSIZE(kVideoSizes); i++) {
+            std::wstring label = kVideoSizes[i]
+                                     ? std::to_wstring(kVideoSizes[i]) + L"p"
+                                     : L"Original size";
+            AddCompactCommand(sizes, kConvertVideoSizeFirst + static_cast<UINT>(i),
+                              label, 0)
+                ->checked = g_convertOptions.videoSize == static_cast<int>(i);
+        }
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = L"Video size";
+        AddCompactItem(menu, 0, std::move(item), sizes);
+    }
+    if (has(ConvertKind::Picture) || has(ConvertKind::Video) ||
+        has(ConvertKind::Sound)) {
+        HMENU qualities = CreateCompactPopup();
+        for (int i = 0; i < 3; i++) {
+            AddCompactCommand(qualities, kConvertQualityFirst + i,
+                              kQualityNames[i], 0)
+                ->checked = g_convertOptions.quality == i;
+        }
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = L"Quality";
+        AddCompactItem(menu, 0, std::move(item), qualities);
+    }
+    return menu;
+}
+
+// Adds the files to the work list and starts converting.
+void StartConversion(Pane* pane,
+                     const std::vector<std::wstring>& files,
+                     ConvertKind kind,
+                     const std::wstring& extension) {
+    std::vector<std::wstring> chosen;
+    for (const std::wstring& file : files) {
+        if (ConvertKindOf(file) == kind) {
+            chosen.push_back(file);
+        }
+    }
+    if (chosen.empty()) {
+        return;
+    }
+    std::wstring ffmpeg;
+    if (kind == ConvertKind::Video || kind == ConvertKind::Sound ||
+        extension == L"webp") {
+        ffmpeg = GetFfmpeg();
+        if (ffmpeg.empty()) {
+            return;
+        }
+    } else if (kind == ConvertKind::Picture) {
+        ffmpeg = FindFfmpeg();  // For pictures Windows can't read
+    }
+
+    std::wstring otherFolder;
+    if (g_convertOptions.toOtherPane) {
+        Pidl other = GetPaneFolder(g.panes[1 - pane->index]);
+        otherFolder = PidlName(other.Get(), SIGDN_FILESYSPATH);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_convert.mutex);
+        if (!g_convert.running) {
+            g_convert.total = 0;
+            g_convert.done = 0;
+            g_convert.cancel = false;
+            g_convert.cancelled = false;
+        }
+        for (const std::wstring& file : chosen) {
+            ConvertJob job;
+            job.kind = kind;
+            job.input = file;
+            job.extension = extension;
+            job.folder = !otherFolder.empty()
+                             ? otherFolder
+                             : file.substr(0, file.find_last_of(L'\\'));
+            job.ffmpeg = ffmpeg;
+            job.options = g_convertOptions;
+            g_convert.jobs.push_back(std::move(job));
+            g_convert.total++;
+        }
+        if (!g_convert.running) {
+            g_convert.running = true;
+            std::thread(ConvertThread).detach();
+        }
+    }
+    ShowConvertPanel();
+}
+
+// Runs a command from the "Convert to" menu. Returns false if it isn't one.
+bool HandleConvertCommand(UINT command,
+                          Pane* pane,
+                          const std::vector<std::wstring>& files) {
+    if (command >= kConvertTargetFirst &&
+        command < kConvertTargetFirst + ARRAYSIZE(kConvertTargets)) {
+        const ConvertTarget& target = kConvertTargets[command - kConvertTargetFirst];
+        StartConversion(pane, files, target.kind, target.extension);
+    } else if (command == kConvertToOtherPane) {
+        g_convertOptions.toOtherPane = !g_convertOptions.toOtherPane;
+        SaveConvertOptions();
+    } else if (command >= kConvertPictureSizeFirst &&
+               command < kConvertPictureSizeFirst + ARRAYSIZE(kPictureSizes)) {
+        g_convertOptions.pictureSize = command - kConvertPictureSizeFirst;
+        SaveConvertOptions();
+    } else if (command >= kConvertVideoSizeFirst &&
+               command < kConvertVideoSizeFirst + ARRAYSIZE(kVideoSizes)) {
+        g_convertOptions.videoSize = command - kConvertVideoSizeFirst;
+        SaveConvertOptions();
+    } else if (command >= kConvertQualityFirst &&
+               command < kConvertQualityFirst + 3) {
+        g_convertOptions.quality = command - kConvertQualityFirst;
+        SaveConvertOptions();
+    } else {
+        return false;
+    }
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Layout
 
 void LayoutPane(Pane* pane) {
@@ -9828,11 +11679,23 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             if (g.panes[0] && g.panes[1]) {
                 LayoutMain();
             }
+            PlaceConvertPanel();
             return 0;
 
         case WM_MOVE:
             HideSuggestions();
+            PlaceConvertPanel();
             break;
+
+        case kConvertChanged:
+            if (g_convertPanel) {
+                InvalidateRect(g_convertPanel, nullptr, FALSE);
+            }
+            return 0;
+
+        case kConvertFinished:
+            OnConvertFinished();
+            return 0;
 
         case WM_ERASEBKGND:
             return 1;
@@ -10047,6 +11910,18 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             return 0;
 
         case WM_CLOSE:
+            if (ConversionsRunning()) {
+                if (ShowMessage(L"Stop converting?",
+                                L"DualPane is still converting files. If it "
+                                L"closes now, the file it's working on isn't "
+                                L"finished. Files already converted are kept.",
+                                {{kGlyphClose, L"Stop and close"},
+                                 {kGlyphConvert, L"Keep converting"}},
+                                1) != 0) {
+                    return 0;
+                }
+                CancelConversions();
+            }
             SaveSettings();
             DestroyWindow(hWnd);
             return 0;
@@ -10376,6 +12251,16 @@ bool RegisterClasses() {
     rename.hCursor = LoadCursor(nullptr, IDC_ARROW);
     rename.lpszClassName = kRenameClass;
     if (!RegisterClassExW(&rename)) {
+        return false;
+    }
+
+    WNDCLASSEXW convert = {sizeof(convert)};
+    convert.lpfnWndProc = ConvertPanelProc;
+    convert.hInstance = g.instance;
+    convert.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    convert.lpszClassName = kConvertPanelClass;
+    convert.style = CS_DROPSHADOW;
+    if (!RegisterClassExW(&convert)) {
         return false;
     }
 

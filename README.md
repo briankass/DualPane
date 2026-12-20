@@ -225,6 +225,47 @@ menu). Type a new name pattern and see every new name before anything changes:
 
 With one item selected, F2 renames it in place as usual.
 
+## Converting files
+
+Right-click files and choose **Convert to**. The list shows only formats that
+fit what's selected; with different kinds of files selected, each kind gets
+its own submenu. The originals aren't changed, and the converted copies go to
+the **other pane's folder** (or the same folder, if you turn off **Put copies
+in the other pane**). A name that's taken gets (2), (3) and so on. A small
+panel at the bottom right shows progress, with a Cancel button, and the new
+files are selected when it's done.
+
+| Files | Can become |
+|---|---|
+| Pictures (JPG, PNG, HEIC, WebP, GIF, BMP, TIFF, ...) | JPG, PNG, WebP, HEIC, GIF, BMP, TIFF |
+| Videos (MP4, WebM, MKV, MOV, AVI, WMV, ...) | MP4, MKV, WebM, MOV, a GIF animation, or just the sound as MP3, M4A or WAV |
+| Sound (MP3, M4A, WAV, FLAC, OGG, WMA, ...) | MP3, M4A, WAV, FLAC, OGG, WMA |
+| Word documents | PDF, DOCX, DOC, RTF, ODT, TXT |
+| Excel workbooks | PDF, XLSX, XLS, CSV (one sheet), ODS |
+| PowerPoint presentations | PDF, PPTX, PPT, ODP |
+
+The same menu has **Picture size** (the longest side, from 800 to 3840
+pixels), **Video size** (1080p, 720p or 480p) and **Quality** (Best,
+Balanced or Smaller files). DualPane remembers them.
+
+* **Pictures** are converted by Windows itself. Photos from phones are turned
+  the right way up, and transparent areas become white in formats without
+  transparency (JPG, BMP, HEIC). Saving HEIC needs Microsoft's free "HEIF
+  Image Extensions".
+* **Sound and video** (and WebP pictures) are converted by
+  [FFmpeg](https://ffmpeg.org/), which comes with DualPane as `ffmpeg.exe`.
+  If it isn't next to `DualPane.exe` (the self-updater only replaces
+  DualPane.exe), DualPane offers to download it from the latest release, and
+  checks it the same way as updates. A copy of FFmpeg installed elsewhere
+  (for example with `winget install ffmpeg`) is used too.
+* **Word, Excel and PowerPoint files** are converted by the Office apps
+  installed on the PC, out of sight, with macros turned off. These choices
+  only appear when Office is installed. Files that need a password aren't
+  converted.
+
+FFmpeg is licensed under the GPL version 3; `FFmpeg-NOTICE.txt` and
+`FFmpeg-LICENSE.txt` in the zip say where its source code is.
+
 ## Updates
 
 DualPane checks GitHub for a newer version a few seconds after it starts. If
@@ -250,8 +291,8 @@ version as the program name.
 DualPane keeps its settings in `DualPane.ini` next to the .exe. If that folder
 can't be written to, it uses `%APPDATA%\DualPane\DualPane.ini` instead. It
 remembers each pane's folder, the window position and size, the divider
-position, the active pane, your favorites, recent folders and the Quick
-Share button's folder.
+position, the active pane, your favorites, recent folders, the Quick
+Share button's folder and the Convert to choices.
 
 To show a navigation pane (the folder tree) in each pane, choose
 **View > Navigation pane**. DualPane remembers it.
@@ -260,7 +301,8 @@ You can also start it with folders: `DualPane.exe "C:\Left folder" "D:\Right fol
 
 ## Building
 
-DualPane is one C++ file with no dependencies beyond Windows itself.
+DualPane is one C++ file with no dependencies beyond Windows itself. (The
+release workflow also downloads FFmpeg's Windows build to ship alongside it.)
 
 On Linux, or on Windows with [MSYS2](https://www.msys2.org/), install the
 MinGW-w64 toolchain and run `./build.sh`. The result is

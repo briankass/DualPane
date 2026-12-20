@@ -348,6 +348,9 @@ struct ReleaseInfo {
     std::string exeUrl;    // Download link for DualPane.exe, if attached
     int64_t exeSize = 0;
     std::string exeSha256; // Lowercase hex, if GitHub gave one
+    std::string ffmpegUrl;     // ffmpeg.exe, for converting sound and video
+    int64_t ffmpegSize = 0;
+    std::string ffmpegSha256;
 };
 
 // Reads GitHub's /releases/latest answer. Returns false if it isn't a usable
@@ -383,15 +386,27 @@ inline bool ParseLatestRelease(const std::string& body, ReleaseInfo& out) {
             for (char c : name) {
                 lower += (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
             }
-            if (lower != "dualpane.exe") {
+            std::string* url = nullptr;
+            int64_t* size = nullptr;
+            std::string* sha256 = nullptr;
+            if (lower == "dualpane.exe") {
+                url = &out.exeUrl;
+                size = &out.exeSize;
+                sha256 = &out.exeSha256;
+            } else if (lower == "ffmpeg.exe") {
+                url = &out.ffmpegUrl;
+                size = &out.ffmpegSize;
+                sha256 = &out.ffmpegSha256;
+            } else {
                 continue;
             }
-            out.exeUrl = asset.StringAt("browser_download_url");
-            out.exeSize = static_cast<int64_t>(asset.NumberAt("size"));
+            *url = asset.StringAt("browser_download_url");
+            *size = static_cast<int64_t>(asset.NumberAt("size"));
+            sha256->clear();
             std::string digest = asset.StringAt("digest");
             if (digest.rfind("sha256:", 0) == 0) {
                 for (char c : digest.substr(7)) {
-                    out.exeSha256 +=
+                    *sha256 +=
                         (c >= 'A' && c <= 'F') ? static_cast<char>(c + 32) : c;
                 }
             }
@@ -400,6 +415,9 @@ inline bool ParseLatestRelease(const std::string& body, ReleaseInfo& out) {
     // Only downloads from GitHub itself are used.
     if (out.exeUrl.rfind("https://github.com/", 0) != 0) {
         out.exeUrl.clear();
+    }
+    if (out.ffmpegUrl.rfind("https://github.com/", 0) != 0) {
+        out.ffmpegUrl.clear();
     }
     return true;
 }

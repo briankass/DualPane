@@ -49,10 +49,49 @@ jobs:
       - name: Build
         run: sh build.sh
 
+      # FFmpeg converts sound and video. This is the GPL build from
+      # BtbN/FFmpeg-Builds (the builds FFmpeg's own download page links to
+      # for Windows), checked against the checksum published with it.
+      - name: Get FFmpeg
+        run: |
+          base=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest
+          name=ffmpeg-n8.1-latest-win64-gpl-8.1.zip
+          mkdir -p ffmpeg-download
+          cd ffmpeg-download
+          curl -fsSL --retry 3 -o checksums.sha256 "$base/checksums.sha256"
+          curl -fsSL --retry 3 -o "$name" "$base/$name"
+          grep " $name\$" checksums.sha256 > expected.sha256
+          sha256sum -c expected.sha256
+          unzip -q "$name"
+          exe=$(find . -path '*/bin/ffmpeg.exe' | head -n 1)
+          test -n "$exe"
+          cp "$exe" ../build/ffmpeg.exe
+          license=$(find . -maxdepth 2 -name 'LICENSE*' | head -n 1)
+          if [ -n "$license" ]; then
+            cp "$license" ../build/FFmpeg-LICENSE.txt
+          else
+            curl -fsSL --retry 3 -o ../build/FFmpeg-LICENSE.txt \
+              https://raw.githubusercontent.com/FFmpeg/FFmpeg/master/COPYING.GPLv3
+          fi
+          version=$(strings -a ../build/ffmpeg.exe | grep -m1 -oE 'n8\.1[^ "]*' || true)
+          {
+            echo "ffmpeg.exe is FFmpeg ${version:-8.1}, a free program licensed under"
+            echo "the GNU General Public License version 3 (see FFmpeg-LICENSE.txt)."
+            echo "DualPane runs it to convert sound and video; it is a separate program."
+            echo
+            echo "This build comes from https://github.com/BtbN/FFmpeg-Builds ($name)."
+            echo "FFmpeg's source code: https://github.com/FFmpeg/FFmpeg"
+            echo "The scripts and source of the libraries in this build:"
+            echo "https://github.com/BtbN/FFmpeg-Builds"
+          } > ../build/FFmpeg-NOTICE.txt
+          cat ../build/FFmpeg-NOTICE.txt
+          ls -l ../build/ffmpeg.exe
+
       - name: Package
         run: |
           mkdir -p dist/DualPane
           cp build/DualPane.exe README.md dist/DualPane/
+          cp build/ffmpeg.exe build/FFmpeg-LICENSE.txt build/FFmpeg-NOTICE.txt dist/DualPane/
           cd dist
           zip -r DualPane.zip DualPane
 
@@ -68,7 +107,9 @@ jobs:
           else
             set -- --generate-notes
           fi
-          # DualPane.exe on its own is what DualPane's updater downloads.
+          # DualPane.exe on its own is what DualPane's updater downloads, and
+          # ffmpeg.exe what it downloads the first time it converts video.
           gh release create "$TAG" dist/DualPane.zip build/DualPane.exe \
+            build/ffmpeg.exe \
             --target "$GITHUB_SHA" \
             --title "$title" "$@"
