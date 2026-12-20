@@ -140,8 +140,10 @@ Right-clicking files or folders shows a compact menu like File Explorer's in
 Windows 11. Windows only lets File Explorer use its own compact menu, so
 DualPane draws one that looks and works the same way:
 
-* A row of buttons: Cut, Copy, Rename, Share, **Quick Share** (when it's
-  installed) and Delete.
+* A row of buttons: Cut, Copy, Move, Rename, Share, **Quick Share** (when
+  it's installed) and Delete. Copy puts the items on the clipboard;
+  right-click it to copy them to the other pane instead. Move moves them to
+  the other pane.
 * Open, Open in other pane (folders), Open with, Copy as path
   (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
   (folders) and Properties.

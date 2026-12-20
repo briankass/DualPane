@@ -5728,7 +5728,7 @@ constexpr WCHAR kGlyphSettings = 0xE713;
 constexpr WCHAR kGlyphMore = 0xE712;
 constexpr WCHAR kGlyphAdmin = 0xE7EF;
 
-enum class TopAction { Cut, Copy, Rename, Share, QuickShare, Delete };
+enum class TopAction { Cut, Copy, Move, Rename, Share, QuickShare, Delete };
 
 // One item of the menu. Drawn by DualPane (see MeasureCompactItem and
 // DrawCompactItem), like the path bar's menus.
@@ -5765,6 +5765,7 @@ struct CompactMenu {
     std::vector<OpenWithApp> apps;
     int hot = -1;                 // The button under the mouse in the top row
     bool topRowSelected = false;
+    bool rightClick = false;      // The menu was closed with the right button
     HWND topRowWindow = nullptr;  // The menu window showing the top row
     RECT topRowRect = {};         // In that window's client coordinates
     HHOOK hook = nullptr;
@@ -6258,6 +6259,17 @@ LRESULT CALLBACK CompactMenuFilter(int code, WPARAM wParam, LPARAM lParam) {
     if (code == MSGF_MENU && g_compact.topRowWindow) {
         auto* msg = reinterpret_cast<MSG*>(lParam);
         int count = static_cast<int>(g_compact.buttons.size());
+        switch (msg->message) {
+            case WM_RBUTTONUP:
+            case WM_NCRBUTTONUP:
+                g_compact.rightClick = true;
+                break;
+            case WM_LBUTTONUP:
+            case WM_NCLBUTTONUP:
+            case WM_KEYDOWN:
+                g_compact.rightClick = false;
+                break;
+        }
         if (msg->message == WM_MOUSEMOVE && count > 0) {
             POINT pt = msg->pt;
             ScreenToClient(g_compact.topRowWindow, &pt);
@@ -6558,7 +6570,11 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         addButton(TopAction::Cut, L"Cut", kGlyphCut, id);
     }
     if (UINT id = findVerb(L"copy")) {
+        // Right-click it to copy to the other pane instead.
         addButton(TopAction::Copy, L"Copy", kGlyphCopy, id);
+    }
+    if (findVerb(L"cut")) {
+        addButton(TopAction::Move, L"Move", kGlyphMove, 0);
     }
     if (canRename) {
         addButton(TopAction::Rename, L"Rename", kGlyphRename, 0);
@@ -6708,6 +6724,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     }
     g_compact.active = false;
     int hot = g_compact.hot;
+    bool rightClick = g_compact.rightClick;
     DestroyMenu(menu);
     for (auto& item : g_compact.items) {
         if (item->icon) {
@@ -6724,6 +6741,10 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         const TopButton& button = g_compact.buttons[hot];
         if (button.action == TopAction::Rename) {
             folderView->DoRename();
+        } else if (button.action == TopAction::Move) {
+            TransferSelection(true);
+        } else if (button.action == TopAction::Copy && rightClick) {
+            TransferSelection(false);
         } else if (button.classicId) {
             InvokeClassicCommand(contextMenu.Get(), owner, button.classicId,
                                  pt);
