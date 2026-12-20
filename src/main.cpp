@@ -61,6 +61,7 @@ enum : int {
     ID_MORE,
     ID_UPDATE,
     ID_INBOX,
+    ID_RECENT,
     ID_BACK = 2001,
     ID_FORWARD,
     ID_UP,
@@ -91,6 +92,7 @@ constexpr WCHAR kGlyphPreview = 0xE8A1;
 constexpr WCHAR kGlyphCheckbox = 0xE739;
 constexpr WCHAR kGlyphCheckboxChecked = 0xE73A;
 constexpr WCHAR kGlyphStarFilled = 0xE735;
+constexpr WCHAR kGlyphHistory = 0xE81C;
 
 // Menu commands for the Sort and View menus.
 enum : UINT {
@@ -113,6 +115,7 @@ enum : UINT {
     IDM_CLASSIC_MENU,
     IDM_JUMP,
     IDM_SHOW_INBOX,
+    IDM_RECENT,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -246,6 +249,7 @@ struct App {
     bool menuQuickShare = true;   // Quick Share button on the right-click menu
     bool menuNanaZip = true;      // NanaZip on the right-click menu
     HWND inboxButton = nullptr;   // Quick Share
+    HWND recentButton = nullptr;  // On the favorites bar
     bool showInbox = true;
     std::wstring inboxFolder;     // Empty: Downloads (or Downloads\Quick Share)
     ULONGLONG inboxSeen = 0;      // Files created after this are new
@@ -405,6 +409,7 @@ void SaveRecentFolders();
 void SaveInboxSettings();
 void HideSuggestions();
 void UpdateSuggestions(Pane* pane);
+void ShowRecentFiles(Pane* pane);
 void SetInboxButtonShown(bool show);
 bool ShowBatchRename(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
@@ -2541,6 +2546,7 @@ void UpdateStatus(Pane* pane) {
 constexpr size_t kMaxFavorites = 100;
 
 struct FavoritesBarState {
+    int firstX = 0;  // Where the first favorite starts, after Recent
     int hot = -1;
     int pressed = -1;
     bool pressedOtherPane = false;
@@ -2783,9 +2789,21 @@ void LayoutFavoritesBar() {
     SelectObject(dc, oldFont);
     ReleaseDC(g.favoritesBar, dc);
 
-    int available = rc.right - S(8);
-    int limit = total > available ? available - overflowWidth : available;
+    // The Recent button comes first, then a thin line, then the favorites.
     int x = S(8);
+    if (!g.recentButton) {
+        g.recentButton = CreateButton(
+            g.favoritesBar, ID_RECENT, kGlyphHistory, L"Recent",
+            L"Files changed or added in the past week (Ctrl+click: other pane)");
+    }
+    int recentWidth = LabelButtonWidth(g.recentButton);
+    SetWindowPos(g.recentButton, nullptr, x, top, recentWidth, chipHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    x += recentWidth + S(14);
+    g_bar.firstX = x;
+
+    int available = rc.right - S(8);
+    int limit = total > available - x ? available - overflowWidth : available;
     g_bar.visibleCount = 0;
     for (size_t i = 0; i < g_favorites.size(); i++) {
         if (x + widths[i] > limit) {
@@ -2843,7 +2861,7 @@ void FillRoundRect(HDC dc, RECT rc, COLORREF color) {
 // The x position of the gap before favorite `index` (or after the last).
 int FavoriteGapX(int index) {
     if (g_bar.visibleCount == 0) {
-        return S(6);
+        return g_bar.firstX - S(2);
     }
     if (index < g_bar.visibleCount) {
         return g_favorites[index].rect.left - S(2);
@@ -2880,9 +2898,18 @@ void PaintFavoritesBar(HDC dc) {
     SetBkMode(dc, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(dc, g.textFont);
 
+    // A thin line between the Recent button and the favorites.
+    if (g_bar.firstX > 0) {
+        RECT line = {g_bar.firstX - S(8), rc.top + S(9),
+                     g_bar.firstX - S(8) + std::max(1, S(1)), rc.bottom - S(9)};
+        HBRUSH brush = CreateSolidBrush(g.colors.border);
+        FillRect(dc, &line, brush);
+        DeleteObject(brush);
+    }
+
     if (g_favorites.empty()) {
         RECT hint = rc;
-        hint.left += S(14);
+        hint.left = g_bar.firstX + S(6);
         SetTextColor(dc, g.colors.subtle);
         PCWSTR text =
             L"No favorites yet. Click the star in a pane (Ctrl+D), or drag a "
@@ -3169,6 +3196,18 @@ LRESULT CALLBACK FavoritesWndProc(HWND hWnd,
         case WM_DESTROY:
             RevokeDragDrop(hWnd);
             return 0;
+
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+
+        case WM_COMMAND:
+            if (LOWORD(wParam) == ID_RECENT && HIWORD(wParam) == BN_CLICKED) {
+                ShowRecentFiles(IsKeyDown(VK_CONTROL) ? OtherPane()
+                                                      : ActivePane());
+                return 0;
+            }
+            break;
 
         case WM_SIZE:
             LayoutFavoritesBar();
@@ -5668,6 +5707,7 @@ void AppendMenuItem(HMENU menu, UINT id, PCWSTR text, bool checked, bool radio);
 void ShowMoreMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_JUMP, L"Find a folder or file\tCtrl+P");
+    AppendMenuW(menu, MF_STRING, IDM_RECENT, L"Recent files");
     AppendMenuItem(menu, IDM_SHOW_INBOX, L"Show the Quick Share button",
                    g.showInbox, false);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -5704,6 +5744,9 @@ void ShowMoreMenu() {
             break;
         case IDM_JUMP:
             FocusSearchBox(ActivePane());
+            break;
+        case IDM_RECENT:
+            ShowRecentFiles(ActivePane());
             break;
         case IDM_SHOW_INBOX:
             SetInboxButtonShown(!g.showInbox);
@@ -7242,7 +7285,11 @@ void ApplyPendingSelection(Pane* pane) {
     int wanted = 0;
     bool first = true;
     for (const std::wstring& name : pane->pendingSelect) {
-        std::wstring path = pane->pendingSelectFolder + L"\\" + name;
+        std::wstring path = pane->pendingSelectFolder;
+        if (path.empty() || path.back() != L'\\') {
+            path += L'\\';
+        }
+        path += name;
         if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
             continue;  // Moved or deleted since
         }
@@ -7463,9 +7510,17 @@ constexpr WCHAR kSuggestClass[] = L"DualPaneSuggest";
 constexpr size_t kMaxFolderSuggestions = 5;
 
 struct SuggestRow {
-    enum Kind { Folder, SearchHere, SearchEverywhere } kind = Folder;
-    FolderEntry folder;
-    std::wstring text;  // For the search rows
+    enum Kind {
+        Folder,
+        RecentFile,
+        SearchHere,
+        SearchEverywhere,
+        ShowRecent
+    } kind = Folder;
+    FolderEntry folder;  // Also a recent file's name and where it is
+    std::wstring text;   // For the other rows
+    int icon = -1;       // A recent file's icon
+    bool lineBefore = false;
     int top = 0;
     int height = 0;
 };
@@ -7502,18 +7557,14 @@ void PaintSuggestions(HDC dc) {
         DeleteObject(border);
     }
     SetBkMode(dc, TRANSPARENT);
-    bool afterFolders = false;
     for (size_t i = 0; i < g_suggest.rows.size(); i++) {
         const SuggestRow& row = g_suggest.rows[i];
-        if (row.kind != SuggestRow::Folder && !afterFolders) {
-            afterFolders = true;
-            if (i > 0) {
-                RECT line = {S(10), row.top - S(4), rc.right - S(10),
-                             row.top - S(4) + std::max(1, S(1))};
-                HBRUSH brush = CreateSolidBrush(g.colors.border);
-                FillRect(dc, &line, brush);
-                DeleteObject(brush);
-            }
+        if (row.lineBefore) {
+            RECT line = {S(10), row.top - S(5), rc.right - S(10),
+                         row.top - S(5) + std::max(1, S(1))};
+            HBRUSH brush = CreateSolidBrush(g.colors.border);
+            FillRect(dc, &line, brush);
+            DeleteObject(brush);
         }
         RECT box = {S(6), row.top, rc.right - S(6), row.top + row.height};
         if (static_cast<int>(i) == g_suggest.selected) {
@@ -7521,9 +7572,12 @@ void PaintSuggestions(HDC dc) {
         }
         int textLeft = box.left + S(10) + g.iconSize + S(12);
         int textRight = box.right - S(30);
-        if (row.kind == SuggestRow::Folder) {
-            if (g.smallImages && g_suggest.folderIcon >= 0) {
-                ImageList_Draw(g.smallImages, g_suggest.folderIcon, dc,
+        if (row.kind == SuggestRow::Folder ||
+            row.kind == SuggestRow::RecentFile) {
+            int icon = row.kind == SuggestRow::RecentFile ? row.icon
+                                                          : g_suggest.folderIcon;
+            if (g.smallImages && icon >= 0) {
+                ImageList_Draw(g.smallImages, icon, dc,
                                box.left + S(10),
                                box.top + (row.height - g.iconSize) / 2,
                                ILD_TRANSPARENT);
@@ -7557,7 +7611,10 @@ void PaintSuggestions(HDC dc) {
         } else {
             RECT glyph = {box.left + S(10), box.top,
                           box.left + S(10) + g.iconSize, box.bottom};
-            DrawGlyph(dc, kGlyphSearch, g.smallIconFont, glyph, g.colors.text);
+            DrawGlyph(dc,
+                      row.kind == SuggestRow::ShowRecent ? kGlyphHistory
+                                                         : kGlyphSearch,
+                      g.smallIconFont, glyph, g.colors.text);
             HGDIOBJ old = SelectObject(dc, g.textFont);
             SetTextColor(dc, g.colors.text);
             RECT text = {textLeft, box.top, box.right - S(10), box.bottom};
@@ -7581,6 +7638,8 @@ int SuggestionAt(POINT pt) {
 
 void SearchEverywhere(Pane* pane);
 void ChooseSuggestion(int index);
+void ShowRecentFiles(Pane* pane);
+void ShowRecentFileInPane(Pane* pane, const std::wstring& path);
 
 LRESULT CALLBACK SuggestWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                                 LPARAM lParam) {
@@ -7632,10 +7691,29 @@ LRESULT CALLBACK SuggestWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
     return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 }
 
+void PlaceSuggestions(Pane* pane, int height) {
+    int y = height;
+    // Under the search box, lined up with its right edge.
+    RECT box = pane->searchBox;
+    MapWindowPoints(pane->hwnd, nullptr, reinterpret_cast<POINT*>(&box), 2);
+    int width = std::max(static_cast<int>(box.right - box.left), S(460));
+    int x = box.right - width;
+    MONITORINFO monitor = {sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromRect(&box, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+        x = std::max(x, static_cast<int>(monitor.rcWork.left) + S(4));
+    }
+    SetWindowPos(g_suggest.window, nullptr, x, box.bottom + S(4), width, y,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_suggest.window, nullptr, FALSE);
+}
+
+int RecentSuggestions(Pane* pane);
+
 // Rebuilds the list for what's in the pane's search box.
 void UpdateSuggestions(Pane* pane) {
     std::wstring query = Trimmed(GetWindowString(pane->search));
-    if (query.empty() || GetFocus() != pane->search) {
+    if (GetFocus() != pane->search) {
         HideSuggestions();
         return;
     }
@@ -7654,6 +7732,11 @@ void UpdateSuggestions(Pane* pane) {
                                SHGFI_SMALLICON)) {
             g_suggest.folderIcon = info.iIcon;
         }
+    }
+    if (query.empty()) {
+        // Nothing typed yet: recent files and folders.
+        PlaceSuggestions(pane, RecentSuggestions(pane));
+        return;
     }
 
     std::vector<std::wstring> words;
@@ -7739,6 +7822,7 @@ void UpdateSuggestions(Pane* pane) {
     searchHere.kind = SuggestRow::SearchHere;
     searchHere.text = L"Search \u201C" + query + L"\u201D in " + here +
                       L" and its subfolders";
+    searchHere.lineBefore = !g_suggest.rows.empty();
     SuggestRow everywhere;
     everywhere.kind = SuggestRow::SearchEverywhere;
     everywhere.text = L"Search \u201C" + query + L"\u201D in all your files";
@@ -7750,19 +7834,7 @@ void UpdateSuggestions(Pane* pane) {
     }
     y += S(6);
 
-    // Under the search box, lined up with its right edge.
-    RECT box = pane->searchBox;
-    MapWindowPoints(pane->hwnd, nullptr, reinterpret_cast<POINT*>(&box), 2);
-    int width = std::max(static_cast<int>(box.right - box.left), S(460));
-    int x = box.right - width;
-    MONITORINFO monitor = {sizeof(monitor)};
-    if (GetMonitorInfoW(MonitorFromRect(&box, MONITOR_DEFAULTTONEAREST),
-                        &monitor)) {
-        x = std::max(x, static_cast<int>(monitor.rcWork.left) + S(4));
-    }
-    SetWindowPos(g_suggest.window, nullptr, x, box.bottom + S(4), width, y,
-                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(g_suggest.window, nullptr, FALSE);
+    PlaceSuggestions(pane, y);
 }
 
 void MoveSuggestion(int step) {
@@ -7807,6 +7879,12 @@ void ChooseSuggestion(int index) {
             break;
         case SuggestRow::SearchEverywhere:
             SearchEverywhere(pane);
+            break;
+        case SuggestRow::RecentFile:
+            ShowRecentFileInPane(pane, row.folder.path);
+            break;
+        case SuggestRow::ShowRecent:
+            ShowRecentFiles(pane);
             break;
     }
 }
@@ -7861,6 +7939,381 @@ void SearchEverywhere(Pane* pane) {
     pane->expectSearchResults = true;
     Navigate(pane, results.Get());
     FocusView(pane);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Recent files
+//
+// The Recent button (on the favorites bar) shows the files in your user
+// folders that changed or arrived in the past week, newest first, as search
+// results in the pane: real files, so they can be copied, moved and so on.
+// The search box, before anything is typed, lists the files you opened
+// recently (from Windows' own Recent items).
+
+constexpr int kRecentDays = 7;
+
+// IConditionFactory, which builds search conditions, isn't in MinGW's
+// headers.
+struct IConditionFactoryLocal : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE MakeNot(ICondition* condition,
+                                              BOOL simplify,
+                                              ICondition** result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE MakeAndOr(CONDITION_TYPE type,
+                                                IEnumUnknown* conditions,
+                                                BOOL simplify,
+                                                ICondition** result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE MakeLeaf(LPCWSTR propertyName,
+                                               CONDITION_OPERATION operation,
+                                               LPCWSTR valueType,
+                                               const PROPVARIANT* value,
+                                               IUnknown* propertyNameTerm,
+                                               IUnknown* operationTerm,
+                                               IUnknown* valueTerm,
+                                               BOOL expand,
+                                               ICondition** result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Resolve(ICondition* condition,
+                                              int options,
+                                              const SYSTEMTIME* now,
+                                              ICondition** result) = 0;
+};
+const IID kIIDConditionFactory = {
+    0xA5EFE073, 0xB16F, 0x474F, {0x9F, 0x3E, 0x9F, 0x8B, 0x49, 0x7A, 0x3E, 0x08}};
+const CLSID kCLSIDConditionFactory = {
+    0xE03E85B0, 0x7BE3, 0x4000, {0xBA, 0x98, 0x6C, 0x13, 0xDE, 0x9F, 0xA4, 0x86}};
+
+// Property keys, spelled out so no extra library is needed.
+const PROPERTYKEY kKeyItemName = {
+    {0xB725F130, 0x47EF, 0x101A, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}}, 10};
+const PROPERTYKEY kKeySize = {
+    {0xB725F130, 0x47EF, 0x101A, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}}, 12};
+const PROPERTYKEY kKeyDateModified = {
+    {0xB725F130, 0x47EF, 0x101A, {0xA5, 0xF1, 0x02, 0x60, 0x8C, 0x9E, 0xEB, 0xAC}}, 14};
+const PROPERTYKEY kKeyFolderPath = {
+    {0xE3E0584C, 0xB788, 0x4A5A, {0xBB, 0x20, 0x7F, 0x5A, 0x44, 0xC9, 0xAC, 0xDD}}, 6};
+
+// A list of conditions to combine with "and" or "or".
+class ConditionList final : public IEnumUnknown {
+   public:
+    explicit ConditionList(std::vector<ICondition*> items) : items_(items) {
+        for (ICondition* item : items_) {
+            item->AddRef();
+        }
+    }
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IEnumUnknown) {
+            *ppv = static_cast<IEnumUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&refs_); }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG refs = InterlockedDecrement(&refs_);
+        if (refs == 0) {
+            delete this;
+        }
+        return refs;
+    }
+    IFACEMETHODIMP Next(ULONG count, IUnknown** out, ULONG* fetched) override {
+        ULONG done = 0;
+        while (done < count && at_ < items_.size()) {
+            out[done] = items_[at_++];
+            out[done]->AddRef();
+            done++;
+        }
+        if (fetched) {
+            *fetched = done;
+        }
+        return done == count ? S_OK : S_FALSE;
+    }
+    IFACEMETHODIMP Skip(ULONG count) override {
+        at_ = std::min(items_.size(), at_ + count);
+        return at_ < items_.size() ? S_OK : S_FALSE;
+    }
+    IFACEMETHODIMP Reset() override {
+        at_ = 0;
+        return S_OK;
+    }
+    IFACEMETHODIMP Clone(IEnumUnknown** result) override {
+        *result = nullptr;
+        return E_NOTIMPL;
+    }
+
+   private:
+    ~ConditionList() {
+        for (ICondition* item : items_) {
+            item->Release();
+        }
+    }
+    std::vector<ICondition*> items_;
+    size_t at_ = 0;
+    LONG refs_ = 1;
+};
+
+HRESULT CombineConditions(IConditionFactoryLocal* factory,
+                          CONDITION_TYPE type,
+                          std::vector<ICondition*> items,
+                          ICondition** result) {
+    auto* list = new ConditionList(std::move(items));
+    HRESULT hr = factory->MakeAndOr(type, list, FALSE, result);
+    list->Release();
+    return hr;
+}
+
+// Files (not folders) changed or created since `since`.
+bool MakeRecentCondition(ULONGLONG since, ComPtr<ICondition>& result) {
+    ComPtr<IConditionFactoryLocal> factory;
+    if (FAILED(CoCreateInstance(kCLSIDConditionFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, kIIDConditionFactory,
+                                reinterpret_cast<void**>(factory.Put())))) {
+        return false;
+    }
+    FILETIME time = {static_cast<DWORD>(since), static_cast<DWORD>(since >> 32)};
+    PROPVARIANT date;
+    PROPVARIANT folderKind;
+    InitPropVariantFromFileTime(&time, &date);
+    InitPropVariantFromString(L"folder", &folderKind);
+    ComPtr<ICondition> modified, created, isFolder, notFolder, either;
+    bool ok =
+        SUCCEEDED(factory->MakeLeaf(L"System.DateModified",
+                                    COP_GREATERTHANOREQUAL, nullptr, &date,
+                                    nullptr, nullptr, nullptr, FALSE,
+                                    modified.Put())) &&
+        SUCCEEDED(factory->MakeLeaf(L"System.DateCreated",
+                                    COP_GREATERTHANOREQUAL, nullptr, &date,
+                                    nullptr, nullptr, nullptr, FALSE,
+                                    created.Put())) &&
+        SUCCEEDED(CombineConditions(factory.Get(), CT_OR_CONDITION,
+                                    {modified.Get(), created.Get()},
+                                    either.Put()));
+    // Leave out folders, if Windows can tell them apart here.
+    if (ok &&
+        SUCCEEDED(factory->MakeLeaf(L"System.Kind", COP_EQUAL, nullptr,
+                                    &folderKind, nullptr, nullptr, nullptr,
+                                    FALSE, isFolder.Put())) &&
+        SUCCEEDED(factory->MakeNot(isFolder.Get(), FALSE, notFolder.Put())) &&
+        SUCCEEDED(CombineConditions(factory.Get(), CT_AND_CONDITION,
+                                    {either.Get(), notFolder.Get()},
+                                    result.Put()))) {
+        // Done
+    } else if (ok) {
+        result = std::move(either);
+    }
+    PropVariantClear(&date);
+    PropVariantClear(&folderKind);
+    return ok && result;
+}
+
+// Shows recent files in a pane. Back, or Esc, returns to the folder.
+void ShowRecentFiles(Pane* pane) {
+    HideSuggestions();
+    std::wstring profile = KnownFolderPath(FOLDERID_Profile);
+    ComPtr<IShellItem> profileItem;
+    ComPtr<IShellItemArray> scope;
+    ComPtr<ICondition> condition;
+    ComPtr<ISearchFolderItemFactory> search;
+    Pidl results;
+    ULONGLONG since = NowFileTime() - static_cast<ULONGLONG>(kRecentDays) *
+                                          24ULL * 60 * 60 * 10000000ULL;
+    bool ok =
+        !profile.empty() &&
+        SUCCEEDED(SHCreateItemFromParsingName(profile.c_str(), nullptr,
+                                              IID_PPV_ARGS(profileItem.Put()))) &&
+        SUCCEEDED(SHCreateShellItemArrayFromShellItem(
+            profileItem.Get(), IID_PPV_ARGS(scope.Put()))) &&
+        MakeRecentCondition(since, condition) &&
+        SUCCEEDED(CoCreateInstance(CLSID_SearchFolderItemFactory, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(search.Put())));
+    if (ok) {
+        search->SetDisplayName(L"Recent files");
+        search->SetFolderLogicalViewMode(FLVM_DETAILS);
+        PROPERTYKEY columns[] = {kKeyItemName, kKeyFolderPath, kKeyDateModified,
+                                 kKeySize};
+        search->SetVisibleColumns(ARRAYSIZE(columns), columns);
+        SORTCOLUMN sort = {kKeyDateModified, SORT_DESCENDING};
+        search->SetSortColumns(1, &sort);
+        ok = SUCCEEDED(search->SetScope(scope.Get())) &&
+             SUCCEEDED(search->SetCondition(condition.Get())) &&
+             SUCCEEDED(search->GetIDList(results.Put())) && results;
+    }
+    if (!ok) {
+        ShowMessage(L"Couldn't show recent files",
+                    L"Windows didn't make the list of recent files. Windows "
+                    L"Search may be turned off on this PC.",
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+
+    KillTimer(pane->hwnd, kFilterTimer);
+    if (pane->filter && pane->filterActive) {
+        pane->filter->SetText(L"");
+        pane->filterActive = false;
+    }
+    SetSearchTextSilently(pane, L"");
+    Pidl origin = (pane->inSearchResults && pane->searchOrigin)
+                      ? ClonePidl(pane->searchOrigin.Get())
+                      : GetPaneFolder(pane);
+    pane->searchOrigin = std::move(origin);
+    pane->expectSearchResults = true;
+    SetActivePane(pane->index);
+    Navigate(pane, results.Get());
+    FocusView(pane);
+}
+
+// Files you opened recently, newest first, from Windows' Recent items (which
+// holds shortcuts to them).
+std::vector<std::wstring> RecentlyOpenedFiles(size_t limit) {
+    std::vector<std::wstring> files;
+    std::wstring folder = KnownFolderPath(FOLDERID_Recent);
+    if (folder.empty()) {
+        return files;
+    }
+    std::vector<std::pair<ULONGLONG, std::wstring>> links;
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileExW((folder + L"\\*.lnk").c_str(),
+                                   FindExInfoBasic, &data, FindExSearchNameMatch,
+                                   nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (find == INVALID_HANDLE_VALUE) {
+        return files;
+    }
+    do {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            links.push_back({FileTimeValue(data.ftLastWriteTime),
+                             folder + L"\\" + data.cFileName});
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    std::sort(links.begin(), links.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    std::set<std::wstring> seen;
+    for (size_t i = 0; i < links.size() && i < 60 && files.size() < limit; i++) {
+        ComPtr<IShellLinkW> link;
+        ComPtr<IPersistFile> file;
+        WCHAR target[MAX_PATH] = {};
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr,
+                                    CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(link.Put()))) ||
+            FAILED(link->QueryInterface(IID_PPV_ARGS(file.Put()))) ||
+            FAILED(file->Load(links[i].second.c_str(), STGM_READ)) ||
+            link->GetPath(target, ARRAYSIZE(target), nullptr, 0) != S_OK ||
+            !target[0]) {
+            continue;
+        }
+        std::wstring path = target;
+        if (!seen.insert(LowerText(path)).second) {
+            continue;
+        }
+        // Don't wait on network drives, which may be slow or gone.
+        bool network = path.rfind(L"\\\\", 0) == 0;
+        if (!network && path.size() >= 3 && path[1] == L':') {
+            network = GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_REMOTE;
+        }
+        if (!network) {
+            DWORD attributes = GetFileAttributesW(path.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES ||
+                (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                continue;
+            }
+        }
+        files.push_back(path);
+    }
+    return files;
+}
+
+int FileIconIndex(const std::wstring& path) {
+    SHFILEINFOW info = {};
+    if (SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_NORMAL, &info, sizeof(info),
+                       SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX |
+                           SHGFI_SMALLICON)) {
+        return info.iIcon;
+    }
+    return -1;
+}
+
+// The list under an empty search box. Returns its height.
+int RecentSuggestions(Pane* pane) {
+    g_suggest.pane = pane;
+    g_suggest.rows.clear();
+    g_suggest.selected = -1;
+    int y = S(6);
+    int twoLineHeight = std::max(S(44), 2 * g.textHeight + S(10));
+    int oneLineHeight = std::max(S(36), g.textHeight + S(16));
+
+    for (const std::wstring& path : RecentlyOpenedFiles(6)) {
+        SuggestRow row;
+        row.kind = SuggestRow::RecentFile;
+        row.folder = MakeFolderEntry(path, false);
+        row.icon = FileIconIndex(path);
+        row.top = y;
+        row.height = twoLineHeight;
+        y += row.height;
+        g_suggest.rows.push_back(std::move(row));
+    }
+
+    std::wstring current = LowerText(
+        PidlName(GetPaneFolder(pane).Get(), SIGDN_FILESYSPATH));
+    bool firstFolder = true;
+    int folders = 0;
+    for (const std::wstring& path : g_recentFolders) {
+        if (folders >= 4) {
+            break;
+        }
+        if (LowerText(path) == current) {
+            continue;
+        }
+        if (firstFolder && !g_suggest.rows.empty()) {
+            y += S(9);
+        }
+        SuggestRow row;
+        row.kind = SuggestRow::Folder;
+        row.folder = MakeFolderEntry(path, false);
+        row.lineBefore = firstFolder && !g_suggest.rows.empty();
+        firstFolder = false;
+        row.top = y;
+        row.height = twoLineHeight;
+        y += row.height;
+        g_suggest.rows.push_back(std::move(row));
+        folders++;
+    }
+
+    SuggestRow all;
+    all.kind = SuggestRow::ShowRecent;
+    all.text = L"Show files changed in the past week";
+    all.lineBefore = !g_suggest.rows.empty();
+    if (all.lineBefore) {
+        y += S(9);
+    }
+    all.top = y;
+    all.height = oneLineHeight;
+    y += all.height;
+    g_suggest.rows.push_back(std::move(all));
+    return y + S(6);
+}
+
+// Opens the folder a recent file is in, with the file selected.
+void ShowRecentFileInPane(Pane* pane, const std::wstring& path) {
+    size_t slash = path.find_last_of(L'\\');
+    if (slash == std::wstring::npos) {
+        return;
+    }
+    std::wstring folder = path.substr(0, slash);
+    if (folder.size() == 2) {
+        folder += L'\\';  // A drive's top folder: "C:\"
+    }
+    pane->pendingSelect = {path.substr(slash + 1)};
+    pane->pendingSelectFolder = folder;
+    pane->pendingSelectUntil = GetTickCount64() + 10000;
+    pane->pendingMove = false;
+    if (OpenPath(pane, folder.c_str())) {
+        FocusView(pane);
+    } else {
+        pane->pendingSelect.clear();
+        MessageBeep(MB_ICONWARNING);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -9628,6 +10081,13 @@ bool HandleAppKeys(const MSG& msg) {
         GoBack(pane);
         return true;
     }
+    if (key == VK_ESCAPE && !ctrl && !alt && !shift && !inTextBox && pane &&
+        PaneFromWindow(msg.hwnd) == pane && pane->inSearchResults &&
+        pane->searchOrigin) {
+        // Back to the folder from search results or recent files.
+        ClearSearch(pane);
+        return true;
+    }
     if (key == VK_F5 && !ctrl && !alt && !shift) {
         Refresh(pane);
         return true;
@@ -9954,7 +10414,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     LoadRecentFolders();
     g.favoritesBar = CreateWindowExW(
         0, kFavoritesClass, L"",
-        WS_CHILD | (g.showFavoritesBar ? WS_VISIBLE : 0), 0, 0, 0, 0, g.main,
+        WS_CHILD | WS_CLIPCHILDREN | (g.showFavoritesBar ? WS_VISIBLE : 0), 0,
+        0, 0, 0, g.main,
         nullptr, instance, nullptr);
 
     g.panes[0] = CreatePane(0);

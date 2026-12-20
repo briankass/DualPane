@@ -161,6 +161,9 @@ New, ...).
 
 Each pane has a search box (Ctrl+F, Ctrl+E, F3 or Ctrl+P).
 
+Before you type, it lists recent files and folders (see
+[Recent files](#recent-files)).
+
 * Typing filters the folder as you go.
 * A list under the box suggests **folders whose names match**: folders the
   panes have shown, your favorites (with a star), and Desktop, Documents,
@@ -174,6 +177,18 @@ Each pane has a search box (Ctrl+F, Ctrl+E, F3 or Ctrl+P).
 * Up/Down picks from the list, Enter opens it, Esc closes the list, and a
   second Esc clears the search. Del, with the cursor at the end of the text,
   takes the highlighted folder off the suggestions.
+
+## Recent files
+
+* **Recent** (at the left end of the favorites bar, or in the ⋯ menu) shows the
+  files in your user folders (Desktop, Documents, Downloads, ...) that changed
+  or arrived in the past week, newest first, with the folder each one is in.
+  They're the real files, so you can open, preview, copy, move and right-click
+  them. Ctrl+click Recent to show them in the other pane. Back or Esc returns
+  to the folder you were in.
+* **Clicking into an empty search box** lists the files you opened most
+  recently and your recent folders. Choosing a file opens its folder with the
+  file selected. Start typing to get the usual suggestions instead.
 
 ## Quick Share button
 
