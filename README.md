@@ -123,7 +123,8 @@ Explorer follows them too.
 * **Search box:** type to filter the current folder by name as you type. Press
   Enter to search this folder and all its subfolders with Windows Search; the
   results show in the pane. Esc clears the search and returns to the folder.
-  Ctrl+F, Ctrl+E or F3 jumps to it. Going to another folder clears the filter.
+  Ctrl+F, Ctrl+E, F3 or Ctrl+P jumps to it. Going to another folder clears the
+  filter. It also suggests matching folders (see [Search box](#search-box)).
 * **Status bar:** shows how many items there are, how many are selected and
   their total size, and the free space on the drive. Folder sizes aren't
   counted, because adding them up can take a long time.
@@ -156,14 +157,23 @@ Shift+right-click shows the classic menu, as in File Explorer. Right-clicking
 an empty spot in a folder still shows the folder's own menu (View, Sort by,
 New, ...).
 
-## Go to folder (Ctrl+P)
+## Search box
 
-DualPane remembers the folders the panes have shown. Press **Ctrl+P** (or
-choose **Go to folder** in the ⋯ menu), type part of a folder's name, and
-press Enter to open it in the active pane, or Ctrl+Enter for the other pane.
-Several words narrow it down ("docs 2026"). Typing a path such as `D:\Photos`
-goes straight there. Favorites are in the list too, with a star. Del (with the
-cursor at the end of the text) takes a folder off the list.
+Each pane has a search box (Ctrl+F, Ctrl+E, F3 or Ctrl+P).
+
+* Typing filters the folder as you go.
+* A list under the box suggests **folders whose names match**: folders the
+  panes have shown, your favorites (with a star), and Desktop, Documents,
+  Downloads, Pictures, Music and Videos. Choose one to go there.
+* **Search this folder and its subfolders** (or press Enter) and **Search all
+  your files** show the results in the pane, where you can open, copy, move
+  and right-click them. Searching all your files uses the Windows search
+  index for your user folder (Desktop, Documents, Downloads, ...), so it's
+  quick. Other drives are only included if they're added to indexing in
+  Windows' search settings.
+* Up/Down picks from the list, Enter opens it, Esc closes the list, and a
+  second Esc clears the search. Del, with the cursor at the end of the text,
+  takes the highlighted folder off the suggestions.
 
 ## Quick Share button
 

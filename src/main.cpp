@@ -403,7 +403,8 @@ void CopySelectedPaths(Pane* pane);
 void RememberFolder(PCIDLIST_ABSOLUTE pidl);
 void SaveRecentFolders();
 void SaveInboxSettings();
-void ShowJumpBox();
+void HideSuggestions();
+void UpdateSuggestions(Pane* pane);
 void SetInboxButtonShown(bool show);
 bool ShowBatchRename(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
@@ -2294,6 +2295,7 @@ std::wstring Trimmed(std::wstring text) {
 }
 
 void SetSearchTextSilently(Pane* pane, PCWSTR text) {
+    HideSuggestions();
     pane->suppressSearchChange = true;
     SetWindowTextW(pane->search, text);
     pane->suppressSearchChange = false;
@@ -5665,7 +5667,7 @@ void AppendMenuItem(HMENU menu, UINT id, PCWSTR text, bool checked, bool radio);
 
 void ShowMoreMenu() {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, IDM_JUMP, L"Go to folder...\tCtrl+P");
+    AppendMenuW(menu, MF_STRING, IDM_JUMP, L"Find a folder or file\tCtrl+P");
     AppendMenuItem(menu, IDM_SHOW_INBOX, L"Show the Quick Share button",
                    g.showInbox, false);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -5701,7 +5703,7 @@ void ShowMoreMenu() {
             SaveSettings();
             break;
         case IDM_JUMP:
-            ShowJumpBox();
+            FocusSearchBox(ActivePane());
             break;
         case IDM_SHOW_INBOX:
             SetInboxButtonShown(!g.showInbox);
@@ -6971,10 +6973,10 @@ void StyleDialogWindow(HWND window, bool rounded) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Recent folders and "Go to folder" (Ctrl+P)
+// Recent folders
 //
-// DualPane remembers the folders the panes have shown. Ctrl+P opens a box at
-// the top of the window: type part of a folder's name and press Enter.
+// DualPane remembers the folders the panes have shown, and suggests them
+// under the search box (see "Search box suggestions").
 
 std::vector<std::wstring> g_recentFolders;  // Most recent first
 constexpr size_t kMaxRecentFolders = 200;
@@ -7030,518 +7032,6 @@ void RememberFolder(PCIDLIST_ABSOLUTE pidl) {
     if (g_recentFolders.size() > kMaxRecentFolders) {
         g_recentFolders.resize(kMaxRecentFolders);
     }
-}
-
-constexpr WCHAR kJumpClass[] = L"DualPaneJump";
-constexpr int ID_JUMP_EDIT = 4001;
-
-struct JumpEntry {
-    std::wstring path;
-    std::wstring name;
-    std::wstring parent;
-    bool favorite = false;
-    bool typedPath = false;  // "Go to" what was typed
-};
-
-struct JumpBox {
-    HWND window = nullptr;
-    HWND edit = nullptr;
-    std::vector<JumpEntry> all;
-    std::vector<JumpEntry> shown;
-    int selected = 0;
-    int top = 0;  // First row shown
-    int width = 0;
-    RECT editBox = {};
-    int listTop = 0;
-    int rowHeight = 0;
-    int visibleRows = 0;
-    int folderIcon = -1;
-    bool ready = false;
-    bool done = false;
-    int chosen = -1;
-    bool otherPane = false;
-};
-
-constexpr int kJumpMaxRows = 9;
-
-JumpEntry MakeJumpEntry(const std::wstring& path, bool favorite) {
-    JumpEntry entry;
-    entry.path = path;
-    entry.favorite = favorite;
-    std::wstring trimmed = path;
-    while (trimmed.size() > 3 && trimmed.back() == L'\\') {
-        trimmed.pop_back();
-    }
-    PCWSTR name = PathFindFileNameW(trimmed.c_str());
-    entry.name = name;
-    if (entry.name.empty() || entry.name == trimmed || PathIsRootW(trimmed.c_str())) {
-        entry.name = trimmed;
-        entry.parent.clear();
-    } else {
-        entry.parent = trimmed.substr(0, trimmed.size() - entry.name.size());
-        if (entry.parent.size() > 3 && entry.parent.back() == L'\\') {
-            entry.parent.pop_back();
-        }
-    }
-    return entry;
-}
-
-bool IsSubsequence(const std::wstring& needle, const std::wstring& text) {
-    size_t at = 0;
-    for (WCHAR c : needle) {
-        at = text.find(c, at);
-        if (at == std::wstring::npos) {
-            return false;
-        }
-        at++;
-    }
-    return true;
-}
-
-// How well an entry matches what was typed, or -1 if it doesn't.
-int JumpScore(const JumpEntry& entry, const std::vector<std::wstring>& words) {
-    std::wstring name = LowerText(entry.name);
-    std::wstring path = LowerText(entry.path);
-    int score = entry.favorite ? 1 : 0;
-    for (const std::wstring& word : words) {
-        size_t at = name.find(word);
-        if (at == 0) {
-            score += 40;
-        } else if (at != std::wstring::npos) {
-            score += 25;
-        } else if (path.find(word) != std::wstring::npos) {
-            score += 8;
-        } else if (IsSubsequence(word, name)) {
-            score += 3;
-        } else {
-            return -1;
-        }
-    }
-    return score;
-}
-
-void LayoutJumpBox(JumpBox& box) {
-    int rows = std::max(1, std::min(kJumpMaxRows,
-                                    static_cast<int>(box.shown.size())));
-    box.visibleRows = rows;
-    int height = box.listTop + rows * box.rowHeight + S(34);
-    RECT owner = {};
-    GetWindowRect(g.main, &owner);
-    POINT origin = {0, S(52)};
-    ClientToScreen(g.main, &origin);
-    int x = owner.left + (owner.right - owner.left - box.width) / 2;
-    SetWindowPos(box.window, nullptr, x, origin.y, box.width, height,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-    InvalidateRect(box.window, nullptr, FALSE);
-}
-
-void FilterJumpBox(JumpBox& box) {
-    std::wstring text = GetWindowString(box.edit);
-    std::vector<std::wstring> words;
-    std::wstring lower = LowerText(text);
-    size_t start = 0;
-    while (start < lower.size()) {
-        size_t end = lower.find(L' ', start);
-        if (end == std::wstring::npos) {
-            end = lower.size();
-        }
-        if (end > start) {
-            words.push_back(lower.substr(start, end - start));
-        }
-        start = end + 1;
-    }
-
-    box.shown.clear();
-    std::wstring trimmed = Trimmed(text);
-    bool looksLikePath = trimmed.find(L":\\") != std::wstring::npos ||
-                         trimmed.rfind(L"\\\\", 0) == 0 ||
-                         trimmed.rfind(L"%", 0) == 0 ||
-                         (trimmed.size() == 2 && trimmed[1] == L':');
-    if (looksLikePath) {
-        JumpEntry typed;
-        typed.typedPath = true;
-        typed.path = trimmed;
-        typed.name = L"Go to " + trimmed;
-        box.shown.push_back(std::move(typed));
-    }
-    std::vector<std::pair<int, size_t>> scored;
-    for (size_t i = 0; i < box.all.size(); i++) {
-        int score = words.empty() ? 0 : JumpScore(box.all[i], words);
-        if (score >= 0) {
-            scored.push_back({score, i});
-        }
-    }
-    std::stable_sort(scored.begin(), scored.end(),
-                     [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (const auto& match : scored) {
-        box.shown.push_back(box.all[match.second]);
-    }
-    box.selected = 0;
-    box.top = 0;
-    LayoutJumpBox(box);
-}
-
-void SelectJumpRow(JumpBox& box, int row) {
-    if (box.shown.empty()) {
-        return;
-    }
-    box.selected = std::clamp(row, 0, static_cast<int>(box.shown.size()) - 1);
-    if (box.selected < box.top) {
-        box.top = box.selected;
-    } else if (box.selected >= box.top + box.visibleRows) {
-        box.top = box.selected - box.visibleRows + 1;
-    }
-    InvalidateRect(box.window, nullptr, FALSE);
-}
-
-int JumpRowAt(const JumpBox& box, POINT pt) {
-    if (pt.y < box.listTop || box.shown.empty()) {
-        return -1;
-    }
-    int row = box.top + (pt.y - box.listTop) / box.rowHeight;
-    if (row - box.top >= box.visibleRows ||
-        row >= static_cast<int>(box.shown.size())) {
-        return -1;
-    }
-    return row;
-}
-
-void PaintJumpBox(JumpBox& box, HDC dc) {
-    RECT rc;
-    GetClientRect(box.window, &rc);
-    FillRect(dc, &rc, g.barBrush);
-    if (!IsWindows11OrLater()) {
-        HBRUSH border = CreateSolidBrush(g.colors.border);
-        FrameRect(dc, &rc, border);
-        DeleteObject(border);
-    }
-    PaintTextBox(dc, box.editBox);
-    RECT searchIcon = {box.editBox.left, box.editBox.top,
-                       box.editBox.left + S(34), box.editBox.bottom};
-    DrawGlyph(dc, kGlyphSearch, g.smallIconFont, searchIcon, g.colors.subtle);
-
-    SetBkMode(dc, TRANSPARENT);
-    if (box.shown.empty()) {
-        RECT message = {S(20), box.listTop, rc.right - S(20),
-                        box.listTop + box.rowHeight};
-        HGDIOBJ old = SelectObject(dc, g.textFont);
-        SetTextColor(dc, g.colors.subtle);
-        DrawTextW(dc, L"No matching folders. Folders appear here once a pane has shown them.",
-                  -1, &message, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                                    DT_END_ELLIPSIS | DT_NOPREFIX);
-        SelectObject(dc, old);
-    }
-    for (int i = 0; i < box.visibleRows; i++) {
-        int index = box.top + i;
-        if (index >= static_cast<int>(box.shown.size())) {
-            break;
-        }
-        const JumpEntry& entry = box.shown[index];
-        RECT row = {S(8), box.listTop + i * box.rowHeight, rc.right - S(8),
-                    box.listTop + (i + 1) * box.rowHeight};
-        if (index == box.selected) {
-            FillRoundRect(dc, row, g.colors.hover);
-        }
-        int iconY = row.top + (box.rowHeight - g.iconSize) / 2;
-        if (entry.typedPath) {
-            RECT glyph = {row.left + S(10), row.top,
-                          row.left + S(10) + g.iconSize, row.bottom};
-            DrawGlyph(dc, kGlyphForward, g.iconFont, glyph, g.colors.text);
-        } else if (g.smallImages && box.folderIcon >= 0) {
-            ImageList_Draw(g.smallImages, box.folderIcon, dc, row.left + S(10),
-                           iconY, ILD_TRANSPARENT);
-        }
-        int textLeft = row.left + S(10) + g.iconSize + S(12);
-        int textRight = row.right - S(36);
-        int middle = (row.top + row.bottom) / 2;
-        HGDIOBJ old = SelectObject(dc, g.boldFont);
-        SetTextColor(dc, g.colors.text);
-        RECT name = {textLeft, entry.parent.empty() ? row.top : row.top + S(3),
-                     textRight, entry.parent.empty() ? row.bottom : middle + S(1)};
-        DrawTextW(dc, entry.name.c_str(), -1, &name,
-                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX |
-                      (entry.parent.empty() ? DT_VCENTER : DT_BOTTOM));
-        if (!entry.parent.empty()) {
-            SelectObject(dc, g.textFont);
-            SetTextColor(dc, g.colors.subtle);
-            std::wstring parent = entry.parent;
-            RECT path = {textLeft, middle + S(1), textRight, row.bottom - S(3)};
-            DrawTextW(dc, parent.data(), -1, &path,
-                      DT_LEFT | DT_TOP | DT_SINGLELINE | DT_PATH_ELLIPSIS |
-                          DT_NOPREFIX | DT_MODIFYSTRING);
-        }
-        if (entry.favorite) {
-            RECT star = {row.right - S(32), row.top, row.right - S(8),
-                         row.bottom};
-            DrawGlyph(dc, kGlyphStarFilled, g.smallIconFont, star,
-                      g.colors.accent);
-        }
-        SelectObject(dc, old);
-    }
-
-    RECT hint = {S(16), rc.bottom - S(30), rc.right - S(16), rc.bottom - S(4)};
-    HGDIOBJ old = SelectObject(dc, g.textFont);
-    SetTextColor(dc, g.colors.subtle);
-    DrawTextW(dc,
-              L"Enter: open here    Ctrl+Enter: open in the other pane    "
-              L"Del: remove from the list    Esc: close",
-              -1, &hint,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
-                  DT_NOPREFIX);
-    SelectObject(dc, old);
-}
-
-LRESULT CALLBACK JumpWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
-                             LPARAM lParam) {
-    if (uMsg == WM_NCCREATE) {
-        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
-                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
-    }
-    auto* box = reinterpret_cast<JumpBox*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
-    if (!box) {
-        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
-    }
-    switch (uMsg) {
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC dc = BeginPaint(hWnd, &ps);
-            // Draw off-screen so typing doesn't flicker.
-            RECT rc;
-            GetClientRect(hWnd, &rc);
-            HDC memory = CreateCompatibleDC(dc);
-            HBITMAP bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-            HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
-            PaintJumpBox(*box, memory);
-            BitBlt(dc, 0, 0, rc.right, rc.bottom, memory, 0, 0, SRCCOPY);
-            SelectObject(memory, oldBitmap);
-            DeleteObject(bitmap);
-            DeleteDC(memory);
-            EndPaint(hWnd, &ps);
-            return 0;
-        }
-        case WM_CTLCOLOREDIT: {
-            HDC dc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc, g.colors.text);
-            SetBkColor(dc, g.colors.editBackground);
-            return reinterpret_cast<LRESULT>(g.editBrush);
-        }
-        case WM_COMMAND:
-            if (LOWORD(wParam) == ID_JUMP_EDIT && HIWORD(wParam) == EN_CHANGE) {
-                FilterJumpBox(*box);
-                return 0;
-            }
-            break;
-        case WM_MOUSEMOVE: {
-            int row = JumpRowAt(*box, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
-            if (row >= 0 && row != box->selected) {
-                box->selected = row;
-                InvalidateRect(hWnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        case WM_LBUTTONUP: {
-            int row = JumpRowAt(*box, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
-            if (row >= 0) {
-                box->chosen = row;
-                box->otherPane = IsKeyDown(VK_CONTROL);
-                box->done = true;
-            }
-            return 0;
-        }
-        case WM_MOUSEWHEEL: {
-            int steps = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3 : 3;
-            int maxTop = std::max(0, static_cast<int>(box->shown.size()) -
-                                         box->visibleRows);
-            box->top = std::clamp(box->top + steps, 0, maxTop);
-            InvalidateRect(hWnd, nullptr, FALSE);
-            return 0;
-        }
-        case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && box->ready) {
-                box->done = true;  // Clicked somewhere else
-            }
-            break;
-        case WM_CLOSE:
-            box->done = true;
-            return 0;
-    }
-    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
-}
-
-void ShowJumpBox() {
-    static bool showing = false;
-    if (showing) {
-        return;
-    }
-    showing = true;
-
-    JumpBox box;
-    std::set<std::wstring> seen;
-    for (const std::wstring& path : g_recentFolders) {
-        if (seen.insert(LowerText(path)).second) {
-            box.all.push_back(MakeJumpEntry(path, false));
-        }
-    }
-    for (const Favorite& favorite : g_favorites) {
-        std::wstring path = PidlName(favorite.pidl.Get(), SIGDN_FILESYSPATH);
-        if (path.empty()) {
-            continue;
-        }
-        if (!seen.insert(LowerText(path)).second) {
-            for (JumpEntry& entry : box.all) {
-                if (_wcsicmp(entry.path.c_str(), path.c_str()) == 0) {
-                    entry.favorite = true;
-                }
-            }
-            continue;
-        }
-        box.all.push_back(MakeJumpEntry(path, true));
-    }
-    SHFILEINFOW info = {};
-    if (SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &info, sizeof(info),
-                       SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX |
-                           SHGFI_SMALLICON)) {
-        box.folderIcon = info.iIcon;
-    }
-
-    RECT client = {};
-    GetClientRect(g.main, &client);
-    box.width = std::min(S(640), static_cast<int>(client.right) - S(40));
-    box.width = std::max(box.width, S(360));
-    box.editBox = {S(12), S(12), box.width - S(12), S(12) + S(36)};
-    box.listTop = box.editBox.bottom + S(8);
-    box.rowHeight = std::max(S(44), 2 * g.textHeight + S(10));
-
-    box.window = CreateWindowExW(WS_EX_TOOLWINDOW, kJumpClass, L"Go to folder",
-                                 WS_POPUP | WS_CLIPCHILDREN, 0, 0, box.width,
-                                 S(200), g.main, nullptr, g.instance, &box);
-    if (!box.window) {
-        showing = false;
-        return;
-    }
-    StyleDialogWindow(box.window, true);
-    box.edit = CreateTextBox(box.window, ID_JUMP_EDIT,
-                             L"Type part of a folder's name, or a path");
-    RECT editArea = box.editBox;
-    editArea.left += S(24);
-    PlaceTextBox(box.edit, editArea);
-    FilterJumpBox(box);
-    ShowWindow(box.window, SW_SHOW);
-    SetForegroundWindow(box.window);
-    SetFocus(box.edit);
-    box.ready = true;
-
-    MSG msg = {};
-    bool quit = false;
-    while (!box.done) {
-        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
-            quit = true;
-            break;
-        }
-        if (msg.message == WM_KEYDOWN &&
-            (msg.hwnd == box.edit || msg.hwnd == box.window)) {
-            bool handled = true;
-            switch (msg.wParam) {
-                case VK_ESCAPE:
-                    box.done = true;
-                    break;
-                case VK_RETURN:
-                    if (!box.shown.empty()) {
-                        box.chosen = box.selected;
-                        box.otherPane = IsKeyDown(VK_CONTROL);
-                        box.done = true;
-                    } else {
-                        MessageBeep(MB_ICONINFORMATION);
-                    }
-                    break;
-                case VK_UP:
-                    SelectJumpRow(box, box.selected - 1);
-                    break;
-                case VK_DOWN:
-                    SelectJumpRow(box, box.selected + 1);
-                    break;
-                case VK_PRIOR:
-                    SelectJumpRow(box, box.selected - box.visibleRows);
-                    break;
-                case VK_NEXT:
-                    SelectJumpRow(box, box.selected + box.visibleRows);
-                    break;
-                case VK_DELETE: {
-                    // Del at the end of the text removes the selected folder
-                    // from the list.
-                    DWORD selStart = 0, selEnd = 0;
-                    SendMessageW(box.edit, EM_GETSEL,
-                                 reinterpret_cast<WPARAM>(&selStart),
-                                 reinterpret_cast<LPARAM>(&selEnd));
-                    int length = GetWindowTextLengthW(box.edit);
-                    if (selStart == selEnd &&
-                        static_cast<int>(selEnd) == length &&
-                        box.selected < static_cast<int>(box.shown.size()) &&
-                        !box.shown[box.selected].typedPath &&
-                        !box.shown[box.selected].favorite) {
-                        std::wstring path = box.shown[box.selected].path;
-                        ForgetFolder(path);
-                        box.all.erase(
-                            std::remove_if(box.all.begin(), box.all.end(),
-                                           [&](const JumpEntry& e) {
-                                               return e.path == path;
-                                           }),
-                            box.all.end());
-                        int keep = box.selected;
-                        FilterJumpBox(box);
-                        SelectJumpRow(box, keep);
-                    } else {
-                        handled = false;
-                    }
-                    break;
-                }
-                default:
-                    handled = false;
-            }
-            if (handled) {
-                continue;
-            }
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    JumpEntry chosen;
-    bool hasChoice = box.chosen >= 0 &&
-                     box.chosen < static_cast<int>(box.shown.size());
-    if (hasChoice) {
-        chosen = box.shown[box.chosen];
-    }
-    bool otherPane = box.otherPane;
-    box.ready = false;
-    DestroyWindow(box.window);
-    SetForegroundWindow(g.main);
-    showing = false;
-    if (quit) {
-        PostQuitMessage(static_cast<int>(msg.wParam));
-        return;
-    }
-
-    Pane* target = otherPane ? OtherPane() : ActivePane();
-    if (hasChoice) {
-        if (OpenPath(target, chosen.path.c_str())) {
-            SetActivePane(target->index);
-        } else if (!chosen.typedPath) {
-            ForgetFolder(chosen.path);
-            ShowMessage(L"Couldn't open that folder",
-                        L"\"" + chosen.path +
-                            L"\" can't be found. It may have been moved, "
-                            L"renamed or deleted, or it's on a drive that "
-                            L"isn't connected. It's been taken off the list.",
-                        {{kGlyphClose, L"Close"}});
-        } else {
-            MessageBeep(MB_ICONWARNING);
-        }
-    }
-    FocusView(target);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -7895,6 +7385,482 @@ void ShowInboxMenu() {
                         {{kGlyphClose, L"Close"}});
             break;
     }
+}
+
+// A folder the search box can suggest.
+struct FolderEntry {
+    std::wstring path;
+    std::wstring name;
+    std::wstring parent;
+    bool favorite = false;
+};
+
+FolderEntry MakeFolderEntry(const std::wstring& path, bool favorite) {
+    FolderEntry entry;
+    entry.path = path;
+    entry.favorite = favorite;
+    std::wstring trimmed = path;
+    while (trimmed.size() > 3 && trimmed.back() == L'\\') {
+        trimmed.pop_back();
+    }
+    entry.name = PathFindFileNameW(trimmed.c_str());
+    if (entry.name.empty() || entry.name == trimmed ||
+        PathIsRootW(trimmed.c_str())) {
+        entry.name = trimmed;
+    } else {
+        entry.parent = trimmed.substr(0, trimmed.size() - entry.name.size());
+        if (entry.parent.size() > 3 && entry.parent.back() == L'\\') {
+            entry.parent.pop_back();
+        }
+    }
+    return entry;
+}
+
+bool IsSubsequence(const std::wstring& needle, const std::wstring& text) {
+    size_t at = 0;
+    for (WCHAR c : needle) {
+        at = text.find(c, at);
+        if (at == std::wstring::npos) {
+            return false;
+        }
+        at++;
+    }
+    return true;
+}
+
+// How well a folder matches the typed words, or -1 if it doesn't.
+int FolderMatchScore(const FolderEntry& entry,
+                     const std::vector<std::wstring>& words) {
+    std::wstring name = LowerText(entry.name);
+    std::wstring path = LowerText(entry.path);
+    int score = entry.favorite ? 1 : 0;
+    for (const std::wstring& word : words) {
+        size_t at = name.find(word);
+        if (at == 0) {
+            score += 40;
+        } else if (at != std::wstring::npos) {
+            score += 25;
+        } else if (path.find(word) != std::wstring::npos) {
+            score += 8;
+        } else if (word.size() >= 3 && IsSubsequence(word, name)) {
+            score += 3;
+        } else {
+            return -1;
+        }
+    }
+    return score;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Search box suggestions
+//
+// Typing in a pane's search box still filters the folder. A list under the
+// box also offers folders you've visited whose names match, searching this
+// folder and its subfolders, and searching all your files (with the Windows
+// search index). Up/Down and Enter choose, Esc closes the list.
+
+constexpr WCHAR kSuggestClass[] = L"DualPaneSuggest";
+constexpr size_t kMaxFolderSuggestions = 5;
+
+struct SuggestRow {
+    enum Kind { Folder, SearchHere, SearchEverywhere } kind = Folder;
+    FolderEntry folder;
+    std::wstring text;  // For the search rows
+    int top = 0;
+    int height = 0;
+};
+
+struct Suggestions {
+    HWND window = nullptr;
+    Pane* pane = nullptr;
+    std::vector<SuggestRow> rows;
+    int selected = -1;  // -1: none, so Enter searches subfolders as before
+    int folderIcon = -1;
+} g_suggest;
+
+void HideSuggestions() {
+    if (g_suggest.window && IsWindowVisible(g_suggest.window)) {
+        ShowWindow(g_suggest.window, SW_HIDE);
+    }
+    g_suggest.pane = nullptr;
+    g_suggest.rows.clear();
+    g_suggest.selected = -1;
+}
+
+bool SuggestionsShown(Pane* pane) {
+    return g_suggest.window && g_suggest.pane == pane &&
+           IsWindowVisible(g_suggest.window) && !g_suggest.rows.empty();
+}
+
+void PaintSuggestions(HDC dc) {
+    RECT rc;
+    GetClientRect(g_suggest.window, &rc);
+    FillRect(dc, &rc, g.barBrush);
+    if (!IsWindows11OrLater()) {
+        HBRUSH border = CreateSolidBrush(g.colors.border);
+        FrameRect(dc, &rc, border);
+        DeleteObject(border);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    bool afterFolders = false;
+    for (size_t i = 0; i < g_suggest.rows.size(); i++) {
+        const SuggestRow& row = g_suggest.rows[i];
+        if (row.kind != SuggestRow::Folder && !afterFolders) {
+            afterFolders = true;
+            if (i > 0) {
+                RECT line = {S(10), row.top - S(4), rc.right - S(10),
+                             row.top - S(4) + std::max(1, S(1))};
+                HBRUSH brush = CreateSolidBrush(g.colors.border);
+                FillRect(dc, &line, brush);
+                DeleteObject(brush);
+            }
+        }
+        RECT box = {S(6), row.top, rc.right - S(6), row.top + row.height};
+        if (static_cast<int>(i) == g_suggest.selected) {
+            FillRoundRect(dc, box, g.colors.hover);
+        }
+        int textLeft = box.left + S(10) + g.iconSize + S(12);
+        int textRight = box.right - S(30);
+        if (row.kind == SuggestRow::Folder) {
+            if (g.smallImages && g_suggest.folderIcon >= 0) {
+                ImageList_Draw(g.smallImages, g_suggest.folderIcon, dc,
+                               box.left + S(10),
+                               box.top + (row.height - g.iconSize) / 2,
+                               ILD_TRANSPARENT);
+            }
+            int middle = (box.top + box.bottom) / 2;
+            bool twoLines = !row.folder.parent.empty();
+            HGDIOBJ old = SelectObject(dc, g.boldFont);
+            SetTextColor(dc, g.colors.text);
+            RECT name = {textLeft, twoLines ? box.top + S(3) : box.top,
+                         textRight, twoLines ? middle + S(1) : box.bottom};
+            DrawTextW(dc, row.folder.name.c_str(), -1, &name,
+                      DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX |
+                          (twoLines ? DT_BOTTOM : DT_VCENTER));
+            if (twoLines) {
+                SelectObject(dc, g.textFont);
+                SetTextColor(dc, g.colors.subtle);
+                std::wstring parent = row.folder.parent;
+                RECT path = {textLeft, middle + S(1), textRight,
+                             box.bottom - S(3)};
+                DrawTextW(dc, parent.data(), -1, &path,
+                          DT_LEFT | DT_TOP | DT_SINGLELINE | DT_PATH_ELLIPSIS |
+                              DT_NOPREFIX | DT_MODIFYSTRING);
+            }
+            if (row.folder.favorite) {
+                RECT star = {box.right - S(28), box.top, box.right - S(6),
+                             box.bottom};
+                DrawGlyph(dc, kGlyphStarFilled, g.smallIconFont, star,
+                          g.colors.accent);
+            }
+            SelectObject(dc, old);
+        } else {
+            RECT glyph = {box.left + S(10), box.top,
+                          box.left + S(10) + g.iconSize, box.bottom};
+            DrawGlyph(dc, kGlyphSearch, g.smallIconFont, glyph, g.colors.text);
+            HGDIOBJ old = SelectObject(dc, g.textFont);
+            SetTextColor(dc, g.colors.text);
+            RECT text = {textLeft, box.top, box.right - S(10), box.bottom};
+            DrawTextW(dc, row.text.c_str(), -1, &text,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                          DT_NOPREFIX);
+            SelectObject(dc, old);
+        }
+    }
+}
+
+int SuggestionAt(POINT pt) {
+    for (size_t i = 0; i < g_suggest.rows.size(); i++) {
+        const SuggestRow& row = g_suggest.rows[i];
+        if (pt.y >= row.top && pt.y < row.top + row.height) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void SearchEverywhere(Pane* pane);
+void ChooseSuggestion(int index);
+
+LRESULT CALLBACK SuggestWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                LPARAM lParam) {
+    switch (uMsg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;  // Keep typing in the search box
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            HDC memory = CreateCompatibleDC(dc);
+            HBITMAP bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+            PaintSuggestions(memory);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, oldBitmap);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            int row = SuggestionAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (row != g_suggest.selected) {
+                g_suggest.selected = row;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hWnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_suggest.selected >= 0) {
+                g_suggest.selected = -1;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONUP: {
+            int row = SuggestionAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (row >= 0) {
+                ChooseSuggestion(row);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Rebuilds the list for what's in the pane's search box.
+void UpdateSuggestions(Pane* pane) {
+    std::wstring query = Trimmed(GetWindowString(pane->search));
+    if (query.empty() || GetFocus() != pane->search) {
+        HideSuggestions();
+        return;
+    }
+    if (!g_suggest.window) {
+        g_suggest.window = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kSuggestClass, L"",
+            WS_POPUP, 0, 0, 0, 0, g.main, nullptr, g.instance, nullptr);
+        if (!g_suggest.window) {
+            return;
+        }
+        StyleDialogWindow(g_suggest.window, true);
+        SHFILEINFOW info = {};
+        if (SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &info,
+                           sizeof(info),
+                           SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX |
+                               SHGFI_SMALLICON)) {
+            g_suggest.folderIcon = info.iIcon;
+        }
+    }
+
+    std::vector<std::wstring> words;
+    std::wstring lower = LowerText(query);
+    size_t start = 0;
+    while (start < lower.size()) {
+        size_t end = lower.find(L' ', start);
+        if (end == std::wstring::npos) {
+            end = lower.size();
+        }
+        if (end > start) {
+            words.push_back(lower.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+
+    // Folders: recent ones, then favorites, without the one showing now.
+    std::wstring current = LowerText(
+        PidlName(GetPaneFolder(pane).Get(), SIGDN_FILESYSPATH));
+    std::vector<FolderEntry> candidates;
+    std::set<std::wstring> seen = {current};
+    for (const std::wstring& path : g_recentFolders) {
+        if (seen.insert(LowerText(path)).second) {
+            candidates.push_back(MakeFolderEntry(path, false));
+        }
+    }
+    for (const Favorite& favorite : g_favorites) {
+        std::wstring path = PidlName(favorite.pidl.Get(), SIGDN_FILESYSPATH);
+        if (path.empty()) {
+            continue;
+        }
+        if (seen.insert(LowerText(path)).second) {
+            candidates.push_back(MakeFolderEntry(path, true));
+        } else {
+            for (FolderEntry& entry : candidates) {
+                if (_wcsicmp(entry.path.c_str(), path.c_str()) == 0) {
+                    entry.favorite = true;
+                }
+            }
+        }
+    }
+    // Windows' own folders, even before a pane has shown them.
+    for (const KNOWNFOLDERID* id :
+         {&FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads,
+          &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos}) {
+        std::wstring path = KnownFolderPath(*id);
+        if (!path.empty() && seen.insert(LowerText(path)).second) {
+            candidates.push_back(MakeFolderEntry(path, false));
+        }
+    }
+    std::vector<std::pair<int, size_t>> scored;
+    for (size_t i = 0; i < candidates.size(); i++) {
+        int score = FolderMatchScore(candidates[i], words);
+        if (score >= 0) {
+            scored.push_back({score, i});
+        }
+    }
+    std::stable_sort(scored.begin(), scored.end(),
+                     [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    g_suggest.pane = pane;
+    g_suggest.rows.clear();
+    g_suggest.selected = -1;
+    int y = S(6);
+    int folderHeight = std::max(S(44), 2 * g.textHeight + S(10));
+    for (size_t i = 0; i < scored.size() && i < kMaxFolderSuggestions; i++) {
+        SuggestRow row;
+        row.kind = SuggestRow::Folder;
+        row.folder = candidates[scored[i].second];
+        row.top = y;
+        row.height = folderHeight;
+        y += row.height;
+        g_suggest.rows.push_back(std::move(row));
+    }
+    if (!g_suggest.rows.empty()) {
+        y += S(9);  // Room for a line
+    }
+    Pidl origin = (pane->inSearchResults && pane->searchOrigin)
+                      ? ClonePidl(pane->searchOrigin.Get())
+                      : GetPaneFolder(pane);
+    std::wstring here = PidlName(origin.Get(), SIGDN_NORMALDISPLAY);
+    SuggestRow searchHere;
+    searchHere.kind = SuggestRow::SearchHere;
+    searchHere.text = L"Search \u201C" + query + L"\u201D in " + here +
+                      L" and its subfolders";
+    SuggestRow everywhere;
+    everywhere.kind = SuggestRow::SearchEverywhere;
+    everywhere.text = L"Search \u201C" + query + L"\u201D in all your files";
+    for (SuggestRow* row : {&searchHere, &everywhere}) {
+        row->top = y;
+        row->height = std::max(S(36), g.textHeight + S(16));
+        y += row->height;
+        g_suggest.rows.push_back(std::move(*row));
+    }
+    y += S(6);
+
+    // Under the search box, lined up with its right edge.
+    RECT box = pane->searchBox;
+    MapWindowPoints(pane->hwnd, nullptr, reinterpret_cast<POINT*>(&box), 2);
+    int width = std::max(static_cast<int>(box.right - box.left), S(460));
+    int x = box.right - width;
+    MONITORINFO monitor = {sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromRect(&box, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+        x = std::max(x, static_cast<int>(monitor.rcWork.left) + S(4));
+    }
+    SetWindowPos(g_suggest.window, nullptr, x, box.bottom + S(4), width, y,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_suggest.window, nullptr, FALSE);
+}
+
+void MoveSuggestion(int step) {
+    int count = static_cast<int>(g_suggest.rows.size());
+    if (count == 0) {
+        return;
+    }
+    int next = g_suggest.selected + step;
+    if (next < -1) {
+        next = count - 1;
+    } else if (next >= count) {
+        next = -1;
+    }
+    g_suggest.selected = next;
+    InvalidateRect(g_suggest.window, nullptr, FALSE);
+}
+
+void ChooseSuggestion(int index) {
+    Pane* pane = g_suggest.pane;
+    if (!pane || index < 0 || index >= static_cast<int>(g_suggest.rows.size())) {
+        return;
+    }
+    SuggestRow row = g_suggest.rows[index];
+    HideSuggestions();
+    switch (row.kind) {
+        case SuggestRow::Folder:
+            if (OpenPath(pane, row.folder.path.c_str())) {
+                FocusView(pane);
+            } else {
+                ForgetFolder(row.folder.path);
+                ShowMessage(L"Couldn't open that folder",
+                            L"\"" + row.folder.path +
+                                L"\" can't be found. It may have been moved, "
+                                L"renamed or deleted, or it's on a drive that "
+                                L"isn't connected. It's been taken off the "
+                                L"suggestions.",
+                            {{kGlyphClose, L"Close"}});
+            }
+            break;
+        case SuggestRow::SearchHere:
+            SearchSubfolders(pane);
+            break;
+        case SuggestRow::SearchEverywhere:
+            SearchEverywhere(pane);
+            break;
+    }
+}
+
+// Del with the cursor at the end of the search text takes the highlighted
+// folder off the suggestions.
+bool ForgetSelectedSuggestion(Pane* pane) {
+    if (!SuggestionsShown(pane) || g_suggest.selected < 0 ||
+        g_suggest.rows[g_suggest.selected].kind != SuggestRow::Folder ||
+        g_suggest.rows[g_suggest.selected].folder.favorite) {
+        return false;
+    }
+    DWORD selStart = 0, selEnd = 0;
+    SendMessageW(pane->search, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart),
+                 reinterpret_cast<LPARAM>(&selEnd));
+    if (selStart != selEnd ||
+        static_cast<int>(selEnd) != GetWindowTextLengthW(pane->search)) {
+        return false;
+    }
+    ForgetFolder(g_suggest.rows[g_suggest.selected].folder.path);
+    UpdateSuggestions(pane);
+    return true;
+}
+
+// Searches your user folder (Desktop, Documents, Downloads, Pictures, ...),
+// which Windows indexes, so results come quickly.
+void SearchEverywhere(Pane* pane) {
+    std::wstring query = Trimmed(GetWindowString(pane->search));
+    std::wstring profile = KnownFolderPath(FOLDERID_Profile);
+    if (query.empty() || profile.empty()) {
+        return;
+    }
+    Pidl origin = (pane->inSearchResults && pane->searchOrigin)
+                      ? ClonePidl(pane->searchOrigin.Get())
+                      : GetPaneFolder(pane);
+    std::wstring url = L"search-ms:displayname=" +
+                       UrlEncode(L"Search results in your files") +
+                       L"&query=" + UrlEncode(query) +
+                       L"&crumb=location:" + UrlEncode(profile);
+    Pidl results;
+    if (FAILED(SHParseDisplayName(url.c_str(), nullptr, results.Put(), 0,
+                                  nullptr))) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    KillTimer(pane->hwnd, kFilterTimer);
+    if (pane->filter && pane->filterActive) {
+        pane->filter->SetText(L"");
+        pane->filterActive = false;
+    }
+    pane->searchOrigin = std::move(origin);
+    pane->expectSearchResults = true;
+    Navigate(pane, results.Get());
+    FocusView(pane);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -8823,10 +8789,14 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                 case ID_SEARCH:
                     if (HIWORD(wParam) == EN_SETFOCUS) {
                         SetActivePane(pane->index);
+                        UpdateSuggestions(pane);
+                    } else if (HIWORD(wParam) == EN_KILLFOCUS) {
+                        HideSuggestions();
                     } else if (HIWORD(wParam) == EN_CHANGE &&
                                !pane->suppressSearchChange) {
-                        // Filter once typing pauses.
+                        // Filter once typing pauses; suggest right away.
                         SetTimer(hWnd, kFilterTimer, 250, nullptr);
+                        UpdateSuggestions(pane);
                     }
                     return 0;
             }
@@ -8884,8 +8854,8 @@ Pane* CreatePane(int index) {
     SendMessageW(pane->search, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
                  FALSE);
     AddTooltip(pane->search,
-               L"Type to filter this folder. Press Enter to search subfolders "
-               L"too (Ctrl+F)");
+               L"Type to filter this folder and find folders you've visited. "
+               L"Enter searches subfolders too (Ctrl+F or Ctrl+P)");
 
     // Hidden until you click the path bar's empty space to type a path.
     pane->path = CreateWindowExW(
@@ -9306,10 +9276,15 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                              LPARAM lParam) {
     switch (uMsg) {
         case WM_SIZE:
+            HideSuggestions();
             if (g.panes[0] && g.panes[1]) {
                 LayoutMain();
             }
             return 0;
+
+        case WM_MOVE:
+            HideSuggestions();
+            break;
 
         case WM_ERASEBKGND:
             return 1;
@@ -9470,6 +9445,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             // Put the keyboard focus back where it was when the window is
             // activated again.
             if (LOWORD(wParam) == WA_INACTIVE) {
+                HideSuggestions();
                 HWND focus = GetFocus();
                 if (focus && IsChild(hWnd, focus)) {
                     g.lastFocus = focus;
@@ -9587,12 +9563,34 @@ bool HandleAppKeys(const MSG& msg) {
 
     // The search box.
     if (pathPane && msg.hwnd == pathPane->search) {
+        bool shown = SuggestionsShown(pathPane);
+        if ((key == VK_DOWN || key == VK_UP) && !ctrl && !alt) {
+            if (shown) {
+                MoveSuggestion(key == VK_DOWN ? 1 : -1);
+            } else {
+                UpdateSuggestions(pathPane);
+            }
+            return true;
+        }
         if (key == VK_RETURN) {
-            SearchSubfolders(pathPane);
+            if (shown && g_suggest.selected >= 0) {
+                ChooseSuggestion(g_suggest.selected);
+            } else {
+                HideSuggestions();
+                SearchSubfolders(pathPane);
+            }
             return true;
         }
         if (key == VK_ESCAPE) {
-            ClearSearch(pathPane);
+            if (shown) {
+                HideSuggestions();  // A second Esc clears the search
+            } else {
+                ClearSearch(pathPane);
+            }
+            return true;
+        }
+        if (key == VK_DELETE && !ctrl && !alt && !shift &&
+            ForgetSelectedSuggestion(pathPane)) {
             return true;
         }
     }
@@ -9661,7 +9659,7 @@ bool HandleAppKeys(const MSG& msg) {
         return true;
     }
     if (ctrl && !alt && !shift && key == 'P') {
-        ShowJumpBox();
+        FocusSearchBox(pane);
         return true;
     }
     if (key == VK_F2 && !ctrl && !alt && !shift && !inTextBox && pane &&
@@ -9807,13 +9805,13 @@ bool RegisterClasses() {
         return false;
     }
 
-    WNDCLASSEXW jump = {sizeof(jump)};
-    jump.lpfnWndProc = JumpWndProc;
-    jump.hInstance = g.instance;
-    jump.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    jump.lpszClassName = kJumpClass;
-    jump.style = CS_DROPSHADOW;
-    if (!RegisterClassExW(&jump)) {
+    WNDCLASSEXW suggest = {sizeof(suggest)};
+    suggest.lpfnWndProc = SuggestWndProc;
+    suggest.hInstance = g.instance;
+    suggest.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    suggest.lpszClassName = kSuggestClass;
+    suggest.style = CS_DROPSHADOW;
+    if (!RegisterClassExW(&suggest)) {
         return false;
     }
 
