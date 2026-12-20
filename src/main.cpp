@@ -109,6 +109,7 @@ enum : UINT {
     IDM_AUTO_UPDATES,
     IDM_GITHUB,
     IDM_ABOUT,
+    IDM_CLASSIC_MENU,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -238,6 +239,9 @@ struct App {
     HWND moreButton = nullptr;
     HWND updateButton = nullptr;
     bool autoCheckUpdates = true;
+    bool classicMenu = false;     // Right-click shows the classic menu
+    bool menuQuickShare = true;   // Quick Share button on the right-click menu
+    bool menuNanaZip = true;      // NanaZip on the right-click menu
     bool restartAfterExit = false;
     HFONT monoFont = nullptr;
     HFONT boldFont = nullptr;
@@ -379,6 +383,8 @@ void TogglePreview();
 void ShowMoreMenu();
 void OfferUpdate();
 void OnStartupUpdateCheck();
+void HookPaneView(Pane* pane);
+void CopySelectedPaths(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
 constexpr UINT kPreviewReady = WM_APP + 2;
 void LayoutMain();
@@ -952,6 +958,7 @@ void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     pane->lastSelectedCount = -1;
     UpdateStatus(pane);
     UpdateFavoriteButton(pane);
+    HookPaneView(pane);
     if (pane == ActivePane()) {
         UpdateTitle();
     }
@@ -1528,6 +1535,9 @@ void SaveSettings() {
     WriteIniInt(L"ShowFavoritesBar", g.showFavoritesBar ? 1 : 0);
     WriteIniInt(L"ShowPreviewPane", g.showPreview ? 1 : 0);
     WriteIniInt(L"AutoCheckUpdates", g.autoCheckUpdates ? 1 : 0);
+    WriteIniInt(L"ClassicContextMenu", g.classicMenu ? 1 : 0);
+    WriteIniInt(L"MenuQuickShare", g.menuQuickShare ? 1 : 0);
+    WriteIniInt(L"MenuNanaZip", g.menuNanaZip ? 1 : 0);
     WriteIniInt(L"PreviewPercent", static_cast<int>(g.previewRatio * 100 + 0.5));
 
     WINDOWPLACEMENT wp = {sizeof(wp)};
@@ -5636,6 +5646,9 @@ void ShowMoreMenu() {
                    L"Check for updates when DualPane starts",
                    g.autoCheckUpdates, false);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(menu, IDM_CLASSIC_MENU, L"Use the classic right-click menu",
+                   g.classicMenu, false);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_GITHUB, L"DualPane on GitHub");
     AppendMenuW(menu, MF_STRING, IDM_ABOUT, L"About DualPane");
 
@@ -5655,6 +5668,10 @@ void ShowMoreMenu() {
             g.autoCheckUpdates = !g.autoCheckUpdates;
             SaveSettings();
             break;
+        case IDM_CLASSIC_MENU:
+            g.classicMenu = !g.classicMenu;
+            SaveSettings();
+            break;
         case IDM_GITHUB:
             OpenUrl(kRepositoryPage);
             break;
@@ -5662,6 +5679,1176 @@ void ShowMoreMenu() {
             ShowAbout();
             break;
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Right-click menu
+//
+// Windows 11's compact right-click menu belongs to File Explorer, and Windows
+// doesn't offer it to other apps: folder views in any other program show the
+// classic menu. So DualPane draws its own menu in the same style. It still
+// asks Windows for the classic menu (without showing it), runs the commands
+// from it, and copies apps' own entries (NanaZip, Quick Share, ...) from it,
+// so they behave just as they do in File Explorer.
+
+#ifndef CMF_ITEMMENU
+#define CMF_ITEMMENU 0x00000080
+#endif
+
+constexpr UINT kClassicFirst = 1;       // Command ids of the classic menu
+constexpr UINT kClassicLast = 0x6FFF;
+constexpr UINT kShowClassicMenu = WM_APP + 13;
+
+enum : UINT {
+    IDC_TOP_ROW = 0x7000,
+    IDC_OPEN,
+    IDC_OPEN_OTHER_PANE,
+    IDC_COPY_PATH,
+    IDC_FAVORITE,
+    IDC_CHOOSE_APP,
+    IDC_SHOW_CLASSIC,
+    IDC_ALWAYS_CLASSIC,
+    IDC_QUICK_SHARE_BUTTON,
+    IDC_NANAZIP_ON_MENU,
+    IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
+    IDC_OPEN_WITH_LAST = 0x71FF,
+};
+
+constexpr WCHAR kGlyphCut = 0xE8C6;
+constexpr WCHAR kGlyphRename = 0xE8AC;
+constexpr WCHAR kGlyphShare = 0xE72D;
+constexpr WCHAR kGlyphDelete = 0xE74D;
+constexpr WCHAR kGlyphOpen = 0xE8E5;
+constexpr WCHAR kGlyphOpenPane = 0xE8A0;
+constexpr WCHAR kGlyphOpenWith = 0xE7AC;
+constexpr WCHAR kGlyphPath = 0xE71B;
+constexpr WCHAR kGlyphWrench = 0xE90F;
+constexpr WCHAR kGlyphApps = 0xE71D;
+constexpr WCHAR kGlyphSettings = 0xE713;
+constexpr WCHAR kGlyphMore = 0xE712;
+constexpr WCHAR kGlyphAdmin = 0xE7EF;
+
+enum class TopAction { Cut, Copy, Rename, Share, QuickShare, Delete };
+
+// One item of the menu. Drawn by DualPane (see MeasureCompactItem and
+// DrawCompactItem), like the path bar's menus.
+struct CompactMenuItem {
+    std::wstring text;
+    std::wstring shortcut;
+    WCHAR glyph = 0;
+    HBITMAP bitmap = nullptr;  // An app's icon; belongs to the classic menu
+    HICON icon = nullptr;      // Ours; destroyed with the menu
+    bool separator = false;
+    bool submenu = false;
+    bool disabled = false;
+    bool checked = false;
+    bool topRow = false;
+};
+
+struct TopButton {
+    TopAction action;
+    std::wstring label;
+    WCHAR glyph = 0;
+    HBITMAP bitmap = nullptr;
+    UINT classicId = 0;  // The classic menu's command, if there is one
+};
+
+struct OpenWithApp {
+    ComPtr<IAssocHandler> handler;
+    std::wstring name;
+};
+
+struct CompactMenu {
+    bool active = false;
+    std::vector<std::unique_ptr<CompactMenuItem>> items;
+    std::vector<TopButton> buttons;
+    std::vector<OpenWithApp> apps;
+    int hot = -1;                 // The button under the mouse in the top row
+    bool topRowSelected = false;
+    HWND topRowWindow = nullptr;  // The menu window showing the top row
+    RECT topRowRect = {};         // In that window's client coordinates
+    HHOOK hook = nullptr;
+} g_compact;
+
+// Shift+right-click, "Show classic menu" and the setting for always using
+// the classic menu let the folder view show its own menu.
+bool g_classicMenuOnce = false;
+HWND g_classicMenuWindow = nullptr;
+LPARAM g_classicMenuPoint = 0;
+
+// One entry of the hidden classic menu.
+struct ClassicEntry {
+    UINT id = 0;
+    HMENU submenu = nullptr;
+    int position = 0;
+    std::wstring text;
+    std::wstring verb;  // Lowercase, without a "Windows." prefix
+    HBITMAP bitmap = nullptr;
+    bool separator = false;
+    bool disabled = false;
+    bool checked = false;
+};
+
+std::wstring LowerText(std::wstring text) {
+    CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
+
+std::wstring CommandVerb(IContextMenu* menu, UINT id) {
+    if (id < kClassicFirst || id > kClassicLast) {
+        return {};
+    }
+    WCHAR verb[256] = {};
+    if (FAILED(menu->GetCommandString(id - kClassicFirst, GCS_VERBW, nullptr,
+                                      reinterpret_cast<LPSTR>(verb),
+                                      ARRAYSIZE(verb)))) {
+        return {};
+    }
+    verb[ARRAYSIZE(verb) - 1] = 0;
+    std::wstring result = LowerText(verb);
+    if (result.rfind(L"windows.", 0) == 0) {
+        result.erase(0, 8);
+    }
+    return result;
+}
+
+std::vector<ClassicEntry> ReadClassicMenu(IContextMenu* contextMenu,
+                                          HMENU menu) {
+    std::vector<ClassicEntry> entries;
+    int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; i++) {
+        WCHAR buffer[512] = {};
+        MENUITEMINFOW mii = {sizeof(mii)};
+        mii.fMask = MIIM_ID | MIIM_SUBMENU | MIIM_FTYPE | MIIM_STATE |
+                    MIIM_STRING | MIIM_BITMAP | MIIM_CHECKMARKS;
+        mii.dwTypeData = buffer;
+        mii.cch = ARRAYSIZE(buffer);
+        if (!GetMenuItemInfoW(menu, i, TRUE, &mii)) {
+            continue;
+        }
+        ClassicEntry entry;
+        entry.position = i;
+        entry.id = mii.wID;
+        entry.submenu = mii.hSubMenu;
+        entry.separator = (mii.fType & MFT_SEPARATOR) != 0;
+        entry.disabled = (mii.fState & MFS_DISABLED) != 0;
+        entry.checked = (mii.fState & MFS_CHECKED) != 0;
+        if (reinterpret_cast<UINT_PTR>(mii.hbmpItem) > 11) {
+            // Values up to 11 are HBMMENU_* placeholders, not pictures.
+            entry.bitmap = mii.hbmpItem;
+        } else if (mii.hbmpUnchecked) {
+            entry.bitmap = mii.hbmpUnchecked;
+        }
+        // The text without "&" markers or a shortcut after a tab.
+        std::wstring text = buffer;
+        size_t tab = text.find(L'\t');
+        if (tab != std::wstring::npos) {
+            text.resize(tab);
+        }
+        for (size_t c = 0; c < text.size(); c++) {
+            if (text[c] == L'&') {
+                if (c + 1 < text.size() && text[c + 1] == L'&') {
+                    entry.text += L'&';
+                    c++;
+                }
+                continue;
+            }
+            entry.text += text[c];
+        }
+        if (!entry.separator && !entry.submenu) {
+            entry.verb = CommandVerb(contextMenu, entry.id);
+        }
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
+
+// Lets an app fill in a submenu it only fills when it opens.
+void InitClassicSubmenu(IContextMenu* contextMenu, const ClassicEntry& entry) {
+    LRESULT result = 0;
+    ComPtr<IContextMenu3> menu3;
+    ComPtr<IContextMenu2> menu2;
+    if (SUCCEEDED(contextMenu->QueryInterface(IID_PPV_ARGS(menu3.Put())))) {
+        menu3->HandleMenuMsg2(WM_INITMENUPOPUP,
+                              reinterpret_cast<WPARAM>(entry.submenu),
+                              MAKELPARAM(entry.position, FALSE), &result);
+    } else if (SUCCEEDED(
+                   contextMenu->QueryInterface(IID_PPV_ARGS(menu2.Put())))) {
+        menu2->HandleMenuMsg(WM_INITMENUPOPUP,
+                             reinterpret_cast<WPARAM>(entry.submenu),
+                             MAKELPARAM(entry.position, FALSE));
+    }
+}
+
+// Entries DualPane's menu already has, or that File Explorer's compact menu
+// leaves out. They're all still in the classic menu.
+bool IsCoveredClassicEntry(const ClassicEntry& entry) {
+    static const std::set<std::wstring> verbs = {
+        L"open",        L"opennew",      L"opennewwindow", L"opennewtab",
+        L"opennewprocess", L"explore",   L"find",          L"openas",
+        L"cut",         L"copy",         L"paste",         L"delete",
+        L"rename",      L"properties",   L"link",          L"modernshare",
+        L"share",       L"pintohome",    L"unpinfromhome", L"copyaspath",
+    };
+    static const std::set<std::wstring> texts = {
+        L"open",          L"open with",           L"send to",
+        L"give access to", L"restore previous versions",
+        L"include in library", L"pin to quick access",
+        L"unpin from quick access", L"add to favorites",
+        L"remove from favorites", L"share",       L"copy as path",
+        L"create shortcut", L"open in new window", L"open in new tab",
+        L"cut",           L"copy",                L"delete",
+        L"rename",        L"properties",
+    };
+    if (!entry.verb.empty() && verbs.count(entry.verb)) {
+        return true;
+    }
+    std::wstring text = LowerText(entry.text);
+    return texts.count(text) ||
+           text.rfind(L"scan with microsoft defender", 0) == 0;
+}
+
+// Commands File Explorer shows on its main menu rather than under
+// "App extensions".
+bool IsMainMenuVerb(const std::wstring& verb) {
+    static const std::set<std::wstring> verbs = {
+        L"runas",          L"runasuser", L"setdesktopwallpaper",
+        L"rotate90",       L"rotate270", L"mount",
+        L"eject",          L"install",   L"pintostartscreen",
+        L"taskbarpin",     L"taskbarunpin",
+    };
+    return verbs.count(verb) != 0;
+}
+
+bool IsQuickShareEntry(const ClassicEntry& entry) {
+    return LowerText(entry.text).find(L"quick share") != std::wstring::npos;
+}
+
+bool IsNanaZipEntry(const ClassicEntry& entry) {
+    return LowerText(entry.text).rfind(L"nanazip", 0) == 0;
+}
+
+HMENU CreateCompactPopup() {
+    HMENU menu = CreatePopupMenu();
+    MENUINFO info = {sizeof(info)};
+    info.fMask = MIM_BACKGROUND;
+    info.hbrBack = g.barBrush;
+    SetMenuInfo(menu, &info);
+    return menu;
+}
+
+CompactMenuItem* AddCompactItem(HMENU menu,
+                                UINT id,
+                                std::unique_ptr<CompactMenuItem> item,
+                                HMENU submenu = nullptr) {
+    CompactMenuItem* raw = item.get();
+    raw->submenu = submenu != nullptr;
+    MENUITEMINFOW mii = {sizeof(mii)};
+    mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_DATA | MIIM_STATE |
+                (submenu ? MIIM_SUBMENU : 0);
+    mii.fType = MFT_OWNERDRAW;
+    mii.wID = id;
+    mii.hSubMenu = submenu;
+    mii.fState = raw->disabled || raw->separator ? MFS_DISABLED : 0;
+    mii.dwItemData = reinterpret_cast<ULONG_PTR>(raw);
+    InsertMenuItemW(menu, GetMenuItemCount(menu), TRUE, &mii);
+    g_compact.items.push_back(std::move(item));
+    return raw;
+}
+
+CompactMenuItem* AddCompactCommand(HMENU menu,
+                                   UINT id,
+                                   const std::wstring& text,
+                                   WCHAR glyph,
+                                   const std::wstring& shortcut = L"") {
+    auto item = std::make_unique<CompactMenuItem>();
+    item->text = text;
+    item->glyph = glyph;
+    item->shortcut = shortcut;
+    return AddCompactItem(menu, id, std::move(item));
+}
+
+bool LastItemIsSeparator(HMENU menu) {
+    int count = GetMenuItemCount(menu);
+    if (count <= 0) {
+        return true;  // Nothing to separate yet
+    }
+    MENUITEMINFOW mii = {sizeof(mii)};
+    mii.fMask = MIIM_DATA;
+    GetMenuItemInfoW(menu, count - 1, TRUE, &mii);
+    auto* item = reinterpret_cast<CompactMenuItem*>(mii.dwItemData);
+    return item && item->separator;
+}
+
+void AddCompactSeparator(HMENU menu) {
+    if (!LastItemIsSeparator(menu)) {
+        auto item = std::make_unique<CompactMenuItem>();
+        item->separator = true;
+        AddCompactItem(menu, 0, std::move(item));
+    }
+}
+
+void RemoveTrailingSeparator(HMENU menu) {
+    int count = GetMenuItemCount(menu);
+    if (count > 0 && LastItemIsSeparator(menu)) {
+        DeleteMenu(menu, count - 1, MF_BYPOSITION);
+    }
+}
+
+// Copies an entry of the classic menu, with its submenus, into ours. The
+// command ids stay the same, so choosing it runs the app's own command.
+void AddMirroredEntry(HMENU menu,
+                      IContextMenu* contextMenu,
+                      const ClassicEntry& entry,
+                      int depth = 0) {
+    if (entry.separator) {
+        AddCompactSeparator(menu);
+        return;
+    }
+    if (entry.text.empty()) {
+        return;  // Drawn by the app itself; it's in the classic menu
+    }
+    auto item = std::make_unique<CompactMenuItem>();
+    item->text = entry.text;
+    item->bitmap = entry.bitmap;
+    item->disabled = entry.disabled;
+    item->checked = entry.checked;
+    if (!entry.submenu) {
+        if (entry.id >= kClassicFirst && entry.id <= kClassicLast) {
+            AddCompactItem(menu, entry.id, std::move(item));
+        }
+        return;
+    }
+    if (depth >= 4) {
+        return;
+    }
+    InitClassicSubmenu(contextMenu, entry);
+    HMENU submenu = CreateCompactPopup();
+    for (const ClassicEntry& child :
+         ReadClassicMenu(contextMenu, entry.submenu)) {
+        AddMirroredEntry(submenu, contextMenu, child, depth + 1);
+    }
+    RemoveTrailingSeparator(submenu);
+    if (GetMenuItemCount(submenu) == 0) {
+        DestroyMenu(submenu);
+        return;
+    }
+    AddCompactItem(menu, 0, std::move(item), submenu);
+}
+
+// Draws an app's menu picture, which usually has see-through parts.
+void DrawMenuBitmap(HDC dc, HBITMAP bitmap, RECT box) {
+    DIBSECTION section = {};
+    int bytes = GetObjectW(bitmap, sizeof(section), &section);
+    if (bytes < static_cast<int>(sizeof(BITMAP))) {
+        return;
+    }
+    const BITMAP& bm = section.dsBm;
+    if (bm.bmWidth <= 0 || bm.bmHeight == 0) {
+        return;
+    }
+    int width = bm.bmWidth;
+    int height = std::abs(bm.bmHeight);
+    int size = std::min(g.iconSize, std::max(width, height) * static_cast<int>(g.dpi) / 96);
+    size = std::min(size, static_cast<int>(std::min(box.right - box.left, box.bottom - box.top)));
+    int x = box.left + (box.right - box.left - size) / 2;
+    int y = box.top + (box.bottom - box.top - size) / 2;
+
+    // A 32-bit picture usually has an alpha channel, but not always.
+    bool hasAlpha = bm.bmBitsPixel == 32;
+    if (hasAlpha && bytes == sizeof(DIBSECTION) && bm.bmBits) {
+        hasAlpha = false;
+        const BYTE* bits = static_cast<const BYTE*>(bm.bmBits);
+        for (int i = 0; i < width * height; i++) {
+            if (bits[i * 4 + 3]) {
+                hasAlpha = true;
+                break;
+            }
+        }
+    }
+
+    HDC memory = CreateCompatibleDC(dc);
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    SetStretchBltMode(dc, HALFTONE);
+    if (hasAlpha) {
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        AlphaBlend(dc, x, y, size, size, memory, 0, 0, width, height, blend);
+    } else {
+        StretchBlt(dc, x, y, size, size, memory, 0, 0, width, height, SRCCOPY);
+    }
+    SelectObject(memory, old);
+    DeleteDC(memory);
+}
+
+void DrawItemPicture(HDC dc, const CompactMenuItem& item, RECT box,
+                     COLORREF color) {
+    if (item.bitmap) {
+        DrawMenuBitmap(dc, item.bitmap, box);
+    } else if (item.icon) {
+        DrawIconEx(dc, box.left + (box.right - box.left - g.iconSize) / 2,
+                   box.top + (box.bottom - box.top - g.iconSize) / 2,
+                   item.icon, g.iconSize, g.iconSize, 0, nullptr, DI_NORMAL);
+    } else if (item.glyph) {
+        DrawGlyph(dc, item.glyph, g.iconFont, box, color);
+    }
+}
+
+int CompactTopCellWidth(HDC dc) {
+    int width = S(60);
+    HGDIOBJ old = SelectObject(dc, g.textFont);
+    for (const TopButton& button : g_compact.buttons) {
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, button.label.c_str(),
+                              static_cast<int>(button.label.size()), &size);
+        width = std::max(width, static_cast<int>(size.cx) + S(16));
+    }
+    SelectObject(dc, old);
+    return width;
+}
+
+void MeasureCompactItem(MEASUREITEMSTRUCT* measure) {
+    auto* item = reinterpret_cast<const CompactMenuItem*>(measure->itemData);
+    if (!item) {
+        return;
+    }
+    if (item->separator) {
+        measure->itemWidth = S(40);
+        measure->itemHeight = S(9);
+        return;
+    }
+    HDC dc = GetDC(g.main);
+    if (item->topRow) {
+        int cells = std::max<int>(1, static_cast<int>(g_compact.buttons.size()));
+        measure->itemWidth = CompactTopCellWidth(dc) * cells + S(8);
+        measure->itemHeight = S(64);
+        ReleaseDC(g.main, dc);
+        return;
+    }
+    HGDIOBJ old = SelectObject(dc, g.textFont);
+    SIZE text = {};
+    GetTextExtentPoint32W(dc, item->text.c_str(),
+                          static_cast<int>(item->text.size()), &text);
+    SIZE shortcut = {};
+    if (!item->shortcut.empty()) {
+        GetTextExtentPoint32W(dc, item->shortcut.c_str(),
+                              static_cast<int>(item->shortcut.size()),
+                              &shortcut);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(g.main, dc);
+    measure->itemWidth = S(12) + S(20) + S(12) + text.cx +
+                         (shortcut.cx ? S(40) + shortcut.cx : 0) + S(36);
+    measure->itemHeight = std::max<int>(S(20), text.cy) + S(16);
+}
+
+void DrawCompactTopRow(const DRAWITEMSTRUCT* draw) {
+    HDC dc = draw->hDC;
+    RECT rc = draw->rcItem;
+    bool selected = (draw->itemState & ODS_SELECTED) != 0;
+    g_compact.topRowWindow = WindowFromDC(dc);
+    g_compact.topRowRect = rc;
+    g_compact.topRowSelected = selected;
+    if (selected && g_compact.hot < 0) {
+        g_compact.hot = 0;  // Reached with the keyboard
+    }
+
+    int count = static_cast<int>(g_compact.buttons.size());
+    if (count == 0) {
+        return;
+    }
+    int cellWidth = (rc.right - rc.left - S(8)) / count;
+    SetBkMode(dc, TRANSPARENT);
+    for (int i = 0; i < count; i++) {
+        const TopButton& button = g_compact.buttons[i];
+        RECT cell = {rc.left + S(4) + i * cellWidth, rc.top + S(4),
+                     rc.left + S(4) + (i + 1) * cellWidth, rc.bottom - S(4)};
+        if (selected && i == g_compact.hot) {
+            RECT hot = cell;
+            InflateRect(&hot, -S(2), 0);
+            FillRoundRect(dc, hot, g.colors.hover);
+        }
+        RECT picture = {cell.left, cell.top + S(6), cell.right,
+                        cell.top + S(30)};
+        CompactMenuItem look;
+        look.glyph = button.glyph;
+        look.bitmap = button.bitmap;
+        DrawItemPicture(dc, look, picture, g.colors.text);
+        RECT label = {cell.left + S(2), cell.top + S(32), cell.right - S(2),
+                      cell.bottom - S(2)};
+        HGDIOBJ old = SelectObject(dc, g.textFont);
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, button.label.c_str(),
+                  static_cast<int>(button.label.size()), &label,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+}
+
+void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
+    auto* item = reinterpret_cast<const CompactMenuItem*>(draw->itemData);
+    if (!item) {
+        return;
+    }
+    HDC dc = draw->hDC;
+    RECT rc = draw->rcItem;
+    FillRect(dc, &rc, g.barBrush);
+
+    if (item->separator) {
+        int y = (rc.top + rc.bottom) / 2;
+        RECT line = {rc.left + S(10), y, rc.right - S(10),
+                     y + std::max(1, S(1))};
+        HBRUSH brush = CreateSolidBrush(g.colors.border);
+        FillRect(dc, &line, brush);
+        DeleteObject(brush);
+    } else if (item->topRow) {
+        DrawCompactTopRow(draw);
+    } else {
+        bool selected = (draw->itemState & ODS_SELECTED) && !item->disabled;
+        if (selected) {
+            RECT hot = rc;
+            InflateRect(&hot, -S(4), -S(1));
+            FillRoundRect(dc, hot, g.colors.hover);
+        }
+        COLORREF color = item->disabled ? g.colors.subtle : g.colors.text;
+        RECT picture = {rc.left + S(12), rc.top, rc.left + S(32), rc.bottom};
+        if (item->checked) {
+            DrawGlyph(dc, kGlyphCheck, g.iconFont, picture, color);
+        } else {
+            DrawItemPicture(dc, *item, picture, color);
+        }
+
+        SetBkMode(dc, TRANSPARENT);
+        HGDIOBJ old = SelectObject(dc, g.textFont);
+        int right = rc.right - S(14);
+        if (item->submenu) {
+            RECT chevron = {right - S(14), rc.top, right, rc.bottom};
+            DrawGlyph(dc, kGlyphChevronRight, g.smallIconFont, chevron, color);
+            right -= S(22);
+        }
+        SelectObject(dc, g.textFont);
+        if (!item->shortcut.empty()) {
+            RECT shortcut = {rc.left, rc.top, right, rc.bottom};
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, item->shortcut.c_str(),
+                      static_cast<int>(item->shortcut.size()), &shortcut,
+                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SIZE size = {};
+            GetTextExtentPoint32W(dc, item->shortcut.c_str(),
+                                  static_cast<int>(item->shortcut.size()),
+                                  &size);
+            right -= size.cx + S(24);
+        }
+        RECT text = {picture.right + S(12), rc.top, right, rc.bottom};
+        SetTextColor(dc, color);
+        DrawTextW(dc, item->text.c_str(), static_cast<int>(item->text.size()),
+                  &text,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+
+    // Windows draws its own (light) submenu arrow after this; keep it off.
+    ExcludeClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
+}
+
+// Follows the mouse and the arrow keys over the top row of buttons, which is
+// one menu item to Windows.
+LRESULT CALLBACK CompactMenuFilter(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == MSGF_MENU && g_compact.topRowWindow) {
+        auto* msg = reinterpret_cast<MSG*>(lParam);
+        int count = static_cast<int>(g_compact.buttons.size());
+        if (msg->message == WM_MOUSEMOVE && count > 0) {
+            POINT pt = msg->pt;
+            ScreenToClient(g_compact.topRowWindow, &pt);
+            const RECT& rc = g_compact.topRowRect;
+            int hot = -1;
+            if (PtInRect(&rc, pt)) {
+                int cellWidth = std::max<int>(1, (rc.right - rc.left - S(8)) / count);
+                hot = std::clamp(static_cast<int>((pt.x - rc.left - S(4)) / cellWidth), 0,
+                                 count - 1);
+            }
+            if (hot != g_compact.hot && (hot >= 0 || !g_compact.topRowSelected)) {
+                g_compact.hot = hot;
+                InvalidateRect(g_compact.topRowWindow, &rc, FALSE);
+            }
+        } else if (msg->message == WM_KEYDOWN && g_compact.topRowSelected &&
+                   (msg->wParam == VK_LEFT || msg->wParam == VK_RIGHT) &&
+                   count > 0) {
+            int step = msg->wParam == VK_LEFT ? -1 : 1;
+            g_compact.hot = std::clamp(g_compact.hot + step, 0, count - 1);
+            InvalidateRect(g_compact.topRowWindow, &g_compact.topRowRect,
+                           FALSE);
+            return TRUE;
+        }
+    }
+    return CallNextHookEx(g_compact.hook, code, wParam, lParam);
+}
+
+void CopyItemPaths(IShellItemArray* items) {
+    DWORD count = 0;
+    if (!items || FAILED(items->GetCount(&count)) || count == 0) {
+        return;
+    }
+    std::wstring text;
+    for (DWORD i = 0; i < count; i++) {
+        ComPtr<IShellItem> item;
+        PWSTR path = nullptr;
+        if (SUCCEEDED(items->GetItemAt(i, item.Put())) &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING,
+                                           &path))) {
+            if (!text.empty()) {
+                text += L"\r\n";
+            }
+            text += L"\"" + std::wstring(path) + L"\"";
+            CoTaskMemFree(path);
+        }
+    }
+    if (text.empty() || !OpenClipboard(g.main)) {
+        return;
+    }
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(WCHAR);
+    if (HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        memcpy(GlobalLock(memory), text.c_str(), bytes);
+        GlobalUnlock(memory);
+        if (!SetClipboardData(CF_UNICODETEXT, memory)) {
+            GlobalFree(memory);
+        }
+    }
+    CloseClipboard();
+}
+
+// Ctrl+Shift+C, as in File Explorer.
+void CopySelectedPaths(Pane* pane) {
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IShellItemArray> items;
+    if (pane && pane->browser &&
+        SUCCEEDED(pane->browser->GetCurrentView(
+            IID_PPV_ARGS(folderView.Put()))) &&
+        SUCCEEDED(folderView->GetSelection(FALSE, items.Put())) && items) {
+        CopyItemPaths(items.Get());
+    }
+}
+
+void InvokeClassicCommand(IContextMenu* contextMenu,
+                          HWND owner,
+                          UINT id,
+                          POINT pt) {
+    CMINVOKECOMMANDINFOEX info = {sizeof(info)};
+    info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK;
+    if (IsKeyDown(VK_SHIFT)) {
+        info.fMask |= CMIC_MASK_SHIFT_DOWN;
+    }
+    if (IsKeyDown(VK_CONTROL)) {
+        info.fMask |= CMIC_MASK_CONTROL_DOWN;
+    }
+    info.hwnd = owner;
+    info.lpVerb = MAKEINTRESOURCEA(id - kClassicFirst);
+    info.lpVerbW = MAKEINTRESOURCEW(id - kClassicFirst);
+    info.nShow = SW_SHOWNORMAL;
+    info.ptInvoke = pt;
+    contextMenu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
+}
+
+// The apps Windows suggests for opening files with this extension.
+std::vector<OpenWithApp> ListOpenWithApps(const std::wstring& extension) {
+    std::vector<OpenWithApp> apps;
+    ComPtr<IEnumAssocHandlers> handlers;
+    if (extension.empty() ||
+        FAILED(SHAssocEnumHandlers(extension.c_str(), ASSOC_FILTER_RECOMMENDED,
+                                   handlers.Put())) ||
+        !handlers) {
+        return apps;
+    }
+    for (;;) {
+        ComPtr<IAssocHandler> handler;
+        ULONG fetched = 0;
+        if (handlers->Next(1, handler.Put(), &fetched) != S_OK || !fetched) {
+            break;
+        }
+        PWSTR name = nullptr;
+        if (FAILED(handler->GetUIName(&name)) || !name) {
+            continue;
+        }
+        OpenWithApp app;
+        app.name = name;
+        CoTaskMemFree(name);
+        app.handler = std::move(handler);
+        apps.push_back(std::move(app));
+        if (apps.size() >= 16) {
+            break;
+        }
+    }
+    return apps;
+}
+
+HICON OpenWithAppIcon(IAssocHandler* handler) {
+    PWSTR path = nullptr;
+    int index = 0;
+    HICON icon = nullptr;
+    if (SUCCEEDED(handler->GetIconLocation(&path, &index)) && path) {
+        // Store apps give a resource reference instead of a file.
+        if (path[0] && path[0] != L'@') {
+            SHDefExtractIconW(path, index, 0, &icon, nullptr,
+                              MAKELONG(g.iconSize, g.iconSize));
+        }
+        CoTaskMemFree(path);
+    }
+    return icon;
+}
+
+std::wstring HandlerPath(IAssocHandler* handler) {
+    PWSTR name = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(handler->GetName(&name)) && name) {
+        result = name;
+        CoTaskMemFree(name);
+    }
+    return result;
+}
+
+void HookPaneView(Pane* pane);
+
+// Shows DualPane's menu for the selected items. Returns false to let the
+// folder view show its own menu instead (with nothing selected, it shows the
+// menu for the folder itself: View, Sort by, New, ...).
+bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
+    ComPtr<IShellView> view;
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IShellItemArray> items;
+    DWORD count = 0;
+    if (!pane->browser ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
+        FAILED(view->QueryInterface(IID_PPV_ARGS(folderView.Put()))) ||
+        FAILED(folderView->GetSelection(FALSE, items.Put())) || !items ||
+        FAILED(items->GetCount(&count)) || count == 0) {
+        return false;
+    }
+    HWND viewWindow = nullptr;
+    view->GetWindow(&viewWindow);
+
+    ComPtr<IContextMenu> contextMenu;
+    if (FAILED(view->GetItemObject(SVGIO_SELECTION,
+                                   IID_PPV_ARGS(contextMenu.Put()))) ||
+        !contextMenu) {
+        return false;
+    }
+    HMENU classic = CreatePopupMenu();
+    if (FAILED(contextMenu->QueryContextMenu(
+            classic, 0, kClassicFirst, kClassicLast,
+            CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU))) {
+        DestroyMenu(classic);
+        return false;
+    }
+
+    // Where to show it: at the mouse, or for the menu key, near the view's
+    // corner if the mouse isn't over the view.
+    POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    if (pt.x == -1 && pt.y == -1) {
+        RECT rc = {};
+        GetWindowRect(viewWindow ? viewWindow : source, &rc);
+        GetCursorPos(&pt);
+        if (!PtInRect(&rc, pt)) {
+            pt = {rc.left + S(40), rc.top + S(40)};
+        }
+    }
+    SetActivePane(pane->index);
+
+    // What's selected.
+    bool singleFolder = false;
+    bool allFiles = true;
+    bool canRename = false;
+    std::wstring extension;
+    std::wstring firstPath;
+    Pidl firstPidl;
+    for (DWORD i = 0; i < count; i++) {
+        ComPtr<IShellItem> item;
+        if (FAILED(items->GetItemAt(i, item.Put()))) {
+            allFiles = false;
+            continue;
+        }
+        SFGAOF attributes = 0;
+        item->GetAttributes(SFGAO_FOLDER | SFGAO_STREAM | SFGAO_CANRENAME |
+                                SFGAO_FILESYSTEM,
+                            &attributes);
+        bool folder = (attributes & SFGAO_FOLDER) && !(attributes & SFGAO_STREAM);
+        canRename = canRename || (attributes & SFGAO_CANRENAME);
+        PWSTR name = nullptr;
+        std::wstring itemExtension;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &name))) {
+            itemExtension = LowerText(PathFindExtensionW(name));
+            CoTaskMemFree(name);
+        }
+        if (folder || itemExtension.empty() ||
+            (i > 0 && itemExtension != extension)) {
+            allFiles = false;
+        }
+        if (i == 0) {
+            extension = itemExtension;
+            singleFolder = folder && count == 1;
+            SHGetIDListFromObject(item.Get(), firstPidl.Put());
+            PWSTR path = nullptr;
+            if ((attributes & SFGAO_FILESYSTEM) &&
+                SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                firstPath = path;
+                CoTaskMemFree(path);
+            }
+        }
+    }
+
+    // Read the classic menu.
+    std::vector<ClassicEntry> entries =
+        ReadClassicMenu(contextMenu.Get(), classic);
+    UINT defaultId = GetMenuDefaultItem(classic, FALSE, 0);
+    auto findVerb = [&](PCWSTR verb) -> UINT {
+        for (const ClassicEntry& entry : entries) {
+            if (entry.verb == verb) {
+                return entry.id;
+            }
+        }
+        return 0;
+    };
+    const ClassicEntry* quickShare = nullptr;
+    const ClassicEntry* nanaZip = nullptr;
+    std::vector<const ClassicEntry*> mainVerbs;
+    std::vector<const ClassicEntry*> extensions;
+    for (const ClassicEntry& entry : entries) {
+        if (entry.separator || entry.text.empty() || entry.id == defaultId ||
+            IsCoveredClassicEntry(entry)) {
+            continue;
+        }
+        if (!quickShare && !entry.submenu && IsQuickShareEntry(entry)) {
+            quickShare = &entry;
+        }
+        if (!nanaZip && IsNanaZipEntry(entry)) {
+            nanaZip = &entry;
+            if (g.menuNanaZip) {
+                continue;  // On the main menu instead
+            }
+        }
+        if (!entry.submenu && IsMainMenuVerb(entry.verb)) {
+            mainVerbs.push_back(&entry);
+        } else {
+            extensions.push_back(&entry);
+        }
+    }
+    UINT shareId = findVerb(L"modernshare");
+    if (!shareId) {
+        for (const ClassicEntry& entry : entries) {
+            if (!entry.submenu && LowerText(entry.text) == L"share") {
+                shareId = entry.id;
+            }
+        }
+    }
+
+    // The row of buttons.
+    g_compact = CompactMenu();
+    auto addButton = [](TopAction action, PCWSTR label, WCHAR glyph,
+                        UINT classicId, HBITMAP bitmap = nullptr) {
+        TopButton button;
+        button.action = action;
+        button.label = label;
+        button.glyph = glyph;
+        button.classicId = classicId;
+        button.bitmap = bitmap;
+        g_compact.buttons.push_back(std::move(button));
+    };
+    if (UINT id = findVerb(L"cut")) {
+        addButton(TopAction::Cut, L"Cut", kGlyphCut, id);
+    }
+    if (UINT id = findVerb(L"copy")) {
+        addButton(TopAction::Copy, L"Copy", kGlyphCopy, id);
+    }
+    if (canRename) {
+        addButton(TopAction::Rename, L"Rename", kGlyphRename, 0);
+    }
+    if (shareId) {
+        addButton(TopAction::Share, L"Share", kGlyphShare, shareId);
+    }
+    if (quickShare && g.menuQuickShare) {
+        addButton(TopAction::QuickShare, L"Quick Share", kGlyphShare,
+                  quickShare->id, quickShare->bitmap);
+    }
+    if (UINT id = findVerb(L"delete")) {
+        addButton(TopAction::Delete, L"Delete", kGlyphDelete, id);
+    }
+
+    HMENU menu = CreateCompactPopup();
+    if (!g_compact.buttons.empty()) {
+        auto row = std::make_unique<CompactMenuItem>();
+        row->topRow = true;
+        AddCompactItem(menu, IDC_TOP_ROW, std::move(row));
+        AddCompactSeparator(menu);
+    }
+
+    // Open, with the default app's icon when there is one.
+    if (singleFolder || defaultId) {
+        CompactMenuItem* open =
+            AddCompactCommand(menu, IDC_OPEN, L"Open", kGlyphOpen, L"Enter");
+        if (singleFolder) {
+            open->glyph = kGlyphOpen;
+        }
+        if (allFiles) {
+            g_compact.apps = ListOpenWithApps(extension);
+            WCHAR exe[MAX_PATH] = {};
+            DWORD size = ARRAYSIZE(exe);
+            if (!g_compact.apps.empty() &&
+                SUCCEEDED(AssocQueryStringW(ASSOCF_NOTRUNCATE,
+                                            ASSOCSTR_EXECUTABLE,
+                                            extension.c_str(), nullptr, exe,
+                                            &size))) {
+                for (const OpenWithApp& app : g_compact.apps) {
+                    if (_wcsicmp(HandlerPath(app.handler.Get()).c_str(), exe) ==
+                        0) {
+                        open->icon = OpenWithAppIcon(app.handler.Get());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (singleFolder) {
+        AddCompactCommand(menu, IDC_OPEN_OTHER_PANE, L"Open in other pane",
+                          kGlyphOpenPane, L"Ctrl+M");
+    }
+    if (allFiles) {
+        HMENU openWith = CreateCompactPopup();
+        for (size_t i = 0; i < g_compact.apps.size(); i++) {
+            CompactMenuItem* app = AddCompactCommand(
+                openWith, IDC_OPEN_WITH_FIRST + static_cast<UINT>(i),
+                g_compact.apps[i].name, 0);
+            app->icon = OpenWithAppIcon(g_compact.apps[i].handler.Get());
+        }
+        if (count == 1 && !firstPath.empty()) {
+            AddCompactSeparator(openWith);
+            AddCompactCommand(openWith, IDC_CHOOSE_APP, L"Choose another app",
+                              0);
+        }
+        RemoveTrailingSeparator(openWith);
+        if (GetMenuItemCount(openWith) > 0) {
+            auto item = std::make_unique<CompactMenuItem>();
+            item->text = L"Open with";
+            item->glyph = kGlyphOpenWith;
+            AddCompactItem(menu, 0, std::move(item), openWith);
+        } else {
+            DestroyMenu(openWith);
+        }
+    }
+    for (const ClassicEntry* entry : mainVerbs) {
+        size_t before = g_compact.items.size();
+        AddMirroredEntry(menu, contextMenu.Get(), *entry);
+        if (entry->verb == L"runas" && !entry->bitmap &&
+            g_compact.items.size() > before) {
+            g_compact.items.back()->glyph = kGlyphAdmin;
+        }
+    }
+    AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
+                      L"Ctrl+Shift+C");
+    if (nanaZip && g.menuNanaZip) {
+        AddMirroredEntry(menu, contextMenu.Get(), *nanaZip);
+    }
+    if (singleFolder && firstPidl && CanBeFavorite(firstPidl.Get())) {
+        bool isFavorite = FindFavorite(firstPidl.Get()) >= 0;
+        AddCompactCommand(menu, IDC_FAVORITE,
+                          isFavorite ? L"Remove from Favorites"
+                                     : L"Add to Favorites",
+                          isFavorite ? kGlyphStarFilled : kGlyphStar);
+    }
+    if (UINT id = findVerb(L"properties")) {
+        AddCompactCommand(menu, id, L"Properties", kGlyphWrench, L"Alt+Enter");
+    }
+
+    if (!extensions.empty()) {
+        HMENU appMenu = CreateCompactPopup();
+        for (const ClassicEntry* entry : extensions) {
+            AddMirroredEntry(appMenu, contextMenu.Get(), *entry);
+        }
+        RemoveTrailingSeparator(appMenu);
+        if (GetMenuItemCount(appMenu) > 0) {
+            AddCompactSeparator(menu);
+            auto item = std::make_unique<CompactMenuItem>();
+            item->text = L"App extensions";
+            item->glyph = kGlyphApps;
+            AddCompactItem(menu, 0, std::move(item), appMenu);
+        } else {
+            DestroyMenu(appMenu);
+        }
+    }
+
+    AddCompactSeparator(menu);
+    HMENU customize = CreateCompactPopup();
+    AddCompactCommand(customize, IDC_SHOW_CLASSIC, L"Show classic menu",
+                      kGlyphMore, L"Shift+right-click");
+    AddCompactSeparator(customize);
+    AddCompactCommand(customize, IDC_QUICK_SHARE_BUTTON,
+                      L"Quick Share button", 0)
+        ->checked = g.menuQuickShare;
+    AddCompactCommand(customize, IDC_NANAZIP_ON_MENU, L"NanaZip on this menu",
+                      0)
+        ->checked = g.menuNanaZip;
+    AddCompactCommand(customize, IDC_ALWAYS_CLASSIC,
+                      L"Always use the classic menu", 0)
+        ->checked = g.classicMenu;
+    {
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = L"Customize menu";
+        item->glyph = kGlyphSettings;
+        AddCompactItem(menu, 0, std::move(item), customize);
+    }
+
+    g_compact.active = true;
+    g_compact.hook = SetWindowsHookExW(WH_MSGFILTER, CompactMenuFilter,
+                                       nullptr, GetCurrentThreadId());
+    UINT command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x, pt.y, g.main, nullptr);
+    if (g_compact.hook) {
+        UnhookWindowsHookEx(g_compact.hook);
+    }
+    g_compact.active = false;
+    int hot = g_compact.hot;
+    DestroyMenu(menu);
+    for (auto& item : g_compact.items) {
+        if (item->icon) {
+            DestroyIcon(item->icon);
+        }
+    }
+    g_compact.items.clear();
+
+    HWND owner = viewWindow ? viewWindow : source;
+    if (command >= kClassicFirst && command <= kClassicLast) {
+        InvokeClassicCommand(contextMenu.Get(), owner, command, pt);
+    } else if (command == IDC_TOP_ROW && hot >= 0 &&
+               hot < static_cast<int>(g_compact.buttons.size())) {
+        const TopButton& button = g_compact.buttons[hot];
+        if (button.action == TopAction::Rename) {
+            folderView->DoRename();
+        } else if (button.classicId) {
+            InvokeClassicCommand(contextMenu.Get(), owner, button.classicId,
+                                 pt);
+        }
+    } else if (command == IDC_OPEN) {
+        if (singleFolder && firstPidl) {
+            Navigate(pane, firstPidl.Get());
+        } else if (defaultId) {
+            InvokeClassicCommand(contextMenu.Get(), owner, defaultId, pt);
+        }
+    } else if (command == IDC_OPEN_OTHER_PANE && firstPidl) {
+        Navigate(g.panes[1 - pane->index], firstPidl.Get());
+    } else if (command == IDC_COPY_PATH) {
+        CopyItemPaths(items.Get());
+    } else if (command == IDC_FAVORITE && firstPidl) {
+        int index = FindFavorite(firstPidl.Get());
+        if (index >= 0) {
+            g_favorites.erase(g_favorites.begin() + index);
+            OnFavoritesChanged();
+        } else if (AddFavorite(firstPidl.Get())) {
+            if (!g.showFavoritesBar) {
+                g.showFavoritesBar = true;
+                ShowWindow(g.favoritesBar, SW_SHOW);
+                LayoutMain();
+                SaveSettings();
+            }
+            OnFavoritesChanged();
+        } else {
+            MessageBeep(MB_ICONINFORMATION);
+        }
+    } else if (command >= IDC_OPEN_WITH_FIRST &&
+               command <= IDC_OPEN_WITH_LAST &&
+               command - IDC_OPEN_WITH_FIRST < g_compact.apps.size()) {
+        ComPtr<IDataObject> data;
+        if (SUCCEEDED(items->BindToHandler(nullptr, BHID_DataObject,
+                                           IID_PPV_ARGS(data.Put())))) {
+            g_compact.apps[command - IDC_OPEN_WITH_FIRST].handler->Invoke(
+                data.Get());
+        }
+    } else if (command == IDC_CHOOSE_APP && !firstPath.empty()) {
+        OPENASINFO info = {};
+        info.pcszFile = firstPath.c_str();
+        info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT |
+                           OAIF_EXEC;
+        SHOpenWithDialog(owner, &info);
+    } else if (command == IDC_SHOW_CLASSIC) {
+        g_classicMenuWindow = source;
+        g_classicMenuPoint = lParam;
+        PostMessageW(g.main, kShowClassicMenu, 0, 0);
+    } else if (command == IDC_QUICK_SHARE_BUTTON) {
+        g.menuQuickShare = !g.menuQuickShare;
+        SaveSettings();
+    } else if (command == IDC_NANAZIP_ON_MENU) {
+        g.menuNanaZip = !g.menuNanaZip;
+        SaveSettings();
+    } else if (command == IDC_ALWAYS_CLASSIC) {
+        g.classicMenu = !g.classicMenu;
+        SaveSettings();
+    }
+
+    g_compact.buttons.clear();
+    g_compact.apps.clear();
+    DestroyMenu(classic);
+    return true;
+}
+
+// Shows the folder view's own menu, after "Show classic menu".
+void ShowClassicMenuNow() {
+    HWND target = g_classicMenuWindow;
+    g_classicMenuWindow = nullptr;
+    if (!target || !IsWindow(target)) {
+        return;
+    }
+    g_classicMenuOnce = true;
+    SendMessageW(target, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(target),
+                 g_classicMenuPoint);
+    g_classicMenuOnce = false;
+}
+
+LRESULT CALLBACK ViewMenuSubclassProc(HWND hWnd,
+                                      UINT uMsg,
+                                      WPARAM wParam,
+                                      LPARAM lParam,
+                                      UINT_PTR,
+                                      DWORD_PTR refData) {
+    if (uMsg == WM_CONTEXTMENU && !g_compact.active && !g_classicMenuOnce &&
+        !g.classicMenu) {
+        bool keyboard = GET_X_LPARAM(lParam) == -1 && GET_Y_LPARAM(lParam) == -1;
+        // Shift+right-click shows the classic menu, as in File Explorer.
+        if ((keyboard || !IsKeyDown(VK_SHIFT)) &&
+            ShowCompactMenu(reinterpret_cast<Pane*>(refData), hWnd, lParam)) {
+            return 0;
+        }
+    }
+    if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, ViewMenuSubclassProc, 1);
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+BOOL CALLBACK HookViewChild(HWND child, LPARAM lParam) {
+    if (IsWindowClass(child, L"DirectUIHWND") ||
+        IsWindowClass(child, L"DUIViewWndClassName") ||
+        IsWindowClass(child, L"SysListView32")) {
+        SetWindowSubclass(child, ViewMenuSubclassProc, 1,
+                          static_cast<DWORD_PTR>(lParam));
+    }
+    return TRUE;
+}
+
+// Catches right-clicks on the folder view. Its windows change when the pane
+// goes to another folder, so this runs again then (and with the status
+// timer, in case the view adds windows later).
+void HookPaneView(Pane* pane) {
+    ComPtr<IShellView> view;
+    HWND viewWindow = nullptr;
+    if (!pane || !pane->browser ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
+        FAILED(view->GetWindow(&viewWindow)) || !viewWindow) {
+        return;
+    }
+    SetWindowSubclass(viewWindow, ViewMenuSubclassProc, 1,
+                      reinterpret_cast<DWORD_PTR>(pane));
+    EnumChildWindows(viewWindow, HookViewChild,
+                     reinterpret_cast<LPARAM>(pane));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -6611,7 +7798,11 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
         case WM_MEASUREITEM: {
             auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
             if (measure->CtlType == ODT_MENU) {
-                MeasureFolderMenuItem(measure);
+                if (g_compact.active) {
+                    MeasureCompactItem(measure);
+                } else {
+                    MeasureFolderMenuItem(measure);
+                }
                 return TRUE;
             }
             break;
@@ -6620,7 +7811,11 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
         case WM_DRAWITEM: {
             auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
             if (draw->CtlType == ODT_MENU) {
-                DrawFolderMenuItem(draw);
+                if (g_compact.active) {
+                    DrawCompactItem(draw);
+                } else {
+                    DrawFolderMenuItem(draw);
+                }
                 return TRUE;
             }
             DrawButton(draw);
@@ -6633,6 +7828,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                     if (pane) {
                         UpdateStatus(pane);
                         UpdatePreview(pane);
+                        HookPaneView(pane);
                     }
                 }
                 return 0;
@@ -6641,6 +7837,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
 
         case kStartupUpdateChecked:
             OnStartupUpdateCheck();
+            return 0;
+
+        case kShowClassicMenu:
+            ShowClassicMenuNow();
             return 0;
 
         case WM_ACTIVATE:
@@ -6837,6 +8037,11 @@ bool HandleAppKeys(const MSG& msg) {
         }
         return true;
     }
+    if (ctrl && shift && !alt && key == 'C' && !inTextBox &&
+        PaneFromWindow(msg.hwnd)) {
+        CopySelectedPaths(pane);
+        return true;
+    }
     if (alt && !ctrl && !shift && key == 'P') {
         TogglePreview();
         return true;
@@ -6993,6 +8198,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g.showFavoritesBar = ReadIniInt(L"ShowFavoritesBar", 1) != 0;
     g.showPreview = ReadIniInt(L"ShowPreviewPane", 0) != 0;
     g.autoCheckUpdates = ReadIniInt(L"AutoCheckUpdates", 1) != 0;
+    g.classicMenu = ReadIniInt(L"ClassicContextMenu", 0) != 0;
+    g.menuQuickShare = ReadIniInt(L"MenuQuickShare", 1) != 0;
+    g.menuNanaZip = ReadIniInt(L"MenuNanaZip", 1) != 0;
     g.previewRatio = std::clamp(ReadIniInt(L"PreviewPercent", 36), 15, 75) / 100.0;
 
     g.dpi = GetDpiForSystem();

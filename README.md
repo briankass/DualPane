@@ -134,6 +134,26 @@ Explorer follows them too.
 Everything else works as in File Explorer: Ctrl+C, Ctrl+V, Delete, F2,
 right-click, and drag and drop between the panes or to other apps.
 
+## Right-click menu
+
+Right-clicking files or folders shows a compact menu like File Explorer's in
+Windows 11. Windows only lets File Explorer use its own compact menu, so
+DualPane draws one that looks and works the same way:
+
+* A row of buttons: Cut, Copy, Rename, Share, **Quick Share** (when it's
+  installed) and Delete.
+* Open, Open in other pane (folders), Open with, Copy as path
+  (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
+  (folders) and Properties.
+* **App extensions:** what other apps add to the menu, such as Quick Share,
+  NanaZip and Edit in Notepad.
+* **Customize menu:** show the classic menu, turn the Quick Share button or
+  NanaZip on the main menu off, or always use the classic menu.
+
+Shift+right-click shows the classic menu, as in File Explorer. Right-clicking
+an empty spot in a folder still shows the folder's own menu (View, Sort by,
+New, ...).
+
 ## Updates
 
 DualPane checks GitHub for a newer version a few seconds after it starts. If
