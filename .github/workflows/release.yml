@@ -1,9 +1,13 @@
-# Builds DualPane and publishes a GitHub release whenever a version tag
-# (like v3.1.0) is pushed. The release description comes from
-# release-notes/<tag>.md if that file exists.
+# Builds DualPane and publishes a GitHub release.
+#
+# Start it from the Actions tab (Release > Run workflow), or by pushing a
+# version tag like v3.1.0. When it's started by hand, the version comes from
+# FileVersion in src/dualpane.rc. The release description comes from
+# release-notes/v<version>.md if that file exists.
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -16,6 +20,26 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Work out the version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            version=$(sed -n 's/.*"FileVersion", "\([0-9.]*\)".*/\1/p' src/dualpane.rc)
+            if [ -z "$version" ]; then
+              echo "Couldn't find FileVersion in src/dualpane.rc" >&2
+              exit 1
+            fi
+            tag="v$version"
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists. Raise the version in src/dualpane.rc first." >&2
+            exit 1
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Install the MinGW-w64 cross compiler
         run: |
@@ -36,12 +60,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="release-notes/${GITHUB_REF_NAME}.md"
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
+          title="DualPane ${version%.0}"
+          notes="release-notes/${TAG}.md"
           if [ -f "$notes" ]; then
-            gh release create "$GITHUB_REF_NAME" dist/DualPane.zip \
-              --title "DualPane ${version%.0}" --notes-file "$notes"
+            set -- --notes-file "$notes"
           else
-            gh release create "$GITHUB_REF_NAME" dist/DualPane.zip \
-              --title "DualPane ${version%.0}" --generate-notes
+            set -- --generate-notes
           fi
+          gh release create "$TAG" dist/DualPane.zip --target "$GITHUB_SHA" \
+            --title "$title" "$@"
