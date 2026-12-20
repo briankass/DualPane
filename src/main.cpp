@@ -696,6 +696,8 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
         glyphRect.right = glyphRect.left + S(18);
         DrawTextW(dc, glyph, 1, &glyphRect,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        // Only the icon takes the accent color; the text stays readable.
+        SetTextColor(dc, disabled ? g.colors.subtle : g.colors.text);
         SelectObject(dc, g.textFont);
         RECT textRect = rc;
         textRect.left = glyphRect.right + S(8);
@@ -5116,7 +5118,9 @@ bool HttpGet(const std::wstring& url,
         if (status == 403 || status == 429) {
             error = L"GitHub is limiting requests right now. Try again later.";
         } else if (status == 404) {
-            error = L"GitHub doesn't have a DualPane release to offer yet.";
+            error = L"GitHub didn't find DualPane's releases. The DualPane "
+                    L"repository on GitHub may be private, or the releases "
+                    L"may have moved.";
         } else {
             error = L"GitHub answered with an error (" +
                     std::to_wstring(status) + L").";
