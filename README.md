@@ -156,6 +156,50 @@ Shift+right-click shows the classic menu, as in File Explorer. Right-clicking
 an empty spot in a folder still shows the folder's own menu (View, Sort by,
 New, ...).
 
+## Go to folder (Ctrl+P)
+
+DualPane remembers the folders the panes have shown. Press **Ctrl+P** (or
+choose **Go to folder** in the ⋯ menu), type part of a folder's name, and
+press Enter to open it in the active pane, or Ctrl+Enter for the other pane.
+Several words narrow it down ("docs 2026"). Typing a path such as `D:\Photos`
+goes straight there. Favorites are in the list too, with a star. Del (with the
+cursor at the end of the text) takes a folder off the list.
+
+## Quick Share button
+
+Files sent from a phone with Quick Share land in a folder on the PC: Downloads,
+unless you changed it in Quick Share's settings. The **Quick Share** button at
+the top right shows how many new files have arrived, like **Quick Share (3)**.
+
+* **Click it** to open that folder in the active pane with the new files
+  selected. Then press F8, or use Move on the right-click menu, to move them to
+  the other pane.
+* **Right-click it** for **Move the new files to the other pane** (one click),
+  **Mark as seen**, and **Change folder** if Quick Share saves somewhere else.
+  If `Downloads\Quick Share` exists, DualPane uses it automatically.
+* Files count as new once they arrive after you last opened them with the
+  button. Anything else that lands in that folder, such as browser downloads,
+  counts too.
+* To hide the button, right-click it and choose **Hide this button**. The ⋯
+  menu brings it back.
+
+## Renaming several items at once
+
+Select several files or folders and press **F2** (or Rename on the right-click
+menu). Type a new name pattern and see every new name before anything changes:
+
+* `{name}` is the current name, `{n}` a number and `{date}` the date
+  modified, as in `Trip {n}` or `{date} {name}`. A name without `{n}` or
+  `{name}` gets a number, as File Explorer does: `Trip (1)`, `Trip (2)`, ...
+* **Find** and **Replace with** change text in every name.
+* **Numbers from** sets the first number. Numbers get leading zeros when
+  needed (01 to 12), so the files sort in order.
+* Extensions stay as they are. Names that would clash or aren't allowed show
+  in red, and Rename waits until they're fixed.
+* Ctrl+Z in the folder undoes the whole rename.
+
+With one item selected, F2 renames it in place as usual.
+
 ## Updates
 
 DualPane checks GitHub for a newer version a few seconds after it starts. If
@@ -181,7 +225,8 @@ version as the program name.
 DualPane keeps its settings in `DualPane.ini` next to the .exe. If that folder
 can't be written to, it uses `%APPDATA%\DualPane\DualPane.ini` instead. It
 remembers each pane's folder, the window position and size, the divider
-position, the active pane and your favorites.
+position, the active pane, your favorites, recent folders and the Quick
+Share button's folder.
 
 To show a navigation pane (the folder tree) in each pane, choose
 **View > Navigation pane**. DualPane remembers it.

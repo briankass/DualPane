@@ -60,6 +60,7 @@ enum : int {
     ID_PREVIEW,
     ID_MORE,
     ID_UPDATE,
+    ID_INBOX,
     ID_BACK = 2001,
     ID_FORWARD,
     ID_UP,
@@ -110,6 +111,8 @@ enum : UINT {
     IDM_GITHUB,
     IDM_ABOUT,
     IDM_CLASSIC_MENU,
+    IDM_JUMP,
+    IDM_SHOW_INBOX,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -242,6 +245,12 @@ struct App {
     bool classicMenu = false;     // Right-click shows the classic menu
     bool menuQuickShare = true;   // Quick Share button on the right-click menu
     bool menuNanaZip = true;      // NanaZip on the right-click menu
+    HWND inboxButton = nullptr;   // Quick Share
+    bool showInbox = true;
+    std::wstring inboxFolder;     // Empty: Downloads (or Downloads\Quick Share)
+    ULONGLONG inboxSeen = 0;      // Files created after this are new
+    int inboxNew = -1;
+    ULONGLONG inboxCheckedAt = 0;
     bool restartAfterExit = false;
     HFONT monoFont = nullptr;
     HFONT boldFont = nullptr;
@@ -335,6 +344,12 @@ struct Pane {
     std::wstring previewMessage;
     std::vector<std::pair<std::wstring, std::wstring>> previewDetails;
 
+    // Files to select once the folder has listed them (Quick Share button)
+    std::vector<std::wstring> pendingSelect;
+    std::wstring pendingSelectFolder;
+    ULONGLONG pendingSelectUntil = 0;
+    bool pendingMove = false;
+
     // Status bar
     std::wstring statusText;
     std::wstring selectedSizeText;
@@ -385,6 +400,12 @@ void OfferUpdate();
 void OnStartupUpdateCheck();
 void HookPaneView(Pane* pane);
 void CopySelectedPaths(Pane* pane);
+void RememberFolder(PCIDLIST_ABSOLUTE pidl);
+void SaveRecentFolders();
+void SaveInboxSettings();
+void ShowJumpBox();
+void SetInboxButtonShown(bool show);
+bool ShowBatchRename(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
 constexpr UINT kPreviewReady = WM_APP + 2;
 void LayoutMain();
@@ -959,6 +980,7 @@ void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     UpdateStatus(pane);
     UpdateFavoriteButton(pane);
     HookPaneView(pane);
+    RememberFolder(pidl);
     if (pane == ActivePane()) {
         UpdateTitle();
     }
@@ -1538,6 +1560,8 @@ void SaveSettings() {
     WriteIniInt(L"ClassicContextMenu", g.classicMenu ? 1 : 0);
     WriteIniInt(L"MenuQuickShare", g.menuQuickShare ? 1 : 0);
     WriteIniInt(L"MenuNanaZip", g.menuNanaZip ? 1 : 0);
+    SaveInboxSettings();
+    SaveRecentFolders();
     WriteIniInt(L"PreviewPercent", static_cast<int>(g.previewRatio * 100 + 0.5));
 
     WINDOWPLACEMENT wp = {sizeof(wp)};
@@ -5641,6 +5665,10 @@ void AppendMenuItem(HMENU menu, UINT id, PCWSTR text, bool checked, bool radio);
 
 void ShowMoreMenu() {
     HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, IDM_JUMP, L"Go to folder...\tCtrl+P");
+    AppendMenuItem(menu, IDM_SHOW_INBOX, L"Show the Quick Share button",
+                   g.showInbox, false);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for updates");
     AppendMenuItem(menu, IDM_AUTO_UPDATES,
                    L"Check for updates when DualPane starts",
@@ -5671,6 +5699,12 @@ void ShowMoreMenu() {
         case IDM_CLASSIC_MENU:
             g.classicMenu = !g.classicMenu;
             SaveSettings();
+            break;
+        case IDM_JUMP:
+            ShowJumpBox();
+            break;
+        case IDM_SHOW_INBOX:
+            SetInboxButtonShown(!g.showInbox);
             break;
         case IDM_GITHUB:
             OpenUrl(kRepositoryPage);
@@ -6740,7 +6774,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
                hot < static_cast<int>(g_compact.buttons.size())) {
         const TopButton& button = g_compact.buttons[hot];
         if (button.action == TopAction::Rename) {
-            folderView->DoRename();
+            if (count < 2 || !ShowBatchRename(pane)) {
+                folderView->DoRename();
+            }
         } else if (button.action == TopAction::Move) {
             TransferSelection(true);
         } else if (button.action == TopAction::Copy && rightClick) {
@@ -6873,6 +6909,1559 @@ void HookPaneView(Pane* pane) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Text boxes in DualPane's own windows: a borderless edit control inside a
+// rounded box that the window paints.
+
+void PaintTextBox(HDC dc, RECT box) {
+    FillRoundRect(dc, box, g.colors.border);
+    InflateRect(&box, -std::max(1, S(1)), -std::max(1, S(1)));
+    FillRoundRect(dc, box, g.colors.editBackground);
+}
+
+HWND CreateTextBox(HWND parent, int id, PCWSTR cue, DWORD extraStyle = 0) {
+    HWND edit = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle, 0, 0,
+        0, 0, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        g.instance, nullptr);
+    SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont), FALSE);
+    if (cue) {
+        SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+    }
+    return edit;
+}
+
+void PlaceTextBox(HWND edit, RECT box) {
+    int height = g.textHeight + S(2);
+    SetWindowPos(edit, nullptr, box.left + S(10),
+                 box.top + (box.bottom - box.top - height) / 2,
+                 std::max(0, static_cast<int>(box.right - box.left) - S(20)),
+                 height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+bool IsWindows11OrLater() {
+    static int result = -1;
+    if (result < 0) {
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        auto rtlGetVersion = reinterpret_cast<RtlGetVersionFn>(reinterpret_cast<void*>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+        OSVERSIONINFOW version = {sizeof(version)};
+        result = rtlGetVersion && rtlGetVersion(&version) == 0 &&
+                         version.dwBuildNumber >= 22000
+                     ? 1
+                     : 0;
+    }
+    return result == 1;
+}
+
+constexpr int kDwmBorderColor = 34;       // DWMWA_BORDER_COLOR
+constexpr int kDwmCornerPreference = 33;  // DWMWA_WINDOW_CORNER_PREFERENCE
+
+void StyleDialogWindow(HWND window, bool rounded) {
+    BOOL dark = g.dark;
+    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+    if (rounded) {
+        int round = 2;  // DWMWCP_ROUND
+        DwmSetWindowAttribute(window, kDwmCornerPreference, &round,
+                              sizeof(round));
+        COLORREF border = g.colors.border;
+        DwmSetWindowAttribute(window, kDwmBorderColor, &border, sizeof(border));
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Recent folders and "Go to folder" (Ctrl+P)
+//
+// DualPane remembers the folders the panes have shown. Ctrl+P opens a box at
+// the top of the window: type part of a folder's name and press Enter.
+
+std::vector<std::wstring> g_recentFolders;  // Most recent first
+constexpr size_t kMaxRecentFolders = 200;
+
+void LoadRecentFolders() {
+    if (g.iniPath.empty()) {
+        return;
+    }
+    std::vector<WCHAR> buffer(32768);
+    DWORD length = GetPrivateProfileSectionW(
+        L"RecentFolders", buffer.data(), static_cast<DWORD>(buffer.size()),
+        g.iniPath.c_str());
+    const WCHAR* end = buffer.data() + length;
+    for (const WCHAR* line = buffer.data(); line < end && *line;
+         line += wcslen(line) + 1) {
+        const WCHAR* equals = wcschr(line, L'=');
+        if (equals && equals[1] && g_recentFolders.size() < kMaxRecentFolders) {
+            g_recentFolders.push_back(equals + 1);
+        }
+    }
+}
+
+void SaveRecentFolders() {
+    if (g.iniPath.empty()) {
+        return;
+    }
+    std::wstring section;
+    for (size_t i = 0; i < g_recentFolders.size(); i++) {
+        section += std::to_wstring(i + 1) + L"=" + g_recentFolders[i];
+        section += L'\0';
+    }
+    section += L'\0';
+    WritePrivateProfileSectionW(L"RecentFolders", section.c_str(),
+                                g.iniPath.c_str());
+}
+
+void ForgetFolder(const std::wstring& path) {
+    g_recentFolders.erase(
+        std::remove_if(g_recentFolders.begin(), g_recentFolders.end(),
+                       [&](const std::wstring& entry) {
+                           return _wcsicmp(entry.c_str(), path.c_str()) == 0;
+                       }),
+        g_recentFolders.end());
+}
+
+void RememberFolder(PCIDLIST_ABSOLUTE pidl) {
+    std::wstring path = PidlName(pidl, SIGDN_FILESYSPATH);
+    if (path.empty()) {
+        return;  // Search results, This PC, ...
+    }
+    ForgetFolder(path);
+    g_recentFolders.insert(g_recentFolders.begin(), path);
+    if (g_recentFolders.size() > kMaxRecentFolders) {
+        g_recentFolders.resize(kMaxRecentFolders);
+    }
+}
+
+constexpr WCHAR kJumpClass[] = L"DualPaneJump";
+constexpr int ID_JUMP_EDIT = 4001;
+
+struct JumpEntry {
+    std::wstring path;
+    std::wstring name;
+    std::wstring parent;
+    bool favorite = false;
+    bool typedPath = false;  // "Go to" what was typed
+};
+
+struct JumpBox {
+    HWND window = nullptr;
+    HWND edit = nullptr;
+    std::vector<JumpEntry> all;
+    std::vector<JumpEntry> shown;
+    int selected = 0;
+    int top = 0;  // First row shown
+    int width = 0;
+    RECT editBox = {};
+    int listTop = 0;
+    int rowHeight = 0;
+    int visibleRows = 0;
+    int folderIcon = -1;
+    bool ready = false;
+    bool done = false;
+    int chosen = -1;
+    bool otherPane = false;
+};
+
+constexpr int kJumpMaxRows = 9;
+
+JumpEntry MakeJumpEntry(const std::wstring& path, bool favorite) {
+    JumpEntry entry;
+    entry.path = path;
+    entry.favorite = favorite;
+    std::wstring trimmed = path;
+    while (trimmed.size() > 3 && trimmed.back() == L'\\') {
+        trimmed.pop_back();
+    }
+    PCWSTR name = PathFindFileNameW(trimmed.c_str());
+    entry.name = name;
+    if (entry.name.empty() || entry.name == trimmed || PathIsRootW(trimmed.c_str())) {
+        entry.name = trimmed;
+        entry.parent.clear();
+    } else {
+        entry.parent = trimmed.substr(0, trimmed.size() - entry.name.size());
+        if (entry.parent.size() > 3 && entry.parent.back() == L'\\') {
+            entry.parent.pop_back();
+        }
+    }
+    return entry;
+}
+
+bool IsSubsequence(const std::wstring& needle, const std::wstring& text) {
+    size_t at = 0;
+    for (WCHAR c : needle) {
+        at = text.find(c, at);
+        if (at == std::wstring::npos) {
+            return false;
+        }
+        at++;
+    }
+    return true;
+}
+
+// How well an entry matches what was typed, or -1 if it doesn't.
+int JumpScore(const JumpEntry& entry, const std::vector<std::wstring>& words) {
+    std::wstring name = LowerText(entry.name);
+    std::wstring path = LowerText(entry.path);
+    int score = entry.favorite ? 1 : 0;
+    for (const std::wstring& word : words) {
+        size_t at = name.find(word);
+        if (at == 0) {
+            score += 40;
+        } else if (at != std::wstring::npos) {
+            score += 25;
+        } else if (path.find(word) != std::wstring::npos) {
+            score += 8;
+        } else if (IsSubsequence(word, name)) {
+            score += 3;
+        } else {
+            return -1;
+        }
+    }
+    return score;
+}
+
+void LayoutJumpBox(JumpBox& box) {
+    int rows = std::max(1, std::min(kJumpMaxRows,
+                                    static_cast<int>(box.shown.size())));
+    box.visibleRows = rows;
+    int height = box.listTop + rows * box.rowHeight + S(34);
+    RECT owner = {};
+    GetWindowRect(g.main, &owner);
+    POINT origin = {0, S(52)};
+    ClientToScreen(g.main, &origin);
+    int x = owner.left + (owner.right - owner.left - box.width) / 2;
+    SetWindowPos(box.window, nullptr, x, origin.y, box.width, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(box.window, nullptr, FALSE);
+}
+
+void FilterJumpBox(JumpBox& box) {
+    std::wstring text = GetWindowString(box.edit);
+    std::vector<std::wstring> words;
+    std::wstring lower = LowerText(text);
+    size_t start = 0;
+    while (start < lower.size()) {
+        size_t end = lower.find(L' ', start);
+        if (end == std::wstring::npos) {
+            end = lower.size();
+        }
+        if (end > start) {
+            words.push_back(lower.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+
+    box.shown.clear();
+    std::wstring trimmed = Trimmed(text);
+    bool looksLikePath = trimmed.find(L":\\") != std::wstring::npos ||
+                         trimmed.rfind(L"\\\\", 0) == 0 ||
+                         trimmed.rfind(L"%", 0) == 0 ||
+                         (trimmed.size() == 2 && trimmed[1] == L':');
+    if (looksLikePath) {
+        JumpEntry typed;
+        typed.typedPath = true;
+        typed.path = trimmed;
+        typed.name = L"Go to " + trimmed;
+        box.shown.push_back(std::move(typed));
+    }
+    std::vector<std::pair<int, size_t>> scored;
+    for (size_t i = 0; i < box.all.size(); i++) {
+        int score = words.empty() ? 0 : JumpScore(box.all[i], words);
+        if (score >= 0) {
+            scored.push_back({score, i});
+        }
+    }
+    std::stable_sort(scored.begin(), scored.end(),
+                     [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& match : scored) {
+        box.shown.push_back(box.all[match.second]);
+    }
+    box.selected = 0;
+    box.top = 0;
+    LayoutJumpBox(box);
+}
+
+void SelectJumpRow(JumpBox& box, int row) {
+    if (box.shown.empty()) {
+        return;
+    }
+    box.selected = std::clamp(row, 0, static_cast<int>(box.shown.size()) - 1);
+    if (box.selected < box.top) {
+        box.top = box.selected;
+    } else if (box.selected >= box.top + box.visibleRows) {
+        box.top = box.selected - box.visibleRows + 1;
+    }
+    InvalidateRect(box.window, nullptr, FALSE);
+}
+
+int JumpRowAt(const JumpBox& box, POINT pt) {
+    if (pt.y < box.listTop || box.shown.empty()) {
+        return -1;
+    }
+    int row = box.top + (pt.y - box.listTop) / box.rowHeight;
+    if (row - box.top >= box.visibleRows ||
+        row >= static_cast<int>(box.shown.size())) {
+        return -1;
+    }
+    return row;
+}
+
+void PaintJumpBox(JumpBox& box, HDC dc) {
+    RECT rc;
+    GetClientRect(box.window, &rc);
+    FillRect(dc, &rc, g.barBrush);
+    if (!IsWindows11OrLater()) {
+        HBRUSH border = CreateSolidBrush(g.colors.border);
+        FrameRect(dc, &rc, border);
+        DeleteObject(border);
+    }
+    PaintTextBox(dc, box.editBox);
+    RECT searchIcon = {box.editBox.left, box.editBox.top,
+                       box.editBox.left + S(34), box.editBox.bottom};
+    DrawGlyph(dc, kGlyphSearch, g.smallIconFont, searchIcon, g.colors.subtle);
+
+    SetBkMode(dc, TRANSPARENT);
+    if (box.shown.empty()) {
+        RECT message = {S(20), box.listTop, rc.right - S(20),
+                        box.listTop + box.rowHeight};
+        HGDIOBJ old = SelectObject(dc, g.textFont);
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, L"No matching folders. Folders appear here once a pane has shown them.",
+                  -1, &message, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                                    DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+    for (int i = 0; i < box.visibleRows; i++) {
+        int index = box.top + i;
+        if (index >= static_cast<int>(box.shown.size())) {
+            break;
+        }
+        const JumpEntry& entry = box.shown[index];
+        RECT row = {S(8), box.listTop + i * box.rowHeight, rc.right - S(8),
+                    box.listTop + (i + 1) * box.rowHeight};
+        if (index == box.selected) {
+            FillRoundRect(dc, row, g.colors.hover);
+        }
+        int iconY = row.top + (box.rowHeight - g.iconSize) / 2;
+        if (entry.typedPath) {
+            RECT glyph = {row.left + S(10), row.top,
+                          row.left + S(10) + g.iconSize, row.bottom};
+            DrawGlyph(dc, kGlyphForward, g.iconFont, glyph, g.colors.text);
+        } else if (g.smallImages && box.folderIcon >= 0) {
+            ImageList_Draw(g.smallImages, box.folderIcon, dc, row.left + S(10),
+                           iconY, ILD_TRANSPARENT);
+        }
+        int textLeft = row.left + S(10) + g.iconSize + S(12);
+        int textRight = row.right - S(36);
+        int middle = (row.top + row.bottom) / 2;
+        HGDIOBJ old = SelectObject(dc, g.boldFont);
+        SetTextColor(dc, g.colors.text);
+        RECT name = {textLeft, entry.parent.empty() ? row.top : row.top + S(3),
+                     textRight, entry.parent.empty() ? row.bottom : middle + S(1)};
+        DrawTextW(dc, entry.name.c_str(), -1, &name,
+                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX |
+                      (entry.parent.empty() ? DT_VCENTER : DT_BOTTOM));
+        if (!entry.parent.empty()) {
+            SelectObject(dc, g.textFont);
+            SetTextColor(dc, g.colors.subtle);
+            std::wstring parent = entry.parent;
+            RECT path = {textLeft, middle + S(1), textRight, row.bottom - S(3)};
+            DrawTextW(dc, parent.data(), -1, &path,
+                      DT_LEFT | DT_TOP | DT_SINGLELINE | DT_PATH_ELLIPSIS |
+                          DT_NOPREFIX | DT_MODIFYSTRING);
+        }
+        if (entry.favorite) {
+            RECT star = {row.right - S(32), row.top, row.right - S(8),
+                         row.bottom};
+            DrawGlyph(dc, kGlyphStarFilled, g.smallIconFont, star,
+                      g.colors.accent);
+        }
+        SelectObject(dc, old);
+    }
+
+    RECT hint = {S(16), rc.bottom - S(30), rc.right - S(16), rc.bottom - S(4)};
+    HGDIOBJ old = SelectObject(dc, g.textFont);
+    SetTextColor(dc, g.colors.subtle);
+    DrawTextW(dc,
+              L"Enter: open here    Ctrl+Enter: open in the other pane    "
+              L"Del: remove from the list    Esc: close",
+              -1, &hint,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+LRESULT CALLBACK JumpWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                             LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* box = reinterpret_cast<JumpBox*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!box) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            // Draw off-screen so typing doesn't flicker.
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            HDC memory = CreateCompatibleDC(dc);
+            HBITMAP bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+            PaintJumpBox(*box, memory);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, oldBitmap);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, g.colors.text);
+            SetBkColor(dc, g.colors.editBackground);
+            return reinterpret_cast<LRESULT>(g.editBrush);
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == ID_JUMP_EDIT && HIWORD(wParam) == EN_CHANGE) {
+                FilterJumpBox(*box);
+                return 0;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            int row = JumpRowAt(*box, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (row >= 0 && row != box->selected) {
+                box->selected = row;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            int row = JumpRowAt(*box, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (row >= 0) {
+                box->chosen = row;
+                box->otherPane = IsKeyDown(VK_CONTROL);
+                box->done = true;
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            int steps = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3 : 3;
+            int maxTop = std::max(0, static_cast<int>(box->shown.size()) -
+                                         box->visibleRows);
+            box->top = std::clamp(box->top + steps, 0, maxTop);
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE && box->ready) {
+                box->done = true;  // Clicked somewhere else
+            }
+            break;
+        case WM_CLOSE:
+            box->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void ShowJumpBox() {
+    static bool showing = false;
+    if (showing) {
+        return;
+    }
+    showing = true;
+
+    JumpBox box;
+    std::set<std::wstring> seen;
+    for (const std::wstring& path : g_recentFolders) {
+        if (seen.insert(LowerText(path)).second) {
+            box.all.push_back(MakeJumpEntry(path, false));
+        }
+    }
+    for (const Favorite& favorite : g_favorites) {
+        std::wstring path = PidlName(favorite.pidl.Get(), SIGDN_FILESYSPATH);
+        if (path.empty()) {
+            continue;
+        }
+        if (!seen.insert(LowerText(path)).second) {
+            for (JumpEntry& entry : box.all) {
+                if (_wcsicmp(entry.path.c_str(), path.c_str()) == 0) {
+                    entry.favorite = true;
+                }
+            }
+            continue;
+        }
+        box.all.push_back(MakeJumpEntry(path, true));
+    }
+    SHFILEINFOW info = {};
+    if (SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &info, sizeof(info),
+                       SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX |
+                           SHGFI_SMALLICON)) {
+        box.folderIcon = info.iIcon;
+    }
+
+    RECT client = {};
+    GetClientRect(g.main, &client);
+    box.width = std::min(S(640), static_cast<int>(client.right) - S(40));
+    box.width = std::max(box.width, S(360));
+    box.editBox = {S(12), S(12), box.width - S(12), S(12) + S(36)};
+    box.listTop = box.editBox.bottom + S(8);
+    box.rowHeight = std::max(S(44), 2 * g.textHeight + S(10));
+
+    box.window = CreateWindowExW(WS_EX_TOOLWINDOW, kJumpClass, L"Go to folder",
+                                 WS_POPUP | WS_CLIPCHILDREN, 0, 0, box.width,
+                                 S(200), g.main, nullptr, g.instance, &box);
+    if (!box.window) {
+        showing = false;
+        return;
+    }
+    StyleDialogWindow(box.window, true);
+    box.edit = CreateTextBox(box.window, ID_JUMP_EDIT,
+                             L"Type part of a folder's name, or a path");
+    RECT editArea = box.editBox;
+    editArea.left += S(24);
+    PlaceTextBox(box.edit, editArea);
+    FilterJumpBox(box);
+    ShowWindow(box.window, SW_SHOW);
+    SetForegroundWindow(box.window);
+    SetFocus(box.edit);
+    box.ready = true;
+
+    MSG msg = {};
+    bool quit = false;
+    while (!box.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN &&
+            (msg.hwnd == box.edit || msg.hwnd == box.window)) {
+            bool handled = true;
+            switch (msg.wParam) {
+                case VK_ESCAPE:
+                    box.done = true;
+                    break;
+                case VK_RETURN:
+                    if (!box.shown.empty()) {
+                        box.chosen = box.selected;
+                        box.otherPane = IsKeyDown(VK_CONTROL);
+                        box.done = true;
+                    } else {
+                        MessageBeep(MB_ICONINFORMATION);
+                    }
+                    break;
+                case VK_UP:
+                    SelectJumpRow(box, box.selected - 1);
+                    break;
+                case VK_DOWN:
+                    SelectJumpRow(box, box.selected + 1);
+                    break;
+                case VK_PRIOR:
+                    SelectJumpRow(box, box.selected - box.visibleRows);
+                    break;
+                case VK_NEXT:
+                    SelectJumpRow(box, box.selected + box.visibleRows);
+                    break;
+                case VK_DELETE: {
+                    // Del at the end of the text removes the selected folder
+                    // from the list.
+                    DWORD selStart = 0, selEnd = 0;
+                    SendMessageW(box.edit, EM_GETSEL,
+                                 reinterpret_cast<WPARAM>(&selStart),
+                                 reinterpret_cast<LPARAM>(&selEnd));
+                    int length = GetWindowTextLengthW(box.edit);
+                    if (selStart == selEnd &&
+                        static_cast<int>(selEnd) == length &&
+                        box.selected < static_cast<int>(box.shown.size()) &&
+                        !box.shown[box.selected].typedPath &&
+                        !box.shown[box.selected].favorite) {
+                        std::wstring path = box.shown[box.selected].path;
+                        ForgetFolder(path);
+                        box.all.erase(
+                            std::remove_if(box.all.begin(), box.all.end(),
+                                           [&](const JumpEntry& e) {
+                                               return e.path == path;
+                                           }),
+                            box.all.end());
+                        int keep = box.selected;
+                        FilterJumpBox(box);
+                        SelectJumpRow(box, keep);
+                    } else {
+                        handled = false;
+                    }
+                    break;
+                }
+                default:
+                    handled = false;
+            }
+            if (handled) {
+                continue;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    JumpEntry chosen;
+    bool hasChoice = box.chosen >= 0 &&
+                     box.chosen < static_cast<int>(box.shown.size());
+    if (hasChoice) {
+        chosen = box.shown[box.chosen];
+    }
+    bool otherPane = box.otherPane;
+    box.ready = false;
+    DestroyWindow(box.window);
+    SetForegroundWindow(g.main);
+    showing = false;
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return;
+    }
+
+    Pane* target = otherPane ? OtherPane() : ActivePane();
+    if (hasChoice) {
+        if (OpenPath(target, chosen.path.c_str())) {
+            SetActivePane(target->index);
+        } else if (!chosen.typedPath) {
+            ForgetFolder(chosen.path);
+            ShowMessage(L"Couldn't open that folder",
+                        L"\"" + chosen.path +
+                            L"\" can't be found. It may have been moved, "
+                            L"renamed or deleted, or it's on a drive that "
+                            L"isn't connected. It's been taken off the list.",
+                        {{kGlyphClose, L"Close"}});
+        } else {
+            MessageBeep(MB_ICONWARNING);
+        }
+    }
+    FocusView(target);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Quick Share button
+//
+// Files sent from a phone with Quick Share land in a folder on the PC
+// (Downloads, unless that was changed in Quick Share's settings). The button
+// shows how many new files have arrived, and opens the folder with them
+// selected. Right-click it to move them straight to the other pane.
+
+constexpr WCHAR kGlyphInbox = 0xE8B5;  // Download-to-tray picture
+
+struct InboxFile {
+    std::wstring name;
+    ULONGLONG created = 0;
+};
+
+ULONGLONG NowFileTime() {
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return FileTimeValue(now);
+}
+
+std::wstring KnownFolderPath(REFKNOWNFOLDERID id) {
+    PWSTR path = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &path))) {
+        result = path;
+    }
+    CoTaskMemFree(path);
+    return result;
+}
+
+std::wstring InboxFolder() {
+    if (!g.inboxFolder.empty()) {
+        return g.inboxFolder;
+    }
+    std::wstring downloads = KnownFolderPath(FOLDERID_Downloads);
+    std::wstring quickShare = downloads + L"\\Quick Share";
+    DWORD attributes = GetFileAttributesW(quickShare.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return quickShare;
+    }
+    return downloads;
+}
+
+// Files that arrived after `since`, oldest first.
+std::vector<InboxFile> NewInboxFiles(const std::wstring& folder,
+                                     ULONGLONG since,
+                                     ULONGLONG* newest = nullptr) {
+    std::vector<InboxFile> files;
+    if (folder.empty()) {
+        return files;
+    }
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileExW((folder + L"\\*").c_str(), FindExInfoBasic,
+                                   &data, FindExSearchNameMatch, nullptr,
+                                   FIND_FIRST_EX_LARGE_FETCH);
+    if (find == INVALID_HANDLE_VALUE) {
+        return files;
+    }
+    static const PCWSTR partial[] = {L".crdownload", L".part", L".partial",
+                                     L".download", L".tmp"};
+    do {
+        if (wcscmp(data.cFileName, L".") == 0 ||
+            wcscmp(data.cFileName, L"..") == 0 ||
+            (data.dwFileAttributes &
+             (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
+            continue;
+        }
+        PCWSTR extension = PathFindExtensionW(data.cFileName);
+        bool unfinished = false;
+        for (PCWSTR ending : partial) {
+            unfinished = unfinished || _wcsicmp(extension, ending) == 0;
+        }
+        if (unfinished) {
+            continue;  // Still arriving
+        }
+        ULONGLONG created = FileTimeValue(data.ftCreationTime);
+        if (created > since) {
+            files.push_back({data.cFileName, created});
+            if (newest && created > *newest) {
+                *newest = created;
+            }
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    std::sort(files.begin(), files.end(),
+              [](const InboxFile& a, const InboxFile& b) {
+                  return a.created < b.created;
+              });
+    return files;
+}
+
+void UpdateInboxButton() {
+    if (!g.inboxButton) {
+        return;
+    }
+    std::wstring label = L"Quick Share";
+    if (g.inboxNew > 0) {
+        label += L" (" + std::to_wstring(g.inboxNew) + L")";
+        SetPropW(g.inboxButton, L"accent", reinterpret_cast<HANDLE>(1));
+    } else {
+        RemovePropW(g.inboxButton, L"accent");
+    }
+    std::wstring current = GetWindowString(g.inboxButton);
+    if (current != label) {
+        SetWindowTextW(g.inboxButton, label.c_str());
+        LayoutMain();
+    }
+    InvalidateRect(g.inboxButton, nullptr, FALSE);
+}
+
+// Runs with the status timer; looks at the folder every few seconds.
+void CheckInbox(bool now = false) {
+    if (!g.showInbox || !g.inboxButton) {
+        return;
+    }
+    ULONGLONG tick = GetTickCount64();
+    if (!now && tick - g.inboxCheckedAt < 3000) {
+        return;
+    }
+    g.inboxCheckedAt = tick;
+    int count = static_cast<int>(NewInboxFiles(InboxFolder(), g.inboxSeen).size());
+    if (count != g.inboxNew) {
+        g.inboxNew = count;
+        UpdateInboxButton();
+    }
+}
+
+void SaveInboxSettings() {
+    if (g.iniPath.empty()) {
+        return;
+    }
+    WriteIniString(L"QuickShareFolder", g.inboxFolder);
+    WriteIniString(L"QuickShareSeen", std::to_wstring(g.inboxSeen));
+    WriteIniInt(L"ShowQuickShareButton", g.showInbox ? 1 : 0);
+}
+
+// Opens the Quick Share folder in the active pane and selects the new files;
+// with `move`, then moves them to the other pane.
+void OpenInbox(bool move) {
+    std::wstring folder = InboxFolder();
+    Pidl pidl;
+    if (folder.empty() ||
+        FAILED(SHParseDisplayName(folder.c_str(), nullptr, pidl.Put(), 0,
+                                  nullptr))) {
+        ShowMessage(L"Couldn't find the Quick Share folder",
+                    L"\"" + folder +
+                        L"\" can't be found. Right-click the Quick Share "
+                        L"button and choose \"Change folder\" to pick the "
+                        L"folder Quick Share saves to.",
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+    ULONGLONG newest = g.inboxSeen;
+    std::vector<InboxFile> files = NewInboxFiles(folder, g.inboxSeen, &newest);
+
+    Pane* pane = ActivePane();
+    pane->pendingSelect.clear();
+    for (const InboxFile& file : files) {
+        pane->pendingSelect.push_back(file.name);
+    }
+    pane->pendingSelectFolder = folder;
+    pane->pendingSelectUntil = GetTickCount64() + 10000;
+    pane->pendingMove = move && !files.empty();
+    if (move && files.empty()) {
+        MessageBeep(MB_ICONINFORMATION);
+    }
+
+    Pidl current = GetPaneFolder(pane);
+    if (!current || !ILIsEqual(current.Get(), pidl.Get())) {
+        Navigate(pane, pidl.Get());
+    }
+    g.inboxSeen = std::max(newest, g.inboxSeen);
+    g.inboxNew = 0;
+    SaveInboxSettings();
+    UpdateInboxButton();
+    FocusView(pane);
+}
+
+// Selects the files OpenInbox asked for, once the folder has listed them.
+// Runs with the status timer.
+void ApplyPendingSelection(Pane* pane) {
+    if (pane->pendingSelect.empty()) {
+        return;
+    }
+    auto clear = [pane]() {
+        pane->pendingSelect.clear();
+        pane->pendingMove = false;
+    };
+    if (GetTickCount64() > pane->pendingSelectUntil) {
+        clear();
+        return;
+    }
+    Pidl folder = GetPaneFolder(pane);
+    if (_wcsicmp(PidlName(folder.Get(), SIGDN_FILESYSPATH).c_str(),
+                 pane->pendingSelectFolder.c_str()) != 0) {
+        return;  // Still going there
+    }
+    ComPtr<IShellView> view;
+    ComPtr<IFolderView2> folderView;
+    if (FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
+        FAILED(view->QueryInterface(IID_PPV_ARGS(folderView.Put())))) {
+        return;
+    }
+    int wanted = 0;
+    bool first = true;
+    for (const std::wstring& name : pane->pendingSelect) {
+        std::wstring path = pane->pendingSelectFolder + L"\\" + name;
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            continue;  // Moved or deleted since
+        }
+        wanted++;
+        Pidl item;
+        if (FAILED(SHParseDisplayName(path.c_str(), nullptr, item.Put(), 0,
+                                      nullptr))) {
+            continue;
+        }
+        UINT flags = SVSI_SELECT;
+        if (first) {
+            flags |= SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED;
+            first = false;
+        }
+        view->SelectItem(ILFindLastID(item.Get()), flags);
+    }
+    if (wanted == 0) {
+        clear();
+        return;
+    }
+    // The folder may not have listed new files yet; try again next time.
+    ComPtr<IShellItemArray> selection;
+    DWORD selected = 0;
+    if (FAILED(folderView->GetSelection(FALSE, selection.Put())) ||
+        !selection || FAILED(selection->GetCount(&selected)) ||
+        static_cast<int>(selected) < wanted) {
+        return;
+    }
+    bool move = pane->pendingMove;
+    clear();
+    if (move) {
+        SetActivePane(pane->index);
+        TransferSelection(true);
+    }
+}
+
+void ChooseInboxFolder() {
+    ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(dialog.Put())))) {
+        return;
+    }
+    FILEOPENDIALOGOPTIONS options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dialog->SetTitle(L"Choose the folder Quick Share saves to");
+    ComPtr<IShellItem> start;
+    if (SUCCEEDED(SHCreateItemFromParsingName(InboxFolder().c_str(), nullptr,
+                                              IID_PPV_ARGS(start.Put())))) {
+        dialog->SetFolder(start.Get());
+    }
+    ComPtr<IShellItem> result;
+    PWSTR path = nullptr;
+    if (SUCCEEDED(dialog->Show(g.main)) &&
+        SUCCEEDED(dialog->GetResult(result.Put())) &&
+        SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        g.inboxFolder = path;
+        CoTaskMemFree(path);
+        SaveInboxSettings();
+        CheckInbox(true);
+    }
+}
+
+void SetInboxButtonShown(bool show) {
+    g.showInbox = show;
+    ShowWindow(g.inboxButton, show ? SW_SHOW : SW_HIDE);
+    SaveInboxSettings();
+    LayoutMain();
+    if (show) {
+        CheckInbox(true);
+    }
+}
+
+enum : UINT {
+    IDM_INBOX_OPEN = 3600,
+    IDM_INBOX_MOVE,
+    IDM_INBOX_CHANGE,
+    IDM_INBOX_DOWNLOADS,
+    IDM_INBOX_MARK_SEEN,
+    IDM_INBOX_HIDE,
+};
+
+void ShowInboxMenu() {
+    std::wstring folder = InboxFolder();
+    HMENU menu = CreatePopupMenu();
+    std::wstring openText = g.inboxNew > 0
+                                ? L"Open and select the new files"
+                                : L"Open the Quick Share folder";
+    AppendMenuW(menu, MF_STRING, IDM_INBOX_OPEN, openText.c_str());
+    AppendMenuW(menu, MF_STRING | (g.inboxNew > 0 ? 0 : MF_GRAYED),
+                IDM_INBOX_MOVE, L"Move the new files to the other pane");
+    AppendMenuW(menu, MF_STRING | (g.inboxNew > 0 ? 0 : MF_GRAYED),
+                IDM_INBOX_MARK_SEEN, L"Mark as seen");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    std::wstring where = L"Folder: " + folder;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, where.c_str());
+    AppendMenuW(menu, MF_STRING, IDM_INBOX_CHANGE, L"Change folder...");
+    if (!g.inboxFolder.empty()) {
+        AppendMenuW(menu, MF_STRING, IDM_INBOX_DOWNLOADS,
+                    L"Use the Downloads folder");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_INBOX_HIDE, L"Hide this button");
+
+    RECT rc;
+    GetWindowRect(g.inboxButton, &rc);
+    TPMPARAMS params = {sizeof(params), rc};
+    UINT command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_TOPALIGN |
+                  TPM_VERTICAL,
+        rc.right, rc.bottom, g.main, &params);
+    DestroyMenu(menu);
+    switch (command) {
+        case IDM_INBOX_OPEN:
+            OpenInbox(false);
+            break;
+        case IDM_INBOX_MOVE:
+            OpenInbox(true);
+            break;
+        case IDM_INBOX_MARK_SEEN:
+            g.inboxSeen = NowFileTime();
+            g.inboxNew = 0;
+            SaveInboxSettings();
+            UpdateInboxButton();
+            break;
+        case IDM_INBOX_CHANGE:
+            ChooseInboxFolder();
+            break;
+        case IDM_INBOX_DOWNLOADS:
+            g.inboxFolder.clear();
+            SaveInboxSettings();
+            CheckInbox(true);
+            break;
+        case IDM_INBOX_HIDE:
+            SetInboxButtonShown(false);
+            ShowMessage(L"Quick Share button hidden",
+                        L"To show it again, click the ... button at the top "
+                        L"right and choose \"Show the Quick Share button\".",
+                        {{kGlyphClose, L"Close"}});
+            break;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Renaming several items at once
+//
+// F2 (or Rename on the right-click menu) with several items selected. The
+// new names are built from a pattern such as "Trip {n}" or
+// "{date} {name}", with an optional find and replace, and shown before
+// anything changes. Ctrl+Z in the folder undoes it, as with any rename.
+
+constexpr WCHAR kRenameClass[] = L"DualPaneRename";
+
+enum : int {
+    ID_RENAME_PATTERN = 4101,
+    ID_RENAME_FIND,
+    ID_RENAME_REPLACE,
+    ID_RENAME_START,
+    ID_RENAME_GO,
+    ID_RENAME_CANCEL,
+};
+
+struct RenameEntry {
+    ComPtr<IShellItem> item;
+    std::wstring folder;
+    std::wstring name;
+    std::wstring base;       // Name without the extension
+    std::wstring extension;  // Kept as it is
+    ULONGLONG modified = 0;
+    std::wstring newName;
+    std::wstring problem;
+};
+
+struct RenameDialog {
+    HWND window = nullptr;
+    HWND pattern = nullptr;
+    HWND find = nullptr;
+    HWND replace = nullptr;
+    HWND start = nullptr;
+    HWND list = nullptr;
+    HWND go = nullptr;
+    HWND cancel = nullptr;
+    std::vector<RenameEntry> entries;
+    std::vector<std::pair<RECT, std::wstring>> labels;
+    std::vector<RECT> boxes;
+    HFONT headingFont = nullptr;
+    std::wstring heading;
+    RECT headingRect = {};
+    RECT hintRect = {};
+    RECT summaryRect = {};
+    std::wstring summary;
+    bool summaryIsProblem = false;
+    int changing = 0;
+    int problems = 0;
+    bool done = false;
+    bool apply = false;
+    WCHAR text[1024] = {};
+};
+
+std::wstring FormatDateForName(ULONGLONG value) {
+    FILETIME utc = {static_cast<DWORD>(value), static_cast<DWORD>(value >> 32)};
+    SYSTEMTIME systemTime, localTime;
+    if (!value || !FileTimeToSystemTime(&utc, &systemTime) ||
+        !SystemTimeToTzSpecificLocalTime(nullptr, &systemTime, &localTime)) {
+        return L"";
+    }
+    WCHAR buffer[32];
+    swprintf_s(buffer, L"%04u-%02u-%02u", localTime.wYear, localTime.wMonth,
+               localTime.wDay);
+    return buffer;
+}
+
+// Replaces every `from` in `text`, ignoring case.
+std::wstring ReplaceNoCase(const std::wstring& text,
+                           const std::wstring& from,
+                           const std::wstring& to) {
+    if (from.empty()) {
+        return text;
+    }
+    std::wstring lowerText = LowerText(text);
+    std::wstring lowerFrom = LowerText(from);
+    std::wstring result;
+    size_t at = 0;
+    for (;;) {
+        size_t found = lowerText.find(lowerFrom, at);
+        if (found == std::wstring::npos) {
+            result += text.substr(at);
+            return result;
+        }
+        result += text.substr(at, found - at) + to;
+        at = found + from.size();
+    }
+}
+
+void UpdateRenamePreview(RenameDialog& dialog) {
+    std::wstring pattern = GetWindowString(dialog.pattern);
+    std::wstring find = GetWindowString(dialog.find);
+    std::wstring replace = GetWindowString(dialog.replace);
+    std::wstring startText = GetWindowString(dialog.start);
+    int start = startText.empty() ? 1 : _wtoi(startText.c_str());
+    int count = static_cast<int>(dialog.entries.size());
+
+    // A plain new name gets a number, as File Explorer does: "Trip (1)".
+    std::wstring lowerPattern = LowerText(pattern);
+    if (lowerPattern.find(L"{n}") == std::wstring::npos &&
+        lowerPattern.find(L"{name}") == std::wstring::npos && count > 1 &&
+        !Trimmed(pattern).empty()) {
+        pattern = Trimmed(pattern) + L" ({n})";
+    }
+    int digits = static_cast<int>(
+        std::to_wstring(std::max(std::abs(start), std::abs(start + count - 1)))
+            .size());
+
+    std::map<std::wstring, int> uses;
+    dialog.changing = 0;
+    dialog.problems = 0;
+    for (int i = 0; i < count; i++) {
+        RenameEntry& entry = dialog.entries[i];
+        std::wstring number = std::to_wstring(std::abs(start + i));
+        number.insert(0, std::max(0, digits - static_cast<int>(number.size())),
+                      L'0');
+        if (start + i < 0) {
+            number.insert(0, 1, L'-');
+        }
+        std::wstring base = pattern.empty() ? entry.base : pattern;
+        base = ReplaceNoCase(base, L"{name}", entry.base);
+        base = ReplaceNoCase(base, L"{n}", number);
+        base = ReplaceNoCase(base, L"{date}", FormatDateForName(entry.modified));
+        base = ReplaceNoCase(base, find, replace);
+        // Windows doesn't allow names ending in spaces or dots.
+        while (!base.empty() && (base.back() == L' ' || base.back() == L'.')) {
+            base.pop_back();
+        }
+        while (!base.empty() && base.front() == L' ') {
+            base.erase(0, 1);
+        }
+        entry.newName = base + entry.extension;
+        entry.problem.clear();
+        if (base.empty()) {
+            entry.problem = L"The name is empty";
+        } else if (entry.newName.find_first_of(L"\\/:*?\"<>|") !=
+                   std::wstring::npos) {
+            entry.problem = L"Names can't contain \\ / : * ? \" < > |";
+        } else if (entry.newName.size() > 250) {
+            entry.problem = L"The name is too long";
+        }
+        uses[LowerText(entry.folder + L"\\" + entry.newName)]++;
+        if (entry.newName != entry.name) {
+            dialog.changing++;
+        }
+    }
+    for (RenameEntry& entry : dialog.entries) {
+        if (!entry.problem.empty() || entry.newName == entry.name) {
+            continue;
+        }
+        if (uses[LowerText(entry.folder + L"\\" + entry.newName)] > 1) {
+            entry.problem = L"Same name as another item";
+        } else if (_wcsicmp(entry.newName.c_str(), entry.name.c_str()) != 0 &&
+                   GetFileAttributesW(
+                       (entry.folder + L"\\" + entry.newName).c_str()) !=
+                       INVALID_FILE_ATTRIBUTES) {
+            entry.problem = L"Something with this name is already there";
+        }
+    }
+    for (const RenameEntry& entry : dialog.entries) {
+        if (!entry.problem.empty()) {
+            dialog.problems++;
+        }
+    }
+
+    dialog.summaryIsProblem = dialog.problems > 0;
+    if (dialog.problems > 0) {
+        dialog.summary = CountText(dialog.problems, L"new name needs",
+                                   L"new names need") +
+                         L" a change first (shown in red).";
+    } else if (dialog.changing == 0) {
+        dialog.summary = L"Type a new name above. Nothing changes until you "
+                         L"click Rename.";
+    } else {
+        dialog.summary = CountText(dialog.changing, L"item", L"items") +
+                         L" will be renamed. Ctrl+Z in the folder undoes it.";
+    }
+    EnableWindow(dialog.go, dialog.problems == 0 && dialog.changing > 0);
+    ListView_SetItemCountEx(dialog.list, count, LVSICF_NOSCROLL);
+    InvalidateRect(dialog.list, nullptr, FALSE);
+    InvalidateRect(dialog.window, &dialog.summaryRect, FALSE);
+}
+
+LRESULT CALLBACK RenameWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                               LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<RenameDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, g.colors.text);
+            HGDIOBJ oldFont = SelectObject(dc, dialog->headingFont);
+            DrawTextW(dc, dialog->heading.c_str(), -1, &dialog->headingRect,
+                      DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                          DT_NOPREFIX);
+            SelectObject(dc, g.textFont);
+            for (auto& label : dialog->labels) {
+                DrawTextW(dc, label.second.c_str(), -1, &label.first,
+                          DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
+            for (const RECT& box : dialog->boxes) {
+                PaintTextBox(dc, box);
+            }
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc,
+                      L"{name} = the current name    {n} = a number    "
+                      L"{date} = the date modified. The extension stays.",
+                      -1, &dialog->hintRect,
+                      DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                          DT_NOPREFIX);
+            SetTextColor(dc, dialog->summaryIsProblem
+                                 ? (g.dark ? RGB(255, 153, 164)
+                                           : RGB(196, 43, 28))
+                                 : g.colors.text);
+            DrawTextW(dc, dialog->summary.c_str(), -1, &dialog->summaryRect,
+                      DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                          DT_NOPREFIX);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, g.colors.text);
+            SetBkColor(dc, g.colors.editBackground);
+            return reinterpret_cast<LRESULT>(g.editBrush);
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_NOTIFY: {
+            auto* header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->hwndFrom != dialog->list) {
+                break;
+            }
+            if (header->code == LVN_GETDISPINFOW) {
+                auto* info = reinterpret_cast<NMLVDISPINFOW*>(lParam);
+                int index = info->item.iItem;
+                if (!(info->item.mask & LVIF_TEXT) || index < 0 ||
+                    index >= static_cast<int>(dialog->entries.size())) {
+                    return 0;
+                }
+                const RenameEntry& entry = dialog->entries[index];
+                std::wstring text;
+                if (info->item.iSubItem == 0) {
+                    text = entry.name;
+                } else {
+                    text = entry.newName;
+                    if (!entry.problem.empty()) {
+                        text += L"   (" + entry.problem + L")";
+                    } else if (entry.newName == entry.name) {
+                        text += L"   (no change)";
+                    }
+                }
+                lstrcpynW(dialog->text, text.c_str(), ARRAYSIZE(dialog->text));
+                info->item.pszText = dialog->text;
+                return 0;
+            }
+            if (header->code == NM_CUSTOMDRAW) {
+                auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                    return CDRF_NOTIFYITEMDRAW;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                    size_t index = draw->nmcd.dwItemSpec;
+                    if (index < dialog->entries.size() &&
+                        !dialog->entries[index].problem.empty()) {
+                        draw->clrText =
+                            g.dark ? RGB(255, 153, 164) : RGB(196, 43, 28);
+                    } else if (index < dialog->entries.size() &&
+                               dialog->entries[index].newName ==
+                                   dialog->entries[index].name) {
+                        draw->clrText = g.colors.subtle;
+                    } else {
+                        draw->clrText = g.colors.text;
+                    }
+                    return CDRF_DODEFAULT;
+                }
+            }
+            break;
+        }
+        case WM_COMMAND:
+            if (HIWORD(wParam) == EN_CHANGE) {
+                UpdateRenamePreview(*dialog);
+                return 0;
+            }
+            if (HIWORD(wParam) == BN_CLICKED) {
+                if (LOWORD(wParam) == ID_RENAME_GO) {
+                    dialog->apply = true;
+                    dialog->done = true;
+                } else if (LOWORD(wParam) == ID_RENAME_CANCEL) {
+                    dialog->done = true;
+                }
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Returns false if the selection can't be renamed this way (fewer than two
+// items, or items that aren't files on a disk), so F2 does its usual thing.
+bool ShowBatchRename(Pane* pane) {
+    ComPtr<IShellView> view;
+    ComPtr<IShellItemArray> items;
+    DWORD count = 0;
+    if (!pane || !pane->browser ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
+        FAILED(view->GetItemObject(SVGIO_SELECTION | SVGIO_FLAG_VIEWORDER,
+                                   IID_PPV_ARGS(items.Put()))) ||
+        !items || FAILED(items->GetCount(&count)) || count < 2) {
+        return false;
+    }
+
+    RenameDialog dialog;
+    for (DWORD i = 0; i < count; i++) {
+        RenameEntry entry;
+        PWSTR path = nullptr;
+        if (FAILED(items->GetItemAt(i, entry.item.Put())) ||
+            FAILED(entry.item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+            return false;
+        }
+        std::wstring fullPath = path;
+        CoTaskMemFree(path);
+        size_t slash = fullPath.find_last_of(L'\\');
+        if (slash == std::wstring::npos || slash + 1 >= fullPath.size()) {
+            return false;  // A drive, not something with a name to change
+        }
+        entry.folder = fullPath.substr(0, slash);
+        entry.name = fullPath.substr(slash + 1);
+        SFGAOF attributes = 0;
+        entry.item->GetAttributes(SFGAO_FOLDER | SFGAO_STREAM, &attributes);
+        bool folder = (attributes & SFGAO_FOLDER) && !(attributes & SFGAO_STREAM);
+        PCWSTR extension = PathFindExtensionW(entry.name.c_str());
+        if (!folder && *extension && extension != entry.name.c_str()) {
+            entry.extension = extension;
+        }
+        entry.base =
+            entry.name.substr(0, entry.name.size() - entry.extension.size());
+        WIN32_FILE_ATTRIBUTE_DATA data = {};
+        if (GetFileAttributesExW(fullPath.c_str(), GetFileExInfoStandard,
+                                 &data)) {
+            entry.modified = FileTimeValue(data.ftLastWriteTime);
+        }
+        dialog.entries.push_back(std::move(entry));
+    }
+
+    LOGFONTW headingFont = {};
+    GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
+    headingFont.lfHeight = headingFont.lfHeight * 4 / 3;
+    headingFont.lfWeight = FW_SEMIBOLD;
+    dialog.headingFont = CreateFontIndirectW(&headingFont);
+    dialog.heading = L"Rename " + CountText(static_cast<int>(count), L"item",
+                                            L"items");
+
+    int margin = S(24);
+    int width = S(680);
+    int inner = width - 2 * margin;
+    int labelWidth = S(120);
+    int boxHeight = S(34);
+    int y = margin;
+    dialog.headingRect = {margin, y, width - margin, y + S(32)};
+    y += S(44);
+    auto addRow = [&](PCWSTR label, int boxWidth) {
+        dialog.labels.push_back(
+            {{margin, y, margin + labelWidth, y + boxHeight}, label});
+        RECT box = {margin + labelWidth, y, margin + labelWidth + boxWidth,
+                    y + boxHeight};
+        dialog.boxes.push_back(box);
+        y += boxHeight + S(10);
+        return box;
+    };
+    RECT patternBox = addRow(L"New name", inner - labelWidth);
+    dialog.hintRect = {margin + labelWidth, y - S(8), width - margin,
+                       y + S(16)};
+    y += S(22);
+    RECT findBox = addRow(L"Find", inner - labelWidth);
+    RECT replaceBox = addRow(L"Replace with", inner - labelWidth);
+    RECT startBox = addRow(L"Numbers from", S(90));
+    y += S(4);
+    int listTop = y;
+    int listHeight = S(220);
+    y += listHeight + S(10);
+    dialog.summaryRect = {margin, y, width - margin, y + S(24)};
+    y += S(36);
+    int buttonsTop = y;
+    y += boxHeight + margin;
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kRenameClass,
+        L"Rename items", WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        x, std::max(static_cast<int>(owner.top), top), frameWidth, frameHeight,
+        g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.headingFont);
+        return false;
+    }
+    StyleDialogWindow(dialog.window, false);
+
+    dialog.pattern = CreateTextBox(dialog.window, ID_RENAME_PATTERN,
+                                   L"For example: Trip {n}  or  {date} {name}");
+    dialog.find = CreateTextBox(dialog.window, ID_RENAME_FIND,
+                                L"Text to change in every name (optional)");
+    dialog.replace = CreateTextBox(dialog.window, ID_RENAME_REPLACE,
+                                   L"What to put in its place");
+    dialog.start = CreateTextBox(dialog.window, ID_RENAME_START, nullptr);
+    SetWindowTextW(dialog.pattern, L"{name}");
+    SetWindowTextW(dialog.start, L"1");
+    PlaceTextBox(dialog.pattern, patternBox);
+    PlaceTextBox(dialog.find, findBox);
+    PlaceTextBox(dialog.replace, replaceBox);
+    PlaceTextBox(dialog.start, startBox);
+
+    dialog.list = CreateWindowExW(
+        0, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA |
+            LVS_NOSORTHEADER | LVS_SINGLESEL,
+        margin, listTop, inner, listHeight, dialog.window, nullptr, g.instance,
+        nullptr);
+    ListView_SetExtendedListViewStyle(
+        dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(dialog.list, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
+                 FALSE);
+    if (g.dark) {
+        SetWindowTheme(dialog.list, L"DarkMode_Explorer", nullptr);
+        SetWindowTheme(ListView_GetHeader(dialog.list), L"DarkMode_ItemsView",
+                       nullptr);
+    } else {
+        SetWindowTheme(dialog.list, L"Explorer", nullptr);
+    }
+    ListView_SetBkColor(dialog.list, g.colors.editBackground);
+    ListView_SetTextBkColor(dialog.list, g.colors.editBackground);
+    ListView_SetTextColor(dialog.list, g.colors.text);
+    PCWSTR columnNames[] = {L"Current name", L"New name"};
+    int columnWidths[] = {inner * 2 / 5, inner - inner * 2 / 5 - S(24)};
+    for (int i = 0; i < 2; i++) {
+        LVCOLUMNW column = {};
+        column.mask = LVCF_TEXT | LVCF_WIDTH;
+        column.pszText = const_cast<PWSTR>(columnNames[i]);
+        column.cx = columnWidths[i];
+        ListView_InsertColumn(dialog.list, i, &column);
+    }
+
+    dialog.cancel = CreateButton(dialog.window, ID_RENAME_CANCEL, 0xE711,
+                                 L"Cancel", nullptr);
+    dialog.go = CreateButton(dialog.window, ID_RENAME_GO, kGlyphRename,
+                             L"Rename", nullptr);
+    SetPropW(dialog.go, L"primary", reinterpret_cast<HANDLE>(1));
+    int cancelWidth = std::max(LabelButtonWidth(dialog.cancel), S(90));
+    int goWidth = std::max(LabelButtonWidth(dialog.go), S(90));
+    SetWindowPos(dialog.cancel, nullptr, width - margin - cancelWidth,
+                 buttonsTop, cancelWidth, boxHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(dialog.go, nullptr, width - margin - cancelWidth - S(8) - goWidth,
+                 buttonsTop, goWidth, boxHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    for (HWND button : {dialog.go, dialog.cancel}) {
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+    }
+    // Tab order: the boxes, then Rename, then Cancel.
+    SetWindowPos(dialog.go, dialog.start, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(dialog.cancel, dialog.go, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    UpdateRenamePreview(dialog);
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    SetFocus(dialog.pattern);
+    SendMessageW(dialog.pattern, EM_SETSEL, 0, -1);
+
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            IsChild(dialog.window, msg.hwnd)) {
+            if (msg.hwnd == dialog.cancel) {
+                dialog.done = true;
+            } else if (IsWindowEnabled(dialog.go)) {
+                dialog.apply = true;
+                dialog.done = true;
+            } else {
+                MessageBeep(MB_ICONINFORMATION);
+            }
+            continue;
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.headingFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return true;
+    }
+
+    if (dialog.apply && dialog.problems == 0) {
+        ComPtr<IFileOperation> operation;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr,
+                                       CLSCTX_ALL,
+                                       IID_PPV_ARGS(operation.Put())))) {
+            operation->SetOwnerWindow(g.main);
+            operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR |
+                                         kFofxAddUndoRecord);
+            int queued = 0;
+            for (const RenameEntry& entry : dialog.entries) {
+                if (entry.newName != entry.name &&
+                    SUCCEEDED(operation->RenameItem(
+                        entry.item.Get(), entry.newName.c_str(), nullptr))) {
+                    queued++;
+                }
+            }
+            if (queued > 0) {
+                operation->PerformOperations();
+            }
+        }
+    }
+    FocusView(pane);
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Layout
 
 void LayoutPane(Pane* pane) {
@@ -6984,7 +8573,8 @@ void LayoutMain() {
     // At the right end, like File Explorer's Details button: [Update to
     // 3.x] [Preview] [...]
     int right = width - S(8);
-    for (HWND button : {g.moreButton, g.previewButton, g.updateButton}) {
+    for (HWND button :
+         {g.moreButton, g.previewButton, g.inboxButton, g.updateButton}) {
         if (!button || !(GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE)) {
             continue;
         }
@@ -7697,6 +9287,9 @@ void RunCommand(int id) {
         case ID_UPDATE:
             OfferUpdate();
             break;
+        case ID_INBOX:
+            OpenInbox(false);
+            break;
         case IDM_FAVORITES_BAR:
             g.showFavoritesBar = !g.showFavoritesBar;
             ShowWindow(g.favoritesBar,
@@ -7809,7 +9402,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             return 0;
 
         case WM_COMMAND:
-            if (LOWORD(wParam) >= ID_SWAP && LOWORD(wParam) <= ID_UPDATE) {
+            if (LOWORD(wParam) >= ID_SWAP && LOWORD(wParam) <= ID_INBOX) {
                 RunCommand(LOWORD(wParam));
                 FocusView(ActivePane());
                 return 0;
@@ -7845,11 +9438,13 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
 
         case WM_TIMER:
             if (wParam == kStatusTimer) {
+                CheckInbox();
                 for (Pane* pane : g.panes) {
                     if (pane) {
                         UpdateStatus(pane);
                         UpdatePreview(pane);
                         HookPaneView(pane);
+                        ApplyPendingSelection(pane);
                     }
                 }
                 return 0;
@@ -7863,6 +9458,13 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
         case kShowClassicMenu:
             ShowClassicMenuNow();
             return 0;
+
+        case WM_CONTEXTMENU:
+            if (reinterpret_cast<HWND>(wParam) == g.inboxButton) {
+                ShowInboxMenu();
+                return 0;
+            }
+            break;
 
         case WM_ACTIVATE:
             // Put the keyboard focus back where it was when the window is
@@ -8058,6 +9660,26 @@ bool HandleAppKeys(const MSG& msg) {
         }
         return true;
     }
+    if (ctrl && !alt && !shift && key == 'P') {
+        ShowJumpBox();
+        return true;
+    }
+    if (key == VK_F2 && !ctrl && !alt && !shift && !inTextBox && pane &&
+        PaneFromWindow(msg.hwnd) == pane && msg.hwnd != pane->crumbs) {
+        // Several items selected: rename them all at once. One item: the
+        // usual rename in place.
+        ComPtr<IFolderView2> folderView;
+        ComPtr<IShellItemArray> selection;
+        DWORD count = 0;
+        if (pane->browser &&
+            SUCCEEDED(pane->browser->GetCurrentView(
+                IID_PPV_ARGS(folderView.Put()))) &&
+            SUCCEEDED(folderView->GetSelection(FALSE, selection.Put())) &&
+            selection && SUCCEEDED(selection->GetCount(&count)) && count > 1 &&
+            ShowBatchRename(pane)) {
+            return true;
+        }
+    }
     if (ctrl && shift && !alt && key == 'C' && !inTextBox &&
         PaneFromWindow(msg.hwnd)) {
         CopySelectedPaths(pane);
@@ -8185,6 +9807,25 @@ bool RegisterClasses() {
         return false;
     }
 
+    WNDCLASSEXW jump = {sizeof(jump)};
+    jump.lpfnWndProc = JumpWndProc;
+    jump.hInstance = g.instance;
+    jump.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    jump.lpszClassName = kJumpClass;
+    jump.style = CS_DROPSHADOW;
+    if (!RegisterClassExW(&jump)) {
+        return false;
+    }
+
+    WNDCLASSEXW rename = {sizeof(rename)};
+    rename.lpfnWndProc = RenameWndProc;
+    rename.hInstance = g.instance;
+    rename.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    rename.lpszClassName = kRenameClass;
+    if (!RegisterClassExW(&rename)) {
+        return false;
+    }
+
     WNDCLASSEXW conflict = {sizeof(conflict)};
     conflict.lpfnWndProc = ConflictWndProc;
     conflict.hInstance = g.instance;
@@ -8222,6 +9863,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g.classicMenu = ReadIniInt(L"ClassicContextMenu", 0) != 0;
     g.menuQuickShare = ReadIniInt(L"MenuQuickShare", 1) != 0;
     g.menuNanaZip = ReadIniInt(L"MenuNanaZip", 1) != 0;
+    g.showInbox = ReadIniInt(L"ShowQuickShareButton", 1) != 0;
+    g.inboxFolder = ReadIniString(L"QuickShareFolder");
+    g.inboxSeen = _wcstoui64(ReadIniString(L"QuickShareSeen").c_str(), nullptr, 10);
+    if (g.inboxSeen == 0) {
+        // First run: only files that arrive from now on are new.
+        g.inboxSeen = NowFileTime();
+    }
     g.previewRatio = std::clamp(ReadIniInt(L"PreviewPercent", 36), 15, 75) / 100.0;
 
     g.dpi = GetDpiForSystem();
@@ -8281,6 +9929,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
                                   L"A new version of DualPane is available");
     SetPropW(g.updateButton, L"primary", reinterpret_cast<HANDLE>(1));
     ShowWindow(g.updateButton, SW_HIDE);
+    g.inboxButton = CreateButton(
+        g.main, ID_INBOX, kGlyphInbox, L"Quick Share",
+        L"Open the Quick Share folder with the new files selected. "
+        L"Right-click for more");
+    if (!g.showInbox) {
+        ShowWindow(g.inboxButton, SW_HIDE);
+    }
     for (HWND dropdown : {g.topButtons[5], g.topButtons[6]}) {
         SetPropW(dropdown, L"dropdown", reinterpret_cast<HANDLE>(1));
     }
@@ -8298,6 +9953,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     }
 
     LoadFavorites();
+    LoadRecentFolders();
     g.favoritesBar = CreateWindowExW(
         0, kFavoritesClass, L"",
         WS_CHILD | (g.showFavoritesBar ? WS_VISIBLE : 0), 0, 0, 0, 0, g.main,
