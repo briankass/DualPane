@@ -26,6 +26,7 @@ isn't code-signed. Click **More info**, then **Run anyway**.
 | Move to other pane | Moves the selected items to the other pane's folder | F8 |
 | Sync | Copies what's new or different from the active pane's folder to the other pane's folder (see below) | F9 |
 | Preview (right end) | Shows a preview and details of the selected file in each pane | Alt+P |
+| ⋯ (right end) | Check for updates, About DualPane | |
 | Sort ˅ | Sort by name, date modified, type, size or date created; ascending or descending; group by | |
 | View ˅ | Extra large, large, medium or small icons, list, details, tiles or content; navigation pane; show file name extensions, hidden items or item check boxes | Ctrl+Shift+1 to 8 |
 
@@ -132,6 +133,26 @@ Explorer follows them too.
 
 Everything else works as in File Explorer: Ctrl+C, Ctrl+V, Delete, F2,
 right-click, and drag and drop between the panes or to other apps.
+
+## Updates
+
+DualPane checks GitHub for a newer version a few seconds after it starts. If
+there is one, an **Update to 3.x** button appears at the right end of the
+toolbar; nothing pops up. You can also choose **⋯ > Check for updates**, and
+turn the automatic check off with **⋯ > Check for updates when DualPane
+starts**.
+
+When you update, DualPane downloads the new `DualPane.exe` from this
+repository's latest release and checks it before using it: the SHA-256
+checksum GitHub lists for the file, its size and its version. Then it replaces
+itself and restarts, keeping your folders, favorites and settings. The old copy
+is deleted the next time it starts.
+
+If DualPane is in a folder Windows protects, such as Program Files, it can't
+replace itself there; it offers the download page instead.
+
+The check sends GitHub only an ordinary web request, with "DualPane" and its
+version as the program name.
 
 ## Settings
 

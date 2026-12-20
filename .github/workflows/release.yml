@@ -68,5 +68,7 @@ jobs:
           else
             set -- --generate-notes
           fi
-          gh release create "$TAG" dist/DualPane.zip --target "$GITHUB_SHA" \
+          # DualPane.exe on its own is what DualPane's updater downloads.
+          gh release create "$TAG" dist/DualPane.zip build/DualPane.exe \
+            --target "$GITHUB_SHA" \
             --title "$title" "$@"

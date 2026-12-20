@@ -15,16 +15,21 @@
 #include <shobjidl.h>
 #include <propsys.h>
 #include <propvarutil.h>
+#include <winhttp.h>
+#include <bcrypt.h>
 #include <uxtheme.h>
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <thread>
 #include <set>
 #include <string>
 #include <vector>
+
+#include "update_check.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -41,6 +46,7 @@ constexpr WCHAR kCrumbClass[] = L"DualPanePathBar";
 constexpr WCHAR kFavoritesClass[] = L"DualPaneFavorites";
 constexpr WCHAR kSyncClass[] = L"DualPaneSyncDialog";
 constexpr WCHAR kPreviewHostClass[] = L"DualPanePreviewHost";
+constexpr WCHAR kMessageClass[] = L"DualPaneMessage";
 
 enum : int {
     ID_SWAP = 1001,
@@ -51,6 +57,8 @@ enum : int {
     ID_VIEW,
     ID_SYNC,
     ID_PREVIEW,
+    ID_MORE,
+    ID_UPDATE,
     ID_BACK = 2001,
     ID_FORWARD,
     ID_UP,
@@ -96,6 +104,10 @@ enum : UINT {
     IDM_SHOW_CHECKBOXES,
     IDM_KEEP_BOTH_ALWAYS,
     IDM_FAVORITES_BAR,
+    IDM_CHECK_UPDATES,
+    IDM_AUTO_UPDATES,
+    IDM_GITHUB,
+    IDM_ABOUT,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -221,6 +233,10 @@ struct App {
     bool showPreview = false;
     double previewRatio = 0.36;
     HWND previewButton = nullptr;
+    HWND moreButton = nullptr;
+    HWND updateButton = nullptr;
+    bool autoCheckUpdates = true;
+    bool restartAfterExit = false;
     HFONT monoFont = nullptr;
     HFONT boldFont = nullptr;
     bool draggingDivider = false;
@@ -358,6 +374,10 @@ void LayoutPane(Pane* pane);
 void PaintPreview(Pane* pane, HDC dc);
 void OnPreviewReady(Pane* pane, LPARAM result);
 void TogglePreview();
+void ShowMoreMenu();
+void OfferUpdate();
+void OnStartupUpdateCheck();
+constexpr UINT kStartupUpdateChecked = WM_APP + 12;
 constexpr UINT kPreviewReady = WM_APP + 2;
 void LayoutMain();
 void SaveSettings();
@@ -1417,6 +1437,7 @@ void SaveSettings() {
     WriteIniInt(L"KeepBothOnConflict", g.keepBothOnConflict ? 1 : 0);
     WriteIniInt(L"ShowFavoritesBar", g.showFavoritesBar ? 1 : 0);
     WriteIniInt(L"ShowPreviewPane", g.showPreview ? 1 : 0);
+    WriteIniInt(L"AutoCheckUpdates", g.autoCheckUpdates ? 1 : 0);
     WriteIniInt(L"PreviewPercent", static_cast<int>(g.previewRatio * 100 + 0.5));
 
     WINDOWPLACEMENT wp = {sizeof(wp)};
@@ -4672,6 +4693,885 @@ void TogglePreview() {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Simple dark-aware message box: a heading, some text and a row of buttons.
+// It can also show progress while background work runs (see `start`).
+
+constexpr UINT kDialogFinish = WM_APP + 10;    // wParam: the result
+constexpr UINT kDialogProgress = WM_APP + 11;  // wParam: percent done
+constexpr int kDialogFinished = 1000;
+
+struct DialogButton {
+    WCHAR glyph;
+    std::wstring label;
+};
+
+struct MessageDialog {
+    std::wstring heading;
+    std::wstring body;
+    std::wstring progressBody;  // Shown with " 42%" after it once progress comes
+    std::vector<DialogButton> buttons;
+    int defaultButton = 0;
+    std::function<void(HWND)> start;  // Called once the dialog is showing
+
+    HWND window = nullptr;
+    std::vector<HWND> buttonWindows;
+    HFONT headingFont = nullptr;
+    RECT headingRect = {};
+    RECT bodyRect = {};
+    int result = -1;
+    bool done = false;
+};
+
+LRESULT CALLBACK MessageWndProc(HWND hWnd,
+                                UINT uMsg,
+                                WPARAM wParam,
+                                LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog = reinterpret_cast<MessageDialog*>(
+        GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, g.colors.text);
+            HGDIOBJ oldFont = SelectObject(dc, dialog->headingFont);
+            RECT heading = dialog->headingRect;
+            DrawTextW(dc, dialog->heading.c_str(), -1, &heading,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, g.textFont);
+            RECT body = dialog->bodyRect;
+            DrawTextW(dc, dialog->body.c_str(), -1, &body,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+
+        case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) >= 1 &&
+                LOWORD(wParam) <= dialog->buttons.size()) {
+                dialog->result = LOWORD(wParam) - 1;
+                dialog->done = true;
+                return 0;
+            }
+            break;
+
+        case kDialogFinish:
+            dialog->result = static_cast<int>(wParam);
+            dialog->done = true;
+            return 0;
+
+        case kDialogProgress:
+            dialog->body = dialog->progressBody + L" " +
+                           std::to_wstring(static_cast<int>(wParam)) + L"%";
+            InvalidateRect(hWnd, &dialog->bodyRect, FALSE);
+            return 0;
+
+        case WM_CLOSE:
+            dialog->result = -1;
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Returns the index of the button clicked, -1 for Esc or the close box, or
+// what background work sent with kDialogFinish.
+int ShowMessageDialog(MessageDialog& dialog) {
+    LOGFONTW headingFont = {};
+    GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
+    headingFont.lfHeight = headingFont.lfHeight * 4 / 3;
+    headingFont.lfWeight = FW_SEMIBOLD;
+    dialog.headingFont = CreateFontIndirectW(&headingFont);
+
+    int margin = S(24);
+    int width = S(480);
+    int textWidth = width - 2 * margin;
+    int y = margin;
+    int headingHeight =
+        MeasureTextHeight(dialog.headingFont, dialog.heading, textWidth);
+    dialog.headingRect = {margin, y, margin + textWidth, y + headingHeight};
+    y += headingHeight + S(10);
+    std::wstring longest = dialog.progressBody.empty()
+                               ? dialog.body
+                               : dialog.progressBody + L" 100%";
+    if (dialog.body.size() > longest.size()) {
+        longest = dialog.body;
+    }
+    int bodyHeight = MeasureTextHeight(g.textFont, longest, textWidth);
+    dialog.bodyRect = {margin, y, margin + textWidth, y + bodyHeight};
+    y += bodyHeight + S(22);
+    int buttonsTop = y;
+    y += S(34) + margin;
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kMessageClass, kAppName,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, top,
+        frameWidth, frameHeight, g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.headingFont);
+        return -1;
+    }
+    BOOL dark = g.dark;
+    DwmSetWindowAttribute(dialog.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+
+    // Buttons, right-aligned, in order.
+    std::vector<int> widths;
+    int total = 0;
+    for (size_t i = 0; i < dialog.buttons.size(); i++) {
+        HWND button =
+            CreateButton(dialog.window, static_cast<int>(i + 1),
+                         dialog.buttons[i].glyph,
+                         dialog.buttons[i].label.c_str(), nullptr);
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+        if (static_cast<int>(i) == dialog.defaultButton) {
+            SetPropW(button, L"accent", reinterpret_cast<HANDLE>(1));
+        }
+        dialog.buttonWindows.push_back(button);
+        widths.push_back(std::max(LabelButtonWidth(button), S(90)));
+        total += widths.back() + S(8);
+    }
+    int bx = width - margin - (total - S(8));
+    for (size_t i = 0; i < dialog.buttonWindows.size(); i++) {
+        SetWindowPos(dialog.buttonWindows[i], nullptr, bx, buttonsTop,
+                     widths[i], S(34), SWP_NOZORDER | SWP_NOACTIVATE);
+        bx += widths[i] + S(8);
+    }
+
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    if (dialog.defaultButton >= 0 &&
+        dialog.defaultButton < static_cast<int>(dialog.buttonWindows.size())) {
+        SetFocus(dialog.buttonWindows[dialog.defaultButton]);
+    }
+    if (dialog.start) {
+        dialog.start(dialog.window);
+    }
+
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.result = -1;
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            IsChild(dialog.window, msg.hwnd)) {
+            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            continue;
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.headingFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return -1;
+    }
+    return dialog.result;
+}
+
+int ShowMessage(const std::wstring& heading,
+                const std::wstring& body,
+                std::vector<DialogButton> buttons,
+                int defaultButton = 0) {
+    MessageDialog dialog;
+    dialog.heading = heading;
+    dialog.body = body;
+    dialog.buttons = std::move(buttons);
+    dialog.defaultButton = defaultButton;
+    return ShowMessageDialog(dialog);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Updates: DualPane asks GitHub for the latest release, and can download it,
+// check it and replace itself.
+
+constexpr WCHAR kLatestReleaseApi[] =
+    L"https://api.github.com/repos/briankass/DualPane/releases/latest";
+constexpr WCHAR kReleasesPage[] =
+    L"https://github.com/briankass/DualPane/releases";
+constexpr WCHAR kRepositoryPage[] = L"https://github.com/briankass/DualPane";
+constexpr WCHAR kGlyphDownload = 0xE896;
+constexpr WCHAR kGlyphGlobe = 0xE774;
+constexpr WCHAR kGlyphCheck = 0xE73E;
+constexpr WCHAR kGlyphClose = 0xE711;
+
+#ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+#define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
+#endif
+
+std::wstring Widen(const std::string& text) {
+    if (text.empty()) {
+        return L"";
+    }
+    int count = MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                    static_cast<int>(text.size()), nullptr, 0);
+    std::wstring result(count, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        result.data(), count);
+    return result;
+}
+
+std::string Narrow(const std::wstring& text) {
+    if (text.empty()) {
+        return "";
+    }
+    int count = WideCharToMultiByte(CP_UTF8, 0, text.data(),
+                                    static_cast<int>(text.size()), nullptr, 0,
+                                    nullptr, nullptr);
+    std::string result(count, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        result.data(), count, nullptr, nullptr);
+    return result;
+}
+
+std::wstring ExePath() {
+    std::wstring path(32768, L'\0');
+    DWORD length = GetModuleFileNameW(nullptr, path.data(),
+                                      static_cast<DWORD>(path.size()));
+    path.resize(length);
+    return path;
+}
+
+// "3.1.0", from a program's version information.
+std::wstring FileVersionOf(const std::wstring& path) {
+    DWORD handle = 0;
+    DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
+    if (!size) {
+        return L"";
+    }
+    std::vector<BYTE> data(size);
+    VS_FIXEDFILEINFO* info = nullptr;
+    UINT length = 0;
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()) ||
+        !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info),
+                        &length) ||
+        !info || length < sizeof(*info)) {
+        return L"";
+    }
+    return std::to_wstring(HIWORD(info->dwFileVersionMS)) + L"." +
+           std::to_wstring(LOWORD(info->dwFileVersionMS)) + L"." +
+           std::to_wstring(HIWORD(info->dwFileVersionLS));
+}
+
+const std::wstring& AppVersion() {
+    static const std::wstring version = [] {
+        std::wstring v = FileVersionOf(ExePath());
+        return v.empty() ? std::wstring(L"0.0.0") : v;
+    }();
+    return version;
+}
+
+// "3.1" for "3.1.0", for showing to people.
+std::wstring ShortVersion(std::wstring version) {
+    while (version.size() > 2 &&
+           version.compare(version.size() - 2, 2, L".0") == 0 &&
+           std::count(version.begin(), version.end(), L'.') > 1) {
+        version.resize(version.size() - 2);
+    }
+    return version;
+}
+
+struct WinHttpHandle {
+    HINTERNET h = nullptr;
+    WinHttpHandle() = default;
+    WinHttpHandle(const WinHttpHandle&) = delete;
+    WinHttpHandle& operator=(const WinHttpHandle&) = delete;
+    ~WinHttpHandle() {
+        if (h) {
+            WinHttpCloseHandle(h);
+        }
+    }
+};
+
+std::wstring NetworkErrorText(DWORD error) {
+    switch (error) {
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+        case ERROR_WINHTTP_CANNOT_CONNECT:
+        case ERROR_WINHTTP_CONNECTION_ERROR:
+            return L"DualPane couldn't reach GitHub. Check your internet "
+                   L"connection and try again.";
+        case ERROR_WINHTTP_TIMEOUT:
+            return L"GitHub took too long to answer. Try again in a moment.";
+        case ERROR_WINHTTP_SECURE_FAILURE:
+            return L"The secure connection to GitHub couldn't be verified, so "
+                   L"DualPane stopped. A work or school network may be "
+                   L"blocking it.";
+    }
+    return L"Windows reported network error " + std::to_wstring(error) + L".";
+}
+
+// Downloads an https address. Progress (0-100) is posted to progressWindow.
+bool HttpGet(const std::wstring& url,
+             PCWSTR headers,
+             size_t maxBytes,
+             int64_t expectedSize,
+             const std::atomic<bool>* cancel,
+             HWND progressWindow,
+             std::string& body,
+             std::wstring& error) {
+    body.clear();
+    URL_COMPONENTS parts = {};
+    parts.dwStructSize = sizeof(parts);
+    std::vector<WCHAR> host(256);
+    std::vector<WCHAR> path(4096);
+    std::vector<WCHAR> extra(2048);
+    parts.lpszHostName = host.data();
+    parts.dwHostNameLength = static_cast<DWORD>(host.size());
+    parts.lpszUrlPath = path.data();
+    parts.dwUrlPathLength = static_cast<DWORD>(path.size());
+    parts.lpszExtraInfo = extra.data();
+    parts.dwExtraInfoLength = static_cast<DWORD>(extra.size());
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        error = L"The download address isn't a secure (https) address.";
+        return false;
+    }
+    std::wstring hostName(host.data(), parts.dwHostNameLength);
+    std::wstring object = std::wstring(path.data(), parts.dwUrlPathLength) +
+                          std::wstring(extra.data(), parts.dwExtraInfoLength);
+
+    std::wstring agent = L"DualPane/" + AppVersion();
+    WinHttpHandle session;
+    session.h = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session.h) {
+        session.h = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                                0);
+    }
+    if (!session.h) {
+        error = NetworkErrorText(GetLastError());
+        return false;
+    }
+    WinHttpSetTimeouts(session.h, 15000, 15000, 15000, 30000);
+
+    WinHttpHandle connection;
+    connection.h = WinHttpConnect(session.h, hostName.c_str(), parts.nPort, 0);
+    WinHttpHandle request;
+    if (connection.h) {
+        request.h = WinHttpOpenRequest(connection.h, L"GET", object.c_str(),
+                                       nullptr, WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       WINHTTP_FLAG_SECURE);
+    }
+    if (!request.h ||
+        !WinHttpSendRequest(request.h, headers, static_cast<DWORD>(-1),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.h, nullptr)) {
+        error = NetworkErrorText(GetLastError());
+        return false;
+    }
+
+    DWORD status = 0;
+    DWORD size = sizeof(status);
+    WinHttpQueryHeaders(request.h,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
+                        WINHTTP_NO_HEADER_INDEX);
+    if (status != 200) {
+        if (status == 403 || status == 429) {
+            error = L"GitHub is limiting requests right now. Try again later.";
+        } else if (status == 404) {
+            error = L"GitHub doesn't have a DualPane release to offer yet.";
+        } else {
+            error = L"GitHub answered with an error (" +
+                    std::to_wstring(status) + L").";
+        }
+        return false;
+    }
+
+    int lastPercent = -1;
+    while (true) {
+        if (cancel && *cancel) {
+            error = L"Cancelled.";
+            return false;
+        }
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request.h, &available)) {
+            error = NetworkErrorText(GetLastError());
+            return false;
+        }
+        if (available == 0) {
+            break;
+        }
+        if (body.size() + available > maxBytes) {
+            error = L"The download is much larger than expected, so DualPane "
+                    L"stopped.";
+            return false;
+        }
+        size_t offset = body.size();
+        body.resize(offset + available);
+        DWORD read = 0;
+        if (!WinHttpReadData(request.h, body.data() + offset, available,
+                             &read)) {
+            error = NetworkErrorText(GetLastError());
+            return false;
+        }
+        body.resize(offset + read);
+        if (progressWindow && expectedSize > 0) {
+            int percent = static_cast<int>(std::min<int64_t>(
+                100, static_cast<int64_t>(body.size()) * 100 / expectedSize));
+            if (percent != lastPercent) {
+                lastPercent = percent;
+                PostMessageW(progressWindow, kDialogProgress, percent, 0);
+            }
+        }
+    }
+    return true;
+}
+
+std::string Sha256Hex(const std::string& data) {
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    UCHAR digest[32] = {};
+    bool ok =
+        BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM,
+                                    nullptr, 0) == 0 &&
+        BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) == 0 &&
+        BCryptHashData(hash,
+                       reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                       static_cast<ULONG>(data.size()), 0) == 0 &&
+        BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
+    if (hash) {
+        BCryptDestroyHash(hash);
+    }
+    if (algorithm) {
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+    }
+    if (!ok) {
+        return "";
+    }
+    static const char kHex[] = "0123456789abcdef";
+    std::string hex;
+    for (UCHAR byte : digest) {
+        hex += kHex[byte >> 4];
+        hex += kHex[byte & 15];
+    }
+    return hex;
+}
+
+struct UpdateCheck {
+    std::atomic<bool> cancel{false};
+    bool ok = false;
+    update::ReleaseInfo release;
+    std::wstring error;
+};
+
+void RunUpdateCheck(UpdateCheck& check) {
+    std::string body;
+    if (!HttpGet(kLatestReleaseApi,
+                 L"Accept: application/vnd.github+json\r\n"
+                 L"X-GitHub-Api-Version: 2022-11-28",
+                 4 * 1024 * 1024, 0, &check.cancel, nullptr, body,
+                 check.error)) {
+        return;
+    }
+    if (!update::ParseLatestRelease(body, check.release)) {
+        check.error = L"GitHub's answer didn't look like a DualPane release.";
+        return;
+    }
+    check.ok = true;
+}
+
+bool IsNewer(const update::ReleaseInfo& release) {
+    return update::VersionLess(Narrow(AppVersion()), release.version);
+}
+
+update::ReleaseInfo g_availableRelease;
+
+void ShowUpdateButton(const update::ReleaseInfo& release) {
+    g_availableRelease = release;
+    std::wstring label = L"Update to " + ShortVersion(Widen(release.version));
+    SetWindowTextW(g.updateButton, label.c_str());
+    ShowWindow(g.updateButton, SW_SHOW);
+    LayoutMain();
+}
+
+std::shared_ptr<UpdateCheck> g_startupCheck;
+
+void StartStartupUpdateCheck() {
+    g_startupCheck = std::make_shared<UpdateCheck>();
+    auto check = g_startupCheck;
+    HWND window = g.main;
+    std::thread([check, window]() {
+        Sleep(3000);  // Let DualPane finish starting first
+        RunUpdateCheck(*check);
+        PostMessageW(window, kStartupUpdateChecked, 0, 0);
+    }).detach();
+}
+
+void OnStartupUpdateCheck() {
+    // Quiet: no messages if it failed; just the button if there's news.
+    if (g_startupCheck && g_startupCheck->ok &&
+        IsNewer(g_startupCheck->release)) {
+        ShowUpdateButton(g_startupCheck->release);
+    }
+    g_startupCheck.reset();
+}
+
+void OpenUrl(PCWSTR url) {
+    ShellExecuteW(g.main, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// Removes what an earlier update left behind. The old copy may still be
+// closing for a moment, so this retries in the background.
+void CleanUpAfterUpdate() {
+    std::wstring exe = ExePath();
+    std::wstring old = exe + L".old";
+    std::wstring partial = exe + L".new";
+    if (GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(partial.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    std::thread([old, partial]() {
+        for (int i = 0; i < 20; i++) {
+            DeleteFileW(partial.c_str());
+            if (DeleteFileW(old.c_str()) ||
+                GetLastError() == ERROR_FILE_NOT_FOUND) {
+                return;
+            }
+            Sleep(500);
+        }
+    }).detach();
+}
+
+bool MoveWithRetry(const std::wstring& from, const std::wstring& to) {
+    // Antivirus programs often look at a new .exe for a moment.
+    for (int i = 0; i < 15; i++) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            return true;
+        }
+        Sleep(200);
+    }
+    return false;
+}
+
+void RestartUpdatedApp() {
+    std::wstring exe = ExePath();
+    std::wstring folder = exe.substr(0, exe.find_last_of(L'\\'));
+    std::wstring commandLine = L"\"" + exe + L"\"";
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    if (CreateProcessW(exe.c_str(), commandLine.data(), nullptr, nullptr, FALSE,
+                       0, nullptr, folder.c_str(), &startup, &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
+
+struct UpdateDownload {
+    std::atomic<bool> cancel{false};
+    std::wstring error;
+};
+
+// Downloads the new DualPane.exe next to this one as DualPane.exe.new, after
+// checking that it's the file GitHub lists for the release.
+void RunUpdateDownload(UpdateDownload& download,
+                       const update::ReleaseInfo& release,
+                       const std::wstring& newPath,
+                       HWND progressWindow) {
+    std::string data;
+    if (!HttpGet(Widen(release.exeUrl), L"Accept: application/octet-stream",
+                 64 * 1024 * 1024, release.exeSize, &download.cancel,
+                 progressWindow, data, download.error)) {
+        return;
+    }
+    if (release.exeSize > 0 &&
+        static_cast<int64_t>(data.size()) != release.exeSize) {
+        download.error = L"The download was incomplete. Try again.";
+        return;
+    }
+    if (!release.exeSha256.empty() && Sha256Hex(data) != release.exeSha256) {
+        download.error = L"The downloaded file doesn't match the checksum "
+                         L"GitHub lists for it, so DualPane didn't use it.";
+        return;
+    }
+    if (data.size() < 2 || data[0] != 'M' || data[1] != 'Z') {
+        download.error = L"The downloaded file isn't a Windows program.";
+        return;
+    }
+    if (download.cancel) {
+        return;
+    }
+
+    HANDLE file = CreateFileW(newPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        download.error =
+            L"DualPane couldn't save the new version next to itself.";
+        return;
+    }
+    DWORD written = 0;
+    bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()),
+                        &written, nullptr) &&
+              written == data.size() && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(newPath.c_str());
+        download.error = L"DualPane couldn't save the new version next to "
+                         L"itself. Is the drive full?";
+        return;
+    }
+
+    std::string version = Narrow(FileVersionOf(newPath));
+    if (version.empty() || update::VersionLess(version, release.version) ||
+        update::VersionLess(release.version, version)) {
+        DeleteFileW(newPath.c_str());
+        download.error = L"The downloaded program says it's a different "
+                         L"version than GitHub listed, so DualPane didn't "
+                         L"use it.";
+    }
+}
+
+bool CanWriteFile(const std::wstring& path) {
+    HANDLE file =
+        CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                    nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    CloseHandle(file);
+    return true;
+}
+
+void InstallUpdate(const update::ReleaseInfo& release) {
+    std::wstring exe = ExePath();
+    std::wstring newPath = exe + L".new";
+    std::wstring oldPath = exe + L".old";
+    std::wstring folder = exe.substr(0, exe.find_last_of(L'\\'));
+    std::wstring shortVersion = ShortVersion(Widen(release.version));
+
+    if (!CanWriteFile(newPath)) {
+        if (ShowMessage(L"DualPane can't update itself here",
+                        L"Windows doesn't let DualPane change files in " +
+                            folder +
+                            L". Download the new version from GitHub instead, "
+                            L"or move DualPane to a folder of your own, such "
+                            L"as Documents or a USB drive.",
+                        {{kGlyphGlobe, L"Open the download page"},
+                         {kGlyphClose, L"Close"}}) == 0) {
+            OpenUrl(Widen(release.pageUrl).c_str());
+        }
+        return;
+    }
+
+    auto download = std::make_shared<UpdateDownload>();
+    MessageDialog progress;
+    progress.heading = L"Downloading DualPane " + shortVersion;
+    progress.progressBody = L"Downloading from GitHub and checking it...";
+    progress.body = progress.progressBody;
+    progress.buttons = {{kGlyphClose, L"Cancel"}};
+    progress.start = [download, release, newPath](HWND window) {
+        std::thread([download, release, newPath, window]() {
+            RunUpdateDownload(*download, release, newPath, window);
+            if (download->cancel) {
+                DeleteFileW(newPath.c_str());
+            }
+            PostMessageW(window, kDialogFinish, kDialogFinished, 0);
+        }).detach();
+    };
+    int result = ShowMessageDialog(progress);
+    if (result != kDialogFinished) {
+        download->cancel = true;  // The download thread tidies up
+        return;
+    }
+    if (!download->error.empty()) {
+        if (ShowMessage(L"The update didn't work", download->error,
+                        {{kGlyphGlobe, L"Open the download page"},
+                         {kGlyphClose, L"Close"}},
+                        1) == 0) {
+            OpenUrl(Widen(release.pageUrl).c_str());
+        }
+        return;
+    }
+
+    // Swap the programs. Windows lets a running program be renamed.
+    DeleteFileW(oldPath.c_str());
+    bool swapped = MoveWithRetry(exe, oldPath);
+    if (swapped && !MoveWithRetry(newPath, exe)) {
+        MoveWithRetry(oldPath, exe);
+        swapped = false;
+    }
+    if (!swapped) {
+        DeleteFileW(newPath.c_str());
+        ShowMessage(L"The update didn't work",
+                    L"DualPane couldn't replace itself, so nothing was "
+                    L"changed. Try again, or download the new version from "
+                    L"GitHub.",
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+
+    // Restart: close normally (which saves everything), then start the new
+    // version once this one has finished.
+    g.restartAfterExit = true;
+    PostMessageW(g.main, WM_CLOSE, 0, 0);
+}
+
+void OfferUpdate() {
+    if (g_availableRelease.version.empty()) {
+        return;
+    }
+    update::ReleaseInfo release = g_availableRelease;
+    std::wstring shortVersion = ShortVersion(Widen(release.version));
+    if (release.exeUrl.empty()) {
+        if (ShowMessage(L"DualPane " + shortVersion + L" is available",
+                        L"You have version " + ShortVersion(AppVersion()) +
+                            L". This version has to be downloaded from GitHub.",
+                        {{kGlyphGlobe, L"Open the download page"},
+                         {kGlyphClose, L"Not now"}}) == 0) {
+            OpenUrl(Widen(release.pageUrl).c_str());
+        }
+        return;
+    }
+    int choice = ShowMessage(
+        L"DualPane " + shortVersion + L" is available",
+        L"You have version " + ShortVersion(AppVersion()) +
+            L". DualPane will download the new version from GitHub, check it, "
+            L"and restart. Your folders, favorites and settings are kept.",
+        {{kGlyphDownload, L"Update now"},
+         {kGlyphGlobe, L"What's new"},
+         {kGlyphClose, L"Not now"}});
+    if (choice == 0) {
+        InstallUpdate(release);
+    } else if (choice == 1) {
+        OpenUrl(Widen(release.pageUrl).c_str());
+    }
+}
+
+void CheckForUpdatesNow() {
+    auto check = std::make_shared<UpdateCheck>();
+    MessageDialog progress;
+    progress.heading = L"Checking for updates";
+    progress.body = L"Asking GitHub for the newest version of DualPane...";
+    progress.buttons = {{kGlyphClose, L"Cancel"}};
+    progress.start = [check](HWND window) {
+        std::thread([check, window]() {
+            RunUpdateCheck(*check);
+            PostMessageW(window, kDialogFinish, kDialogFinished, 0);
+        }).detach();
+    };
+    if (ShowMessageDialog(progress) != kDialogFinished) {
+        check->cancel = true;
+        return;
+    }
+    if (!check->ok) {
+        if (ShowMessage(L"Couldn't check for updates", check->error,
+                        {{kGlyphGlobe, L"Open the download page"},
+                         {kGlyphClose, L"Close"}},
+                        1) == 0) {
+            OpenUrl(kReleasesPage);
+        }
+        return;
+    }
+    if (!IsNewer(check->release)) {
+        ShowMessage(L"DualPane is up to date",
+                    L"You have version " + ShortVersion(AppVersion()) +
+                        L", the newest one.",
+                    {{kGlyphCheck, L"OK"}});
+        return;
+    }
+    ShowUpdateButton(check->release);
+    OfferUpdate();
+}
+
+void ShowAbout() {
+    if (ShowMessage(L"DualPane " + ShortVersion(AppVersion()),
+                    L"A small, portable dual-pane file manager for Windows.\n\n"
+                    L"Version " +
+                        AppVersion() +
+                        L". The source code and downloads are on GitHub: "
+                        L"github.com/briankass/DualPane",
+                    {{kGlyphGlobe, L"Open on GitHub"}, {kGlyphClose, L"Close"}},
+                    1) == 0) {
+        OpenUrl(kRepositoryPage);
+    }
+}
+
+void AppendMenuItem(HMENU menu, UINT id, PCWSTR text, bool checked, bool radio);
+
+void ShowMoreMenu() {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for updates");
+    AppendMenuItem(menu, IDM_AUTO_UPDATES,
+                   L"Check for updates when DualPane starts",
+                   g.autoCheckUpdates, false);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_GITHUB, L"DualPane on GitHub");
+    AppendMenuW(menu, MF_STRING, IDM_ABOUT, L"About DualPane");
+
+    RECT rc;
+    GetWindowRect(g.moreButton, &rc);
+    TPMPARAMS params = {sizeof(params), rc};
+    UINT command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        rc.right, rc.bottom, g.main, &params);
+    DestroyMenu(menu);
+
+    switch (command) {
+        case IDM_CHECK_UPDATES:
+            CheckForUpdatesNow();
+            break;
+        case IDM_AUTO_UPDATES:
+            g.autoCheckUpdates = !g.autoCheckUpdates;
+            SaveSettings();
+            break;
+        case IDM_GITHUB:
+            OpenUrl(kRepositoryPage);
+            break;
+        case IDM_ABOUT:
+            ShowAbout();
+            break;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Layout
 
 void LayoutPane(Pane* pane) {
@@ -4780,13 +5680,20 @@ void LayoutMain() {
                      buttonWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
         x += buttonWidth + S(4);
     }
-    if (g.previewButton) {
-        // At the right end, like File Explorer's Details button.
-        int buttonWidth = LabelButtonWidth(g.previewButton);
-        int previewX = std::max(x + S(8), width - S(8) - buttonWidth);
-        SetWindowPos(g.previewButton, nullptr, previewX,
+    // At the right end, like File Explorer's Details button: [Update to
+    // 3.x] [Preview] [...]
+    int right = width - S(8);
+    for (HWND button : {g.moreButton, g.previewButton, g.updateButton}) {
+        if (!button || !(GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE)) {
+            continue;
+        }
+        int buttonWidth =
+            button == g.moreButton ? S(36) : LabelButtonWidth(button);
+        int buttonX = std::max(x + S(8), right - buttonWidth);
+        SetWindowPos(button, nullptr, buttonX,
                      (toolbarHeight - buttonHeight) / 2, buttonWidth,
                      buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+        right = buttonX - S(4);
     }
 
     int divider = S(8);
@@ -5483,6 +6390,12 @@ void RunCommand(int id) {
         case ID_PREVIEW:
             TogglePreview();
             break;
+        case ID_MORE:
+            ShowMoreMenu();
+            break;
+        case ID_UPDATE:
+            OfferUpdate();
+            break;
         case IDM_FAVORITES_BAR:
             g.showFavoritesBar = !g.showFavoritesBar;
             ShowWindow(g.favoritesBar,
@@ -5595,7 +6508,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             return 0;
 
         case WM_COMMAND:
-            if (LOWORD(wParam) >= ID_SWAP && LOWORD(wParam) <= ID_PREVIEW) {
+            if (LOWORD(wParam) >= ID_SWAP && LOWORD(wParam) <= ID_UPDATE) {
                 RunCommand(LOWORD(wParam));
                 FocusView(ActivePane());
                 return 0;
@@ -5632,6 +6545,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                 return 0;
             }
             break;
+
+        case kStartupUpdateChecked:
+            OnStartupUpdateCheck();
+            return 0;
 
         case WM_ACTIVATE:
             // Put the keyboard focus back where it was when the window is
@@ -5922,6 +6839,15 @@ bool RegisterClasses() {
         return false;
     }
 
+    WNDCLASSEXW message = {sizeof(message)};
+    message.lpfnWndProc = MessageWndProc;
+    message.hInstance = g.instance;
+    message.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    message.lpszClassName = kMessageClass;
+    if (!RegisterClassExW(&message)) {
+        return false;
+    }
+
     WNDCLASSEXW host = {sizeof(host)};
     host.lpfnWndProc = PreviewHostWndProc;
     host.hInstance = g.instance;
@@ -5973,6 +6899,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g.keepBothOnConflict = ReadIniInt(L"KeepBothOnConflict", 0) != 0;
     g.showFavoritesBar = ReadIniInt(L"ShowFavoritesBar", 1) != 0;
     g.showPreview = ReadIniInt(L"ShowPreviewPane", 0) != 0;
+    g.autoCheckUpdates = ReadIniInt(L"AutoCheckUpdates", 1) != 0;
     g.previewRatio = std::clamp(ReadIniInt(L"PreviewPercent", 36), 15, 75) / 100.0;
 
     g.dpi = GetDpiForSystem();
@@ -6026,6 +6953,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (g.showPreview) {
         SetPropW(g.previewButton, L"checked", reinterpret_cast<HANDLE>(1));
     }
+    g.moreButton = CreateButton(g.main, ID_MORE, 0xE712, L"",
+                                L"Updates and about DualPane");
+    g.updateButton = CreateButton(g.main, ID_UPDATE, 0xE896, L"Update",
+                                  L"A new version of DualPane is available");
+    SetPropW(g.updateButton, L"accent", reinterpret_cast<HANDLE>(1));
+    ShowWindow(g.updateButton, SW_HIDE);
     for (HWND dropdown : {g.topButtons[5], g.topButtons[6]}) {
         SetPropW(dropdown, L"dropdown", reinterpret_cast<HANDLE>(1));
     }
@@ -6104,6 +7037,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     UpdateTitle();
     FocusView(ActivePane());
     SetTimer(g.main, kStatusTimer, 200, nullptr);
+    CleanUpAfterUpdate();
+    if (g.autoCheckUpdates) {
+        StartStartupUpdateCheck();
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -6118,5 +7055,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         delete pane;
     }
     OleUninitialize();
+    if (g.restartAfterExit) {
+        RestartUpdatedApp();
+    }
     return 0;
 }
