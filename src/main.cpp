@@ -9377,6 +9377,9 @@ struct ConvertState {
     int total = 0;
     int done = 0;
     int percent = -1;
+    int64_t position = -1;   // How far into the current file FFmpeg is (µs)
+    int64_t duration = -1;   // Its length (µs), if known
+    ULONGLONG batchStart = 0;  // GetTickCount64 when the work list started
     std::wstring current;
     std::vector<std::wstring> failures;
     std::vector<std::wstring> outputs;
@@ -9698,8 +9701,15 @@ int64_t ParseClock(const std::string& text) {
 }
 
 // Runs FFmpeg and follows its progress. Returns an error, or empty.
+// duration is the file's length if already known; report says whether to
+// show progress in the panel. lastTime gets how far FFmpeg got, and
+// foundDuration the length FFmpeg reported.
 std::wstring RunFfmpeg(const std::wstring& ffmpeg,
-                       const std::vector<std::wstring>& arguments) {
+                       const std::vector<std::wstring>& arguments,
+                       int64_t duration = -1,
+                       bool report = true,
+                       int64_t* lastTime = nullptr,
+                       int64_t* foundDuration = nullptr) {
     std::wstring commandLine = QuoteArgument(ffmpeg);
     for (const std::wstring& argument : arguments) {
         commandLine += L" " + QuoteArgument(argument);
@@ -9739,8 +9749,8 @@ std::wstring RunFfmpeg(const std::wstring& ffmpeg,
     ResumeThread(info.hThread);
     CloseHandle(info.hThread);
 
-    int64_t duration = -1;
     int lastPercent = -1;
+    bool durationKnown = duration > 0;
     std::string pending;
     std::deque<std::string> messages;  // FFmpeg's last few words, for errors
     char chunk[4096];
@@ -9756,20 +9766,34 @@ std::wstring RunFfmpeg(const std::wstring& ffmpeg,
                 continue;
             }
             line.erase(0, start);
-            if (duration < 0 && line.rfind("Duration: ", 0) == 0) {
-                duration = ParseClock(line.substr(10));
+            if (line.rfind("Duration: ", 0) == 0) {
+                int64_t found = ParseClock(line.substr(10));
+                if (foundDuration && *foundDuration <= 0) {
+                    *foundDuration = found;
+                }
+                if (!durationKnown && found > 0) {
+                    duration = found;
+                    durationKnown = true;
+                }
             } else if (line.rfind("out_time_us=", 0) == 0 ||
                        line.rfind("out_time_ms=", 0) == 0) {
                 long long done = atoll(line.c_str() + 12);
-                if (duration > 0 && done >= 0) {
-                    int percent = static_cast<int>(
-                        std::min<long long>(99, done * 100 / duration));
-                    if (percent != lastPercent) {
+                if (done >= 0 && lastTime) {
+                    *lastTime = done;
+                }
+                if (done >= 0 && report) {
+                    int percent = duration > 0
+                                      ? static_cast<int>(std::min<long long>(
+                                            99, done * 100 / duration))
+                                      : -1;
+                    {
+                        std::lock_guard<std::mutex> lock(g_convert.mutex);
+                        g_convert.percent = percent;
+                        g_convert.position = done;
+                        g_convert.duration = duration > 0 ? duration : -1;
+                    }
+                    if (percent != lastPercent || duration <= 0) {
                         lastPercent = percent;
-                        {
-                            std::lock_guard<std::mutex> lock(g_convert.mutex);
-                            g_convert.percent = percent;
-                        }
                         PostConvertChanged();
                     }
                 }
@@ -9807,6 +9831,25 @@ std::wstring RunFfmpeg(const std::wstring& ffmpeg,
                               : L"FFmpeg couldn't convert it: " + detail;
     }
     return L"";
+}
+
+// The length of a sound or video file, in µs, or -1. Some files (screen
+// recordings saved as WebM, for one) don't say how long they are; then
+// FFmpeg reads the whole file quickly, without converting, to find out.
+int64_t MediaDuration(const std::wstring& ffmpeg, const std::wstring& input) {
+    int64_t duration = -1;
+    RunFfmpeg(ffmpeg, {L"-hide_banner", L"-nostdin", L"-i", input}, -1, false,
+              nullptr, &duration);
+    if (duration > 0 || g_convert.cancel) {
+        return duration;
+    }
+    int64_t end = -1;
+    RunFfmpeg(ffmpeg,
+              {L"-hide_banner", L"-nostdin", L"-i", input, L"-map", L"0",
+               L"-c", L"copy", L"-f", L"null", L"-progress", L"pipe:1",
+               L"-nostats", L"-"},
+              -1, false, &end);
+    return end > 0 ? end : -1;
 }
 
 // FFmpeg's instructions for a sound or video file.
@@ -10315,6 +10358,8 @@ void ConvertThread() {
             g_convert.jobs.pop_front();
             g_convert.current = job.input.substr(job.input.find_last_of(L'\\') + 1);
             g_convert.percent = -1;
+            g_convert.position = -1;
+            g_convert.duration = -1;
         }
         PostConvertChanged();
 
@@ -10325,7 +10370,15 @@ void ConvertThread() {
             error = ConvertPicture(job, output);
         } else if (job.kind == ConvertKind::Video ||
                    job.kind == ConvertKind::Sound) {
-            error = RunFfmpeg(job.ffmpeg, MediaArguments(job, output));
+            int64_t duration = MediaDuration(job.ffmpeg, job.input);
+            {
+                std::lock_guard<std::mutex> lock(g_convert.mutex);
+                g_convert.duration = duration;
+            }
+            error = g_convert.cancel
+                        ? L"Cancelled."
+                        : RunFfmpeg(job.ffmpeg, MediaArguments(job, output),
+                                    duration);
         } else {
             error = ConvertOffice(office, job, output);
         }
@@ -10336,6 +10389,7 @@ void ConvertThread() {
             std::lock_guard<std::mutex> lock(g_convert.mutex);
             g_convert.done++;
             g_convert.percent = -1;
+            g_convert.position = -1;
             if (error.empty()) {
                 g_convert.outputs.push_back(output);
             } else if (!g_convert.cancel) {
@@ -10383,7 +10437,7 @@ void PlaceConvertPanel() {
     GetClientRect(g.main, &client);
     POINT corner = {client.right, client.bottom};
     ClientToScreen(g.main, &corner);
-    int width = S(360), height = S(84);
+    int width = S(380), height = S(112);
     SetWindowPos(g_convertPanel, nullptr, corner.x - width - S(16),
                  corner.y - height - S(40), width, height,
                  SWP_NOZORDER | SWP_NOACTIVATE);
@@ -10406,9 +10460,37 @@ void ShowConvertPanel() {
     }
     if (!IsWindowVisible(g_convertPanel)) {
         ShowWindow(g_convertPanel, SW_SHOWNOACTIVATE);
+        SetTimer(g_convertPanel, 1, 1000, nullptr);  // Keeps "time left" fresh
     }
     PlaceConvertPanel();
     InvalidateRect(g_convertPanel, nullptr, FALSE);
+}
+
+// "1:05" or "1:02:03".
+std::wstring ClockText(int64_t microseconds) {
+    int64_t seconds = std::max<int64_t>(0, microseconds / 1000000);
+    WCHAR text[32];
+    if (seconds >= 3600) {
+        swprintf_s(text, L"%lld:%02lld:%02lld", seconds / 3600,
+                   seconds / 60 % 60, seconds % 60);
+    } else {
+        swprintf_s(text, L"%lld:%02lld", seconds / 60, seconds % 60);
+    }
+    return text;
+}
+
+// "About 3 min left".
+std::wstring TimeLeftText(double seconds) {
+    if (seconds < 50) {
+        return L"Less than a minute left";
+    }
+    int minutes = static_cast<int>(seconds / 60 + 0.5);
+    if (minutes < 60) {
+        return L"About " + std::to_wstring(std::max(minutes, 1)) +
+               (minutes == 1 ? L" minute left" : L" minutes left");
+    }
+    return L"About " + std::to_wstring(minutes / 60) + L" hr " +
+           std::to_wstring(minutes % 60) + L" min left";
 }
 
 void PaintConvertPanel(HWND hWnd, HDC dc) {
@@ -10416,50 +10498,101 @@ void PaintConvertPanel(HWND hWnd, HDC dc) {
     GetClientRect(hWnd, &rc);
     FillRect(dc, &rc, g.barBrush);
     int total, done, percent;
+    int64_t position, duration;
+    ULONGLONG batchStart;
     std::wstring current;
     {
         std::lock_guard<std::mutex> lock(g_convert.mutex);
         total = g_convert.total;
         done = g_convert.done;
         percent = g_convert.percent;
+        position = g_convert.position;
+        duration = g_convert.duration;
+        batchStart = g_convert.batchStart;
         current = g_convert.current;
     }
+    // How far along the whole list is, and a guess at the time left from
+    // how long it has taken so far.
+    double fraction =
+        total > 0 ? (done + std::max(percent, 0) / 100.0) / total : 0;
+    fraction = std::clamp(fraction, 0.0, 1.0);
+    double elapsed = batchStart ? (GetTickCount64() - batchStart) / 1000.0 : 0;
+
     SetBkMode(dc, TRANSPARENT);
-    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
     int margin = S(14);
-    RECT heading = {margin, S(10), rc.right - S(12) - S(92) - S(8), S(30)};
+    int right = rc.right - S(12) - S(92) - S(8);
+
+    // "Converting 2 of 5 · 43%", in the heading font.
+    LOGFONTW headingFont = {};
+    GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
+    headingFont.lfWeight = FW_SEMIBOLD;
+    HFONT bold = CreateFontIndirectW(&headingFont);
+    HGDIOBJ oldFont = SelectObject(dc, bold);
     std::wstring title =
         total > 1 ? L"Converting " + std::to_wstring(std::min(done + 1, total)) +
                         L" of " + std::to_wstring(total)
                   : L"Converting";
+    if (percent >= 0 || done > 0) {
+        title += L"  \x00B7  " +
+                 std::to_wstring(static_cast<int>(fraction * 100)) + L"%";
+    }
+    RECT heading = {margin, S(10), right, S(32)};
     SetTextColor(dc, g.colors.text);
     DrawTextW(dc, title.c_str(), -1, &heading,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
                   DT_NOPREFIX);
-    RECT detail = {margin, S(32), rc.right - margin, S(52)};
-    std::wstring line = current;
-    if (percent >= 0) {
-        line += L"  \x00B7  " + std::to_wstring(percent) + L"%";
-    }
+    SelectObject(dc, g.textFont);
+    DeleteObject(bold);
+
+    RECT name = {margin, S(34), rc.right - margin, S(54)};
     SetTextColor(dc, g.colors.subtle);
-    DrawTextW(dc, line.c_str(), -1, &detail,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS |
+    DrawTextW(dc, current.c_str(), -1, &name,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+
+    // The bar, with rounded ends.
+    int barHeight = S(8);
+    RECT track = {margin, S(62), rc.right - margin, S(62) + barHeight};
+    auto roundBar = [&](const RECT& r, COLORREF color) {
+        if (r.right <= r.left) {
+            return;
+        }
+        HBRUSH brush = CreateSolidBrush(color);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, barHeight,
+                  barHeight);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+    };
+    roundBar(track, MixColors(g.colors.bar, g.colors.text, 0.18));
+    RECT fill = track;
+    fill.right = track.left + std::max<LONG>(
+        fraction > 0 ? barHeight : 0,
+        static_cast<LONG>((track.right - track.left) * fraction));
+    roundBar(fill, g.colors.accent);
+
+    // Below the bar: time left, or how far into the video it is.
+    std::wstring status;
+    if (fraction >= 0.01 && elapsed >= 4) {
+        status = TimeLeftText(elapsed * (1 - fraction) / fraction);
+    } else if (percent < 0 && position < 0) {
+        status = L"Getting ready...";
+    } else {
+        status = L"Working out the time left...";
+    }
+    if (position >= 0 && duration > 0) {
+        status += L"  \x00B7  " + ClockText(position) + L" of " +
+                  ClockText(duration);
+    } else if (position >= 0) {
+        status += L"  \x00B7  " + ClockText(position) + L" done";
+    }
+    RECT footer = {margin, S(76), rc.right - margin, S(100)};
+    DrawTextW(dc, status.c_str(), -1, &footer,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
                   DT_NOPREFIX);
     SelectObject(dc, oldFont);
-
-    // The bar: files done, plus how far along the current one is.
-    RECT track = {margin, S(60), rc.right - margin, S(60) + S(4)};
-    HBRUSH trackBrush = CreateSolidBrush(g.colors.border);
-    FillRect(dc, &track, trackBrush);
-    DeleteObject(trackBrush);
-    double fraction =
-        total > 0 ? (done + std::max(percent, 0) / 100.0) / total : 0;
-    RECT fill = track;
-    fill.right = track.left + static_cast<LONG>((track.right - track.left) *
-                                                std::clamp(fraction, 0.0, 1.0));
-    HBRUSH accent = CreateSolidBrush(g.colors.accent);
-    FillRect(dc, &fill, accent);
-    DeleteObject(accent);
 }
 
 LRESULT CALLBACK ConvertPanelProc(HWND hWnd, UINT uMsg, WPARAM wParam,
@@ -10485,6 +10618,9 @@ LRESULT CALLBACK ConvertPanelProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             EndPaint(hWnd, &ps);
             return 0;
         }
+        case WM_TIMER:
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
         case WM_DRAWITEM:
             DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
@@ -10519,6 +10655,7 @@ void OnConvertFinished() {
         g_convert.cancelled = false;
     }
     if (g_convertPanel) {
+        KillTimer(g_convertPanel, 1);
         ShowWindow(g_convertPanel, SW_HIDE);
     }
 
@@ -10775,6 +10912,7 @@ void StartConversion(Pane* pane,
             g_convert.done = 0;
             g_convert.cancel = false;
             g_convert.cancelled = false;
+            g_convert.batchStart = GetTickCount64();
         }
         for (const std::wstring& file : chosen) {
             ConvertJob job;
