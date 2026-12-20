@@ -20,6 +20,7 @@
 #include <uxtheme.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -215,6 +216,7 @@ struct Colors {
     COLORREF editBackground;
     COLORREF border;
     COLORREF accent;
+    COLORREF onAccent;  // Text and icons on an accent-filled button
 };
 
 struct App {
@@ -453,6 +455,59 @@ COLORREF SystemAccentColor() {
     return RGB(value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF);
 }
 
+// Windows keeps lighter and darker shades of the accent color. Dark mode
+// uses a light one (the "Light 2" shade) for highlights, light mode a dark
+// one ("Dark 1"), so they stand out against the background.
+bool AccentPaletteColor(int index, COLORREF& color) {
+    BYTE palette[32] = {};
+    DWORD size = sizeof(palette);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+                     L"AccentPalette", RRF_RT_REG_BINARY, nullptr, palette,
+                     &size) != ERROR_SUCCESS ||
+        size < 32) {
+        return false;
+    }
+    color = RGB(palette[index * 4], palette[index * 4 + 1],
+                palette[index * 4 + 2]);
+    return true;
+}
+
+double RelativeLuminance(COLORREF color) {
+    auto channel = [](int value) {
+        double c = value / 255.0;
+        return c <= 0.03928 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(GetRValue(color)) +
+           0.7152 * channel(GetGValue(color)) +
+           0.0722 * channel(GetBValue(color));
+}
+
+double ContrastRatio(COLORREF a, COLORREF b) {
+    double x = RelativeLuminance(a);
+    double y = RelativeLuminance(b);
+    return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
+}
+
+COLORREF MixColors(COLORREF a, COLORREF b, double amount) {
+    auto mix = [amount](int x, int y) {
+        return static_cast<int>(x + (y - x) * amount + 0.5);
+    };
+    return RGB(mix(GetRValue(a), GetRValue(b)), mix(GetGValue(a), GetGValue(b)),
+               mix(GetBValue(a), GetBValue(b)));
+}
+
+// Lightens (or darkens) a color until it's easy to see on the background.
+COLORREF WithContrast(COLORREF color, COLORREF background, double ratio) {
+    COLORREF target = RelativeLuminance(background) < 0.5 ? RGB(255, 255, 255)
+                                                          : RGB(0, 0, 0);
+    for (int step = 0; step < 20 && ContrastRatio(color, background) < ratio;
+         step++) {
+        color = MixColors(color, target, 0.1);
+    }
+    return color;
+}
+
 // Lets the shell's own controls (folder views, scroll bars, menus) follow the
 // system's dark mode. These uxtheme exports are undocumented but have been
 // stable since Windows 10 1903; if they're missing, the app stays light.
@@ -492,15 +547,24 @@ void AllowDarkModeForWindow(HWND hWnd, bool allow) {
 void UpdateColors() {
     g.dark = SystemUsesDarkApps();
     COLORREF accent = SystemAccentColor();
+    AccentPaletteColor(g.dark ? 1 : 4, accent);
     if (g.dark) {
         g.colors = {RGB(25, 25, 25),  RGB(32, 32, 32),  RGB(255, 255, 255),
                     RGB(140, 140, 140), RGB(55, 55, 55), RGB(45, 45, 45),
-                    RGB(45, 45, 45),  RGB(75, 75, 75),  accent};
+                    RGB(45, 45, 45),  RGB(75, 75, 75),  accent, 0};
     } else {
         g.colors = {RGB(229, 229, 229), RGB(243, 243, 243), RGB(26, 26, 26),
                     RGB(150, 150, 150), RGB(226, 226, 226), RGB(212, 212, 212),
-                    RGB(255, 255, 255), RGB(200, 200, 200), accent};
+                    RGB(255, 255, 255), RGB(200, 200, 200), accent, 0};
     }
+    // Make sure it stands out against the toolbar, and pick black or white
+    // text for buttons filled with it, whichever reads better.
+    g.colors.accent = WithContrast(g.colors.accent, g.colors.bar, 4.5);
+    g.colors.onAccent =
+        ContrastRatio(g.colors.accent, RGB(0, 0, 0)) >=
+                ContrastRatio(g.colors.accent, RGB(255, 255, 255))
+            ? RGB(0, 0, 0)
+            : RGB(255, 255, 255);
 
     for (HBRUSH* brush : {&g.windowBrush, &g.barBrush, &g.editBrush}) {
         if (*brush) {
@@ -609,6 +673,7 @@ LRESULT CALLBACK ButtonHoverProc(HWND hWnd,
             RemovePropW(hWnd, L"dropdown");
             RemovePropW(hWnd, L"accent");
             RemovePropW(hWnd, L"checked");
+            RemovePropW(hWnd, L"primary");
             RemoveWindowSubclass(hWnd, ButtonHoverProc, 0);
             break;
     }
@@ -652,7 +717,24 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
 
     FillRect(dc, &rc, g.barBrush);
     bool checked = GetPropW(dis->hwndItem, L"checked") != nullptr;
-    if ((pressed || hot || checked) && !disabled) {
+    bool primary = GetPropW(dis->hwndItem, L"primary") != nullptr && !disabled;
+    if (primary) {
+        // Filled with the accent color, like Windows' main buttons.
+        COLORREF fill = g.colors.accent;
+        if (pressed) {
+            fill = MixColors(fill, g.colors.bar, 0.25);
+        } else if (hot) {
+            fill = MixColors(fill, g.colors.bar, 0.12);
+        }
+        HBRUSH brush = CreateSolidBrush(fill);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, rc.left, rc.top, rc.right + 1, rc.bottom + 1, S(8),
+                  S(8));
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+    } else if ((pressed || hot || checked) && !disabled) {
         HBRUSH brush = CreateSolidBrush(
             pressed || (hot && checked) ? g.colors.pressed : g.colors.hover);
         HGDIOBJ oldBrush = SelectObject(dc, brush);
@@ -665,7 +747,8 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
     }
 
     if ((dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT)) {
-        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), g.colors.accent);
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)),
+                             primary ? g.colors.text : g.colors.accent);
         HGDIOBJ oldPen = SelectObject(dc, pen);
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
         RoundRect(dc, rc.left + 1, rc.top + 1, rc.right, rc.bottom, S(8),
@@ -679,6 +762,9 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
     SetTextColor(dc, disabled ? g.colors.subtle : g.colors.text);
     if ((GetPropW(dis->hwndItem, L"accent") || checked) && !disabled) {
         SetTextColor(dc, g.colors.accent);
+    }
+    if (primary) {
+        SetTextColor(dc, g.colors.onAccent);
     }
 
     WCHAR glyph[2] = {static_cast<WCHAR>(reinterpret_cast<UINT_PTR>(
@@ -697,7 +783,9 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
         DrawTextW(dc, glyph, 1, &glyphRect,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         // Only the icon takes the accent color; the text stays readable.
-        SetTextColor(dc, disabled ? g.colors.subtle : g.colors.text);
+        SetTextColor(dc, disabled  ? g.colors.subtle
+                         : primary ? g.colors.onAccent
+                                   : g.colors.text);
         SelectObject(dc, g.textFont);
         RECT textRect = rc;
         textRect.left = glyphRect.right + S(8);
@@ -3976,7 +4064,7 @@ void ShowSyncDialog() {
                                        L"Cancel", nullptr);
     dialog.go = CreateButton(dialog.window, ID_SYNC_GO, kGlyphSync, L"Sync",
                              nullptr);
-    SetPropW(dialog.go, L"accent", reinterpret_cast<HANDLE>(1));
+    SetPropW(dialog.go, L"primary", reinterpret_cast<HANDLE>(1));
     int cancelWidth = LabelButtonWidth(dialog.cancelButton);
     int goWidth = std::max(LabelButtonWidth(dialog.go), S(110));
     SetWindowPos(dialog.cancelButton, nullptr, width - margin - cancelWidth,
@@ -4856,8 +4944,9 @@ int ShowMessageDialog(MessageDialog& dialog) {
                          dialog.buttons[i].label.c_str(), nullptr);
         SetWindowLongPtrW(button, GWL_STYLE,
                           GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
-        if (static_cast<int>(i) == dialog.defaultButton) {
-            SetPropW(button, L"accent", reinterpret_cast<HANDLE>(1));
+        if (static_cast<int>(i) == dialog.defaultButton &&
+            dialog.buttons.size() > 1) {
+            SetPropW(button, L"primary", reinterpret_cast<HANDLE>(1));
         }
         dialog.buttonWindows.push_back(button);
         widths.push_back(std::max(LabelButtonWidth(button), S(90)));
@@ -6961,7 +7050,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
                                 L"Updates and about DualPane");
     g.updateButton = CreateButton(g.main, ID_UPDATE, 0xE896, L"Update",
                                   L"A new version of DualPane is available");
-    SetPropW(g.updateButton, L"accent", reinterpret_cast<HANDLE>(1));
+    SetPropW(g.updateButton, L"primary", reinterpret_cast<HANDLE>(1));
     ShowWindow(g.updateButton, SW_HIDE);
     for (HWND dropdown : {g.topButtons[5], g.topButtons[6]}) {
         SetPropW(dropdown, L"dropdown", reinterpret_cast<HANDLE>(1));
