@@ -1,6 +1,6 @@
 # Checks the parts of DualPane that need a real Windows PC: finding and
 # closing the programs that have a file open, finding duplicate files, and
-# adding up folder sizes.
+# adding up folder sizes. Also checks the dates of photos.
 name: Test
 
 on:
@@ -11,6 +11,7 @@ on:
       - "src/file_check.h"
       - "src/file_locks.h"
       - "src/folder_sizes.h"
+      - "src/photo_dates.h"
       - "tests/**"
       - ".github/workflows/test.yml"
 
@@ -31,7 +32,16 @@ jobs:
               -D_WIN32_WINNT=0x0A00 tests/${name}_test.cpp \
               -o ${name}_test.exe -static -lrstrtmgr -lbcrypt -lole32 -lshell32 -luuid
           done
+      - name: Build the date test
+        shell: bash
+        run: |
+          g++ -std=c++20 -O1 -Wall tests/photo_dates_test.cpp -o photo_dates_test.exe -static
+      - name: Dates of photos
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ./photo_dates_test.exe
       - name: Finding and closing programs
+        if: ${{ !cancelled() }}
         shell: bash
         run: ./file_locks_test.exe
       - name: Finding duplicates

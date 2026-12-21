@@ -153,8 +153,8 @@ DualPane draws one that looks and works the same way:
   with, [Convert to](#converting-files), [Checksum and
   compare](#checksums-and-comparing-files) (files), [What's using this
   file?](#whats-using-this-file), [Find
-  duplicates](#finding-duplicate-files), [Folder size](#folder-sizes)
-  (folders), Copy as path
+  duplicates](#finding-duplicate-files), [Folder size](#folder-sizes),
+  [Sort photos by date](#sorting-photos-by-date), Copy as path
   (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
   (folders) and Properties.
 * **App extensions:** what other apps add to the menu, such as Quick Share,
@@ -171,7 +171,8 @@ folder:
 * **View**, **Sort by** and **Group by**, with the same choices as the toolbar.
 * **New:** Windows' own list, such as a text document or a Word file.
 * [Open in Terminal](#terminal), [Folder sizes](#folder-sizes), [Find
-  duplicates](#finding-duplicate-files), Copy folder path, Add to Favorites and
+  duplicates](#finding-duplicate-files), [Sort photos by
+  date](#sorting-photos-by-date), Copy folder path, Add to Favorites and
   Properties, all for the open folder.
 * **App extensions** and **Customize menu**, as above.
 
@@ -379,6 +380,31 @@ place where the selected item is.
 * Links to other folders aren't followed. A file with several names on the disk
   (a hard link, common in the Windows folder) counts once for each name, as in
   File Explorer.
+
+## Sorting photos by date
+
+**Sort photos by date** moves photos and videos into folders by when they were
+taken, such as `2026\December`. Choose it on the ⋯ menu or by right-clicking an
+empty spot to sort the photos in the open folder (not those in the folders
+inside it). Select some photos and right-click them to sort only those, or
+right-click a folder to sort what's in it.
+
+You see the whole plan first: each file, its date, where the date comes from,
+and the folder it goes to. Uncheck what should stay. Nothing moves until you
+choose **Move them**, and one Undo (Ctrl+Z) puts everything back.
+
+* **Folders** picks the kind of folder: `2026\December`, `2026\12 December`
+  (which keeps the months in order), `2026-12`, one per day, or only the year.
+* **In** makes the folders in this folder or in the other pane's.
+* The date is the one the camera saved in the picture. Without one, it's the
+  date in the name (`PXL_20261218_...`, `IMG-20261217-WA0003`, `Screenshot
+  2026-12-17 ...`), and otherwise the date the file was last changed. Turn off
+  **Use file dates if there's no other** to leave those files alone. For
+  videos, the date in the name comes first.
+* If a folder already has a file with the same name, the new one gets a number.
+  Nothing is replaced.
+* Pictures that are only online (OneDrive) aren't downloaded: only their name
+  and file date are used.
 
 ## Terminal
 

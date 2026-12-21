@@ -29,6 +29,7 @@
 #include <mutex>
 #include <memory>
 #include <thread>
+#include <tuple>
 #include <set>
 #include <string>
 #include <vector>
@@ -37,6 +38,7 @@
 #include "file_check.h"
 #include "file_locks.h"
 #include "folder_sizes.h"
+#include "photo_dates.h"
 #include "update_check.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -126,6 +128,7 @@ enum : UINT {
     IDM_RECENT,
     IDM_DUPLICATES,
     IDM_SIZES,
+    IDM_SORT_PHOTOS,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -433,6 +436,8 @@ bool ShowBatchRename(Pane* pane);
 void AppendTerminalMenu(HMENU menu, Pane* pane);
 void ShowFindDuplicates();
 void ShowOpenFolderSizes();
+void SortOpenFolderPhotos();
+void TidyAfterUndo();
 bool HandleTerminalCommand(UINT command, const std::wstring& folder);
 std::wstring TerminalFolder(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
@@ -5942,6 +5947,7 @@ void ShowMoreMenu() {
     AppendTerminalMenu(menu, ActivePane());
     AppendMenuW(menu, MF_STRING, IDM_DUPLICATES, L"Find duplicate files...");
     AppendMenuW(menu, MF_STRING, IDM_SIZES, L"Folder sizes");
+    AppendMenuW(menu, MF_STRING, IDM_SORT_PHOTOS, L"Sort photos by date...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for updates");
     AppendMenuItem(menu, IDM_AUTO_UPDATES,
@@ -5989,6 +5995,9 @@ void ShowMoreMenu() {
         case IDM_SIZES:
             ShowOpenFolderSizes();
             break;
+        case IDM_SORT_PHOTOS:
+            SortOpenFolderPhotos();
+            break;
         case IDM_SHOW_INBOX:
             SetInboxButtonShown(!g.showInbox);
             break;
@@ -6032,6 +6041,7 @@ enum : UINT {
     IDC_NANAZIP_ON_MENU,
     IDC_FIND_DUPLICATES,
     IDC_FOLDER_SIZES,
+    IDC_SORT_PHOTOS,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -6051,6 +6061,7 @@ constexpr WCHAR kGlyphMore = 0xE712;
 constexpr WCHAR kGlyphAdmin = 0xE7EF;
 constexpr WCHAR kGlyphChart = 0xE9D9;
 constexpr WCHAR kGlyphAdd = 0xE710;
+constexpr WCHAR kGlyphCalendar = 0xE787;
 constexpr WCHAR kGlyphNewFolder = 0xE8F4;
 constexpr WCHAR kGlyphPaste = 0xE77F;
 constexpr WCHAR kGlyphUndo = 0xE7A7;
@@ -6795,6 +6806,10 @@ void AddSizesMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleSizesCommand(UINT command,
                         Pane* pane,
                         const std::vector<std::wstring>& paths);
+void AddPhotosMenu(HMENU menu, const std::vector<std::wstring>& paths);
+bool HandlePhotosCommand(UINT command,
+                         Pane* pane,
+                         const std::vector<std::wstring>& paths);
 void AddDuplicatesMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleDuplicatesCommand(UINT command,
                              Pane* pane,
@@ -7010,6 +7025,8 @@ bool ShowFolderMenu(Pane* pane,
         AddCompactCommand(menu, IDC_FOLDER_SIZES, L"Folder sizes", kGlyphChart);
         AddCompactCommand(menu, IDC_FIND_DUPLICATES, L"Find duplicates",
                           kGlyphCopy);
+        AddCompactCommand(menu, IDC_SORT_PHOTOS, L"Sort photos by date",
+                          kGlyphCalendar);
         AddCompactCommand(menu, IDC_COPY_PATH, L"Copy folder path", kGlyphPath);
     }
     Pidl open = GetPaneFolder(pane);
@@ -7057,6 +7074,8 @@ bool ShowFolderMenu(Pane* pane,
         ToggleFavorite(pane);
     } else if (command == IDC_FOLDER_SIZES) {
         ShowOpenFolderSizes();
+    } else if (command == IDC_SORT_PHOTOS) {
+        SortOpenFolderPhotos();
     } else if (command == IDC_FIND_DUPLICATES) {
         ShowFindDuplicates();
     } else if (!HandleTerminalCommand(command, folder) &&
@@ -7343,6 +7362,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     if (allPaths.size() == count) {
         AddDuplicatesMenu(menu, allPaths);
         AddSizesMenu(menu, allPaths);
+        AddPhotosMenu(menu, allPaths);
     }
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
@@ -7373,6 +7393,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         HandleLocksCommand(command, allPaths) ||
         HandleDuplicatesCommand(command, pane, allPaths) ||
         HandleSizesCommand(command, pane, allPaths) ||
+        HandlePhotosCommand(command, pane, allPaths) ||
         HandleTerminalCommand(command, firstPath)) {
         // Done
     } else if (command >= kClassicFirst && command <= kClassicLast) {
@@ -14349,6 +14370,1009 @@ bool HandleSizesCommand(UINT command,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Sorting photos by date (working out the dates is in photo_dates.h)
+//
+// Moves photos and videos into folders such as 2026\December. Shows what will
+// go where first, and nothing moves until the user says so.
+
+constexpr UINT kPhotosSort = 0x7A00;
+constexpr WCHAR kPhotosClass[] = L"DualPanePhotos";
+
+enum : int {
+    ID_PHOTOS_LAYOUT = 4401,
+    ID_PHOTOS_PLACE,
+    ID_PHOTOS_FILE_DATES,
+    ID_PHOTOS_MOVE,
+    ID_PHOTOS_CANCEL,
+};
+
+enum class DateSource { Taken, Name, File };
+
+struct PhotoFile {
+    std::wstring path;
+    photodates::Kind kind = photodates::Kind::Picture;
+    photodates::Date date;
+    DateSource source = DateSource::File;
+    bool include = true;
+};
+
+struct PhotosDialog {
+    HWND window = nullptr;
+    HWND list = nullptr;
+    HWND layoutButton = nullptr;
+    HWND placeButton = nullptr;
+    HWND fileDates = nullptr;
+    HWND move = nullptr;
+    HWND cancel = nullptr;
+    HFONT headingFont = nullptr;
+    RECT headingRect = {};
+    RECT hintRect = {};
+    RECT summaryRect = {};
+    std::wstring heading;
+    std::wstring hint;
+    std::wstring summary;
+    std::vector<PhotoFile> files;
+    std::wstring here;   // The folder the photos are in
+    std::wstring there;  // The other pane's, if that's another folder
+    bool toOtherPane = false;
+    bool useFileDates = true;
+    photodates::Layout layout = photodates::Layout::YearMonth;
+    int moving = 0;
+    bool apply = false;
+    bool done = false;
+    WCHAR text[1024] = {};
+};
+
+photodates::Date ToPhotoDate(const SYSTEMTIME& time) {
+    return {time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
+            time.wSecond};
+}
+
+// From universal time to the time on this PC.
+bool LocalPhotoDate(const SYSTEMTIME& utc, photodates::Date& date) {
+    SYSTEMTIME local;
+    if (!SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) {
+        return false;
+    }
+    date = ToPhotoDate(local);
+    return true;
+}
+
+bool LocalPhotoDate(const FILETIME& time, photodates::Date& date) {
+    SYSTEMTIME utc;
+    return FileTimeToSystemTime(&time, &utc) && LocalPhotoDate(utc, date);
+}
+
+int ThisYear() {
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    return now.wYear;
+}
+
+// The date Windows finds inside the file.
+bool WindowsPhotoDate(const std::wstring& path,
+                      photodates::Kind kind,
+                      photodates::Date& date) {
+    // PKEY_Photo_DateTaken and PKEY_Media_DateEncoded
+    static const PROPERTYKEY kTaken = {
+        {0x14B81DA1, 0x0135, 0x4D31, {0x96, 0xD9, 0x6C, 0xBF, 0xC9, 0x67, 0x1A, 0x99}},
+        36867};
+    static const PROPERTYKEY kEncoded = {
+        {0x2E4B640D, 0x5019, 0x46D8, {0x88, 0x81, 0x55, 0x41, 0x4C, 0xC5, 0xCA, 0xA0}},
+        100};
+    ComPtr<IPropertyStore> store;
+    if (FAILED(SHGetPropertyStoreFromParsingName(
+            path.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(store.Put())))) {
+        return false;
+    }
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    bool found = false;
+    if (SUCCEEDED(store->GetValue(
+            kind == photodates::Kind::Video ? kEncoded : kTaken, &value)) &&
+        value.vt == VT_FILETIME) {
+        // Some cameras leave the date empty, which reads as 1904 or 1970.
+        photodates::Date read;
+        found = LocalPhotoDate(value.filetime, read) && read.year >= 1990 &&
+                read.year <= ThisYear() + 1;
+        if (found) {
+            date = read;
+        }
+    }
+    PropVariantClear(&value);
+    return found;
+}
+
+bool ReadJpegDate(const std::wstring& path, photodates::Date& date) {
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::vector<uint8_t> data(256 * 1024);
+    DWORD read = 0;
+    BOOL ok = ReadFile(file, data.data(), static_cast<DWORD>(data.size()),
+                       &read, nullptr);
+    CloseHandle(file);
+    return ok && photodates::JpegDateTaken(data.data(), read, date);
+}
+
+// The date from inside the file if it has one, or else from its name, or else
+// the date the file was last changed.
+void ReadPhotoDate(PhotoFile& file) {
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(file.path.c_str(), GetFileExInfoStandard,
+                              &data)) {
+        file.path.clear();  // It's gone
+        return;
+    }
+    // Looking inside a file that's only online would download it.
+    bool inside = !(data.dwFileAttributes & filecheck::kOnlineOnlyAttributes);
+    std::wstring extension = LowerText(PathFindExtensionW(file.path.c_str()));
+    bool jpeg = extension == L".jpg" || extension == L".jpeg" ||
+                extension == L".jpe" || extension == L".jfif";
+    photodates::Date date;
+    auto taken = [&] {
+        return inside && (jpeg ? ReadJpegDate(file.path, date)
+                               : WindowsPhotoDate(file.path, file.kind, date));
+    };
+    auto named = [&] {
+        bool utc = false;
+        if (!photodates::NameDate(FileNameOf(file.path), ThisYear() + 1, date,
+                                  utc)) {
+            return false;
+        }
+        if (utc) {
+            SYSTEMTIME time = {};
+            time.wYear = static_cast<WORD>(date.year);
+            time.wMonth = static_cast<WORD>(date.month);
+            time.wDay = static_cast<WORD>(date.day);
+            time.wHour = static_cast<WORD>(date.hour);
+            time.wMinute = static_cast<WORD>(date.minute);
+            time.wSecond = static_cast<WORD>(date.second);
+            return LocalPhotoDate(time, date);
+        }
+        return true;
+    };
+    // A video's own date is when saving it ended, or when it was converted,
+    // so its name comes first.
+    if (file.kind == photodates::Kind::Video) {
+        if (named()) {
+            file.source = DateSource::Name;
+        } else if (taken()) {
+            file.source = DateSource::Taken;
+        } else {
+            LocalPhotoDate(data.ftLastWriteTime, date);
+        }
+    } else if (taken()) {
+        file.source = DateSource::Taken;
+    } else if (named()) {
+        file.source = DateSource::Name;
+    } else {
+        LocalPhotoDate(data.ftLastWriteTime, date);
+    }
+    file.date = date;
+}
+
+std::wstring PhotoMonthName(int month) {
+    WCHAR name[80] = {};
+    if (month < 1 || month > 12 ||
+        !GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT,
+                         LOCALE_SMONTHNAME1 + month - 1, name,
+                         ARRAYSIZE(name))) {
+        return photodates::Digits(month, 2);
+    }
+    return name;
+}
+
+std::wstring PhotoSubfolder(const PhotosDialog& dialog, const PhotoFile& file) {
+    return photodates::FolderFor(file.date, dialog.layout,
+                                 PhotoMonthName(file.date.month));
+}
+
+std::wstring JoinPath(const std::wstring& folder, const std::wstring& name) {
+    return folder + (!folder.empty() && folder.back() == L'\\' ? L"" : L"\\") +
+           name;
+}
+
+std::wstring PhotoTarget(const PhotosDialog& dialog, const PhotoFile& file) {
+    return JoinPath(dialog.toOtherPane ? dialog.there : dialog.here,
+                    PhotoSubfolder(dialog, file));
+}
+
+bool PhotoIsInPlace(const PhotosDialog& dialog, const PhotoFile& file) {
+    return _wcsicmp(FolderOf(file.path).c_str(),
+                    PhotoTarget(dialog, file).c_str()) == 0;
+}
+
+bool PhotoCanMove(const PhotosDialog& dialog, const PhotoFile& file) {
+    return (dialog.useFileDates || file.source != DateSource::File) &&
+           !PhotoIsInPlace(dialog, file);
+}
+
+std::wstring CountPhotos(const std::vector<const PhotoFile*>& files) {
+    size_t videos = std::count_if(files.begin(), files.end(), [](auto* file) {
+        return file->kind == photodates::Kind::Video;
+    });
+    if (videos == 0) {
+        return CountLarge(files.size(), L"photo", L"photos");
+    }
+    if (videos == files.size()) {
+        return CountLarge(files.size(), L"video", L"videos");
+    }
+    return CountLarge(files.size(), L"photo or video", L"photos and videos");
+}
+
+PCWSTR kPhotoLayoutNames[] = {
+    L"2026\\December",
+    L"2026\\12 December",
+    L"2026-12",
+    L"2026\\2026-12-17",
+    L"2026",
+};
+static_assert(ARRAYSIZE(kPhotoLayoutNames) ==
+              static_cast<size_t>(photodates::Layout::Count));
+
+void UpdatePhotos(PhotosDialog& dialog) {
+    std::vector<const PhotoFile*> moving;
+    std::set<std::wstring> folders;
+    size_t inPlace = 0;
+    size_t byFileDate = 0;
+    for (const PhotoFile& file : dialog.files) {
+        inPlace += PhotoIsInPlace(dialog, file);
+        byFileDate += file.source == DateSource::File;
+        if (file.include && PhotoCanMove(dialog, file)) {
+            moving.push_back(&file);
+            folders.insert(LowerText(PhotoSubfolder(dialog, file)));
+        }
+    }
+    dialog.moving = static_cast<int>(moving.size());
+    if (moving.empty()) {
+        dialog.heading = inPlace == dialog.files.size()
+                             ? L"These are already sorted"
+                             : L"Nothing is chosen to move";
+    } else {
+        dialog.heading = L"Move " + CountPhotos(moving) + L" into " +
+                         CountLarge(folders.size(), L"folder", L"folders");
+    }
+    dialog.hint = L"In " + (dialog.toOtherPane ? dialog.there : dialog.here);
+    if (byFileDate) {
+        dialog.summary =
+            CountLarge(byFileDate, L"file doesn't", L"files don't") +
+            L" say when " + (byFileDate == 1 ? L"it was" : L"they were") +
+            L" taken. " +
+            (dialog.useFileDates
+                 ? L"The date the file was last changed is used instead."
+                 : (byFileDate == 1 ? L"It stays where it is."
+                                    : L"They stay where they are."));
+    } else {
+        dialog.summary = L"Uncheck what should stay where it is.";
+    }
+    SetWindowTextW(dialog.layoutButton,
+                   (std::wstring(L"Folders: ") +
+                    kPhotoLayoutNames[static_cast<int>(dialog.layout)])
+                       .c_str());
+    SetWindowTextW(dialog.placeButton,
+                   dialog.toOtherPane ? L"In: other pane" : L"In: this folder");
+    SetPropW(dialog.fileDates, L"glyph",
+             reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(
+                 dialog.useFileDates ? kGlyphCheckboxChecked
+                                     : kGlyphCheckbox)));
+    EnableWindow(dialog.move, dialog.moving > 0);
+    for (HWND window : {dialog.window, dialog.list, dialog.layoutButton,
+                        dialog.placeButton, dialog.fileDates, dialog.move}) {
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
+void TogglePhoto(PhotosDialog& dialog, int index) {
+    if (index < 0 || index >= static_cast<int>(dialog.files.size()) ||
+        !PhotoCanMove(dialog, dialog.files[index])) {
+        return;
+    }
+    // Several selected: all like this one.
+    bool include = !dialog.files[index].include;
+    dialog.files[index].include = include;
+    if (ListView_GetItemState(dialog.list, index, LVIS_SELECTED)) {
+        for (int i = -1; (i = ListView_GetNextItem(dialog.list, i,
+                                                   LVNI_SELECTED)) >= 0;) {
+            dialog.files[i].include = include;
+        }
+    }
+    UpdatePhotos(dialog);
+}
+
+int ShowPhotosMenu(HMENU menu, HWND button, HWND owner) {
+    RECT rc;
+    GetWindowRect(button, &rc);
+    TPMPARAMS params = {sizeof(params), rc};
+    int command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        rc.left, rc.bottom, owner, &params);
+    DestroyMenu(menu);
+    return command;
+}
+
+void ChoosePhotoLayout(PhotosDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    PCWSTR notes[] = {L"Year, then month", L"Months in order",
+                      L"One folder per month", L"One folder per day",
+                      L"Year only"};
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kPhotoLayoutNames)); i++) {
+        AppendMenuItem(menu, 1 + i,
+                       (std::wstring(kPhotoLayoutNames[i]) + L"\t" + notes[i])
+                           .c_str(),
+                       i == static_cast<int>(dialog.layout), true);
+    }
+    if (int command = ShowPhotosMenu(menu, dialog.layoutButton, dialog.window)) {
+        dialog.layout = static_cast<photodates::Layout>(command - 1);
+        WriteIniInt(L"PhotoFolders", command - 1);
+        UpdatePhotos(dialog);
+    }
+}
+
+void ChoosePhotoPlace(PhotosDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuItem(menu, 1, (L"This folder\t" + ShortName(dialog.here, 60)).c_str(),
+                   !dialog.toOtherPane, true);
+    AppendMenuItem(menu, 2, (L"Other pane\t" + ShortName(dialog.there, 60)).c_str(),
+                   dialog.toOtherPane, true);
+    if (int command = ShowPhotosMenu(menu, dialog.placeButton, dialog.window)) {
+        dialog.toOtherPane = command == 2;
+        UpdatePhotos(dialog);
+    }
+}
+
+std::wstring PhotoDateText(const photodates::Date& date) {
+    SYSTEMTIME time = {};
+    time.wYear = static_cast<WORD>(date.year);
+    time.wMonth = static_cast<WORD>(date.month);
+    time.wDay = static_cast<WORD>(date.day);
+    WCHAR text[80] = {};
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &time, nullptr,
+                    text, ARRAYSIZE(text), nullptr);
+    return text;
+}
+
+LRESULT CALLBACK PhotosWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                               LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<PhotosDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                        DT_END_ELLIPSIS | DT_NOPREFIX;
+            SetTextColor(dc, g.colors.text);
+            HGDIOBJ oldFont = SelectObject(dc, dialog->headingFont);
+            DrawTextW(dc, dialog->heading.c_str(), -1, &dialog->headingRect,
+                      line);
+            SelectObject(dc, g.textFont);
+            DrawTextW(dc, dialog->summary.c_str(), -1, &dialog->summaryRect,
+                      line);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, dialog->hint.c_str(), -1, &dialog->hintRect,
+                      line | DT_PATH_ELLIPSIS);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_NOTIFY: {
+            auto* header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->hwndFrom != dialog->list) {
+                break;
+            }
+            int count = static_cast<int>(dialog->files.size());
+            if (header->code == LVN_GETDISPINFOW) {
+                auto* info = reinterpret_cast<NMLVDISPINFOW*>(lParam);
+                int index = info->item.iItem;
+                if (!(info->item.mask & LVIF_TEXT) || index < 0 ||
+                    index >= count) {
+                    return 0;
+                }
+                const PhotoFile& file = dialog->files[index];
+                bool canMove = PhotoCanMove(*dialog, file);
+                std::wstring text;
+                switch (info->item.iSubItem) {
+                    case 0:  // For screen readers; drawn as a check box
+                        text = canMove && file.include ? L"Checked"
+                                                       : L"Not checked";
+                        break;
+                    case 1:
+                        text = FileNameOf(file.path);
+                        break;
+                    case 2:
+                        text = PhotoDateText(file.date);
+                        break;
+                    case 3:
+                        text = file.source == DateSource::Taken ? L"Date taken"
+                               : file.source == DateSource::Name
+                                   ? L"File name"
+                                   : L"File date";
+                        break;
+                    case 4:
+                        text = PhotoIsInPlace(*dialog, file) ? L"Already there"
+                               : canMove && file.include
+                                   ? PhotoSubfolder(*dialog, file)
+                                   : L"Stays";
+                        break;
+                }
+                lstrcpynW(dialog->text, text.c_str(), ARRAYSIZE(dialog->text));
+                info->item.pszText = dialog->text;
+                return 0;
+            }
+            if (header->code == NM_CLICK || header->code == NM_DBLCLK) {
+                auto* click = reinterpret_cast<NMITEMACTIVATE*>(lParam);
+                if (click->iSubItem == 0) {  // Quick clicks count too
+                    TogglePhoto(*dialog, click->iItem);
+                } else if (header->code == NM_DBLCLK && click->iItem >= 0 &&
+                           click->iItem < count) {
+                    ShellExecuteW(hWnd, nullptr,
+                                  dialog->files[click->iItem].path.c_str(),
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                return 0;
+            }
+            if (header->code == LVN_KEYDOWN) {
+                if (reinterpret_cast<NMLVKEYDOWN*>(lParam)->wVKey == VK_SPACE) {
+                    TogglePhoto(*dialog, ListView_GetNextItem(dialog->list, -1,
+                                                              LVNI_FOCUSED));
+                }
+                return 0;
+            }
+            if (header->code == NM_CUSTOMDRAW) {
+                auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                int index = static_cast<int>(draw->nmcd.dwItemSpec);
+                switch (draw->nmcd.dwDrawStage) {
+                    case CDDS_PREPAINT:
+                        return CDRF_NOTIFYITEMDRAW;
+                    case CDDS_ITEMPREPAINT:
+                        return CDRF_NOTIFYSUBITEMDRAW;
+                    case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+                        if (index < 0 || index >= count) {
+                            return CDRF_DODEFAULT;
+                        }
+                        const PhotoFile& file = dialog->files[index];
+                        bool canMove = PhotoCanMove(*dialog, file);
+                        bool moves = canMove && file.include;
+                        if (draw->iSubItem == 0) {
+                            RECT box = {};
+                            ListView_GetSubItemRect(dialog->list, index, 0,
+                                                    LVIR_LABEL, &box);
+                            box.left = 0;
+                            FillRect(draw->nmcd.hdc, &box, g.editBrush);
+                            if (canMove) {
+                                DrawGlyph(draw->nmcd.hdc,
+                                          moves ? kGlyphCheckboxChecked
+                                                : kGlyphCheckbox,
+                                          g.iconFont, box,
+                                          moves ? g.colors.accent
+                                                : g.colors.subtle);
+                            }
+                            return CDRF_SKIPDEFAULT;
+                        }
+                        bool guess = draw->iSubItem == 3 &&
+                                     file.source == DateSource::File;
+                        draw->clrText = moves && !guess ? g.colors.text
+                                                        : g.colors.subtle;
+                        return CDRF_NEWFONT;
+                    }
+                }
+            }
+            break;
+        }
+        case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                switch (LOWORD(wParam)) {
+                    case ID_PHOTOS_LAYOUT:
+                        ChoosePhotoLayout(*dialog);
+                        break;
+                    case ID_PHOTOS_PLACE:
+                        ChoosePhotoPlace(*dialog);
+                        break;
+                    case ID_PHOTOS_FILE_DATES:
+                        dialog->useFileDates = !dialog->useFileDates;
+                        WriteIniInt(L"PhotoFileDates", dialog->useFileDates);
+                        UpdatePhotos(*dialog);
+                        break;
+                    case ID_PHOTOS_MOVE:
+                        if (dialog->moving > 0) {
+                            dialog->apply = true;
+                            dialog->done = true;
+                        }
+                        break;
+                    case ID_PHOTOS_CANCEL:
+                        dialog->done = true;
+                        break;
+                }
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows what will go where. Returns true to go ahead.
+bool ShowPhotosWindow(PhotosDialog& dialog) {
+    LOGFONTW headingFont = {};
+    GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
+    headingFont.lfHeight = headingFont.lfHeight * 4 / 3;
+    headingFont.lfWeight = FW_SEMIBOLD;
+    dialog.headingFont = CreateFontIndirectW(&headingFont);
+
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int margin = S(24);
+    int buttonHeight = S(34);
+    int width = std::max(S(760), std::min(S(920), static_cast<int>(
+                                                      owner.right - owner.left) -
+                                                      S(80)));
+    int inner = width - 2 * margin;
+    int y = margin;
+    dialog.headingRect = {margin, y, width - margin, y + S(32)};
+    y += S(34);
+    dialog.hintRect = {margin, y, width - margin, y + S(24)};
+    y += S(34);
+    int optionsTop = y;
+    y += buttonHeight + S(10);
+    int listTop = y;
+    int listHeight = std::max(
+        S(220),
+        std::min(S(460), static_cast<int>(owner.bottom - owner.top) - S(340)));
+    y += listHeight + S(10);
+    dialog.summaryRect = {margin, y, width - margin, y + S(24)};
+    y += S(36);
+    int buttonsTop = y;
+    y += buttonHeight + margin;
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kPhotosClass,
+        L"Sort photos by date",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x,
+        std::max(static_cast<int>(owner.top), top), frameWidth, frameHeight,
+        g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.headingFont);
+        return false;
+    }
+    StyleDialogWindow(dialog.window, false);
+
+    dialog.layoutButton =
+        CreateButton(dialog.window, ID_PHOTOS_LAYOUT, kGlyphFolder,
+                     L"Folders: 2026\\2026-12-17", nullptr);
+    dialog.placeButton = CreateButton(dialog.window, ID_PHOTOS_PLACE,
+                                      kGlyphOpenPane, L"In: this folder",
+                                      nullptr);
+    dialog.fileDates =
+        CreateButton(dialog.window, ID_PHOTOS_FILE_DATES, kGlyphCheckbox,
+                     L"Use file dates if there's no other", nullptr);
+    int at = margin;
+    HWND after = nullptr;
+    for (HWND button :
+         {dialog.layoutButton, dialog.placeButton, dialog.fileDates}) {
+        int buttonWidth = LabelButtonWidth(button) + S(8);
+        SetWindowPos(button, after, at, optionsTop, buttonWidth, buttonHeight,
+                     SWP_NOACTIVATE | (after ? 0 : SWP_NOZORDER));
+        at += buttonWidth + S(8);
+        after = button;
+    }
+    EnableWindow(dialog.placeButton, !dialog.there.empty());
+
+    dialog.list = CreateWindowExW(
+        0, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA |
+            LVS_NOSORTHEADER | LVS_SHOWSELALWAYS,
+        margin, listTop, inner, listHeight, dialog.window, nullptr, g.instance,
+        nullptr);
+    ListView_SetExtendedListViewStyle(
+        dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(dialog.list, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
+                 FALSE);
+    StyleList(dialog.list);
+    // An empty picture this tall makes the rows taller.
+    HIMAGELIST spacer = ImageList_Create(1, S(26), ILC_COLOR32, 1, 1);
+    ListView_SetImageList(dialog.list, spacer, LVSIL_SMALL);
+    PCWSTR columnNames[] = {L"", L"Name", L"Date", L"From", L"Goes to"};
+    int columnWidths[] = {S(40), 0, S(100), S(100), S(190)};
+    columnWidths[1] = inner - S(24) - S(40) - S(100) - S(100) - S(190);
+    for (int i = 0; i < 5; i++) {
+        LVCOLUMNW column = {};
+        column.mask = LVCF_TEXT | LVCF_WIDTH;
+        column.pszText = const_cast<PWSTR>(columnNames[i]);
+        column.cx = columnWidths[i];
+        ListView_InsertColumn(dialog.list, i, &column);
+    }
+    SetWindowPos(dialog.list, dialog.fileDates, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    dialog.move = CreateButton(dialog.window, ID_PHOTOS_MOVE, kGlyphMove,
+                               L"Move them", nullptr);
+    dialog.cancel = CreateButton(dialog.window, ID_PHOTOS_CANCEL, kGlyphClose,
+                                 L"Cancel", nullptr);
+    int moveWidth = std::max(LabelButtonWidth(dialog.move), S(120));
+    int cancelWidth = std::max(LabelButtonWidth(dialog.cancel), S(90));
+    int right = width - margin;
+    SetWindowPos(dialog.move, dialog.list,
+                 right - cancelWidth - S(8) - moveWidth, buttonsTop, moveWidth,
+                 buttonHeight, SWP_NOACTIVATE);
+    SetWindowPos(dialog.cancel, dialog.move, right - cancelWidth, buttonsTop,
+                 cancelWidth, buttonHeight, SWP_NOACTIVATE);
+    for (HWND button : {dialog.layoutButton, dialog.placeButton,
+                        dialog.fileDates, dialog.move, dialog.cancel}) {
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+    }
+    ListView_SetItemCountEx(dialog.list, static_cast<int>(dialog.files.size()),
+                            0);
+    UpdatePhotos(dialog);
+
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    SetFocus(dialog.list);
+
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            GetParent(msg.hwnd) == dialog.window && msg.hwnd != dialog.list) {
+            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == L'A' &&
+            msg.hwnd == dialog.list && IsKeyDown(VK_CONTROL)) {
+            ListView_SetItemState(dialog.list, -1, LVIS_SELECTED,
+                                  LVIS_SELECTED);
+            continue;
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.headingFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return false;
+    }
+    return dialog.apply;
+}
+
+// The folders the last sort made. Undo puts the photos back but leaves these,
+// so DualPane removes them once a photo is back and they're empty.
+struct SortedPhotos {
+    std::vector<std::wstring> folders;  // Outer folders first
+    std::vector<std::wstring> photos;   // Where some were before
+    ULONGLONG checkedAt = 0;
+} g_sortedPhotos;
+
+// Only ever removes empty folders: RemoveDirectory refuses others.
+void RemoveEmptyFolders(std::vector<std::wstring>& folders) {
+    for (size_t i = folders.size(); i-- > 0;) {
+        if (RemoveDirectoryW(folders[i].c_str())) {
+            SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, folders[i].c_str(),
+                           nullptr);
+            folders.erase(folders.begin() + i);
+        } else if (GetLastError() == ERROR_FILE_NOT_FOUND ||
+                   GetLastError() == ERROR_PATH_NOT_FOUND) {
+            folders.erase(folders.begin() + i);
+        }
+    }
+}
+
+// Runs with the status timer.
+void TidyAfterUndo() {
+    SortedPhotos& sorted = g_sortedPhotos;
+    ULONGLONG now = GetTickCount64();
+    if (sorted.folders.empty() || now - sorted.checkedAt < 1000) {
+        return;
+    }
+    sorted.checkedAt = now;
+    if (std::any_of(sorted.photos.begin(), sorted.photos.end(),
+                    [](const std::wstring& path) {
+                        return GetFileAttributesW(path.c_str()) !=
+                               INVALID_FILE_ATTRIBUTES;
+                    })) {
+        RemoveEmptyFolders(sorted.folders);
+    }
+}
+
+// Makes a folder and those above it, and remembers which ones are new.
+bool MakeFolders(const std::wstring& path, std::vector<std::wstring>& made) {
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        return attributes & FILE_ATTRIBUTE_DIRECTORY;
+    }
+    std::wstring above = FolderOf(path);
+    if (above.empty() || above.size() >= path.size() ||
+        !MakeFolders(above, made)) {
+        return false;
+    }
+    if (!CreateDirectoryW(path.c_str(), nullptr)) {
+        return GetLastError() == ERROR_ALREADY_EXISTS && IsFolderPath(path);
+    }
+    made.push_back(path);
+    SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, path.c_str(), nullptr);
+    return true;
+}
+
+void MovePhotos(Pane* pane, const PhotosDialog& dialog) {
+    PreviewPause pause;  // It can't move a previewed file
+    std::vector<const PhotoFile*> moving;
+    std::vector<std::wstring> paths;
+    for (const PhotoFile& file : dialog.files) {
+        if (file.include && PhotoCanMove(dialog, file)) {
+            moving.push_back(&file);
+            paths.push_back(file.path);
+        }
+    }
+    std::set<std::wstring> inUse;
+    if (moving.empty() || !FreeForMove(paths, inUse)) {
+        return;
+    }
+
+    // The folders are made first, not by the move: Windows' Undo would throw
+    // away folders that were part of it, with the photos still inside.
+    std::vector<std::wstring> made;
+    std::map<std::wstring, ComPtr<IShellItem>> folders;
+    for (const PhotoFile* file : moving) {
+        std::wstring target = PhotoTarget(dialog, *file);
+        ComPtr<IShellItem>& folder = folders[LowerText(target)];
+        if (folder || inUse.count(file->path)) {
+            continue;
+        }
+        if (!MakeFolders(target, made) ||
+            FAILED(SHCreateItemFromParsingName(target.c_str(), nullptr,
+                                               IID_PPV_ARGS(folder.Put())))) {
+            RemoveEmptyFolders(made);
+            ShowMessage(L"Couldn't make the folders",
+                        L"Windows didn't let DualPane make \"" +
+                            ShortName(target, 70) +
+                            L"\". Nothing was moved.",
+                        {{kGlyphClose, L"Close"}});
+            return;
+        }
+    }
+
+    ComPtr<IFileOperation> operation;
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(operation.Put())))) {
+        RemoveEmptyFolders(made);
+        return;
+    }
+    operation->SetOwnerWindow(g.main);
+    operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR |
+                                 kFofxAddUndoRecord);
+    // Photos with a name that's taken get a number.
+    std::map<std::wstring, std::set<std::wstring>> taken;
+    std::vector<std::wstring> before;
+    int queued = 0;
+    for (const PhotoFile* file : moving) {
+        if (inUse.count(file->path)) {
+            continue;
+        }
+        std::wstring target = PhotoTarget(dialog, *file);
+        std::wstring name = FileNameOf(file->path);
+        std::set<std::wstring>& names = taken[LowerText(target)];
+        std::wstring newName;
+        if (names.count(LowerText(name)) ||
+            GetFileAttributesW(JoinPath(target, name).c_str()) !=
+                INVALID_FILE_ATTRIBUTES) {
+            newName = NumberedName(target, name, false, names);
+        } else {
+            names.insert(LowerText(name));
+        }
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(SHCreateItemFromParsingName(file->path.c_str(), nullptr,
+                                                  IID_PPV_ARGS(item.Put()))) &&
+            SUCCEEDED(operation->MoveItem(
+                item.Get(), folders[LowerText(target)].Get(),
+                newName.empty() ? nullptr : newName.c_str(), nullptr))) {
+            queued++;
+            if (before.size() < 20) {
+                before.push_back(file->path);
+            }
+        }
+    }
+    if (queued > 0) {
+        operation->PerformOperations();
+    }
+    // If it was stopped halfway, folders can be empty.
+    RemoveEmptyFolders(made);
+    // Only photos that moved can show that Undo put them back.
+    std::erase_if(before, [](const std::wstring& path) {
+        return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    });
+    g_sortedPhotos = {std::move(made), std::move(before), GetTickCount64()};
+    std::erase_if(paths, [&](const std::wstring& path) {
+        return inUse.count(path) != 0;
+    });
+    OfferWhatsUsing(paths, nullptr);
+    FocusView(pane);
+}
+
+// Sorts these files, or with none, the photos in the folder.
+void SortPhotos(Pane* pane,
+                const std::vector<std::wstring>& files,
+                const std::wstring& folder) {
+    struct State {
+        std::vector<PhotoFile> files;
+    };
+    auto state = std::make_shared<State>();
+    auto add = [&](const std::wstring& path) {
+        PhotoFile file;
+        file.kind = photodates::KindOf(
+            LowerText(PathFindExtensionW(path.c_str())));
+        if (file.kind != photodates::Kind::Other) {
+            file.path = path;
+            state->files.push_back(std::move(file));
+        }
+    };
+    if (!files.empty()) {
+        for (const std::wstring& path : files) {
+            add(path);
+        }
+    } else if (!folder.empty()) {
+        WIN32_FIND_DATAW data;
+        HANDLE find = FindFirstFileExW(JoinPath(folder, L"*").c_str(),
+                                       FindExInfoBasic, &data,
+                                       FindExSearchNameMatch, nullptr,
+                                       FIND_FIRST_EX_LARGE_FETCH);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(data.dwFileAttributes &
+                      (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN |
+                       FILE_ATTRIBUTE_SYSTEM))) {
+                    add(JoinPath(folder, data.cFileName));
+                }
+            } while (FindNextFileW(find, &data));
+            FindClose(find);
+        }
+    }
+    if (folder.empty() || state->files.empty()) {
+        ShowMessage(L"No photos or videos here",
+                    L"DualPane sorts the photos and videos that are in the "
+                    L"open folder itself, not in the folders inside it.",
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+    bool finished = RunFileTask(
+        L"Looking at the photos", state->files.size(),
+        [state](FileTask& task) {
+            HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            for (PhotoFile& file : state->files) {
+                if (task.cancel) {
+                    break;
+                }
+                ReadPhotoDate(file);
+                task.Add(1);
+            }
+            if (SUCCEEDED(com)) {
+                CoUninitialize();
+            }
+        },
+        L"Reading when they were taken...");
+    if (!finished) {
+        return;
+    }
+    PhotosDialog dialog;
+    dialog.files = std::move(state->files);
+    std::erase_if(dialog.files,
+                  [](const PhotoFile& file) { return file.path.empty(); });
+    if (dialog.files.empty()) {
+        return;
+    }
+    std::stable_sort(dialog.files.begin(), dialog.files.end(),
+                     [](const PhotoFile& a, const PhotoFile& b) {
+                         auto key = [](const photodates::Date& d) {
+                             return std::make_tuple(d.year, d.month, d.day,
+                                                    d.hour, d.minute, d.second);
+                         };
+                         return key(a.date) > key(b.date);
+                     });
+    dialog.here = folder;
+    dialog.there = TerminalFolder(g.panes[1 - pane->index]);
+    if (_wcsicmp(dialog.there.c_str(), folder.c_str()) == 0) {
+        dialog.there.clear();
+    }
+    dialog.useFileDates = ReadIniInt(L"PhotoFileDates", 1) != 0;
+    int layout = ReadIniInt(L"PhotoFolders", 0);
+    if (layout > 0 && layout < static_cast<int>(photodates::Layout::Count)) {
+        dialog.layout = static_cast<photodates::Layout>(layout);
+    }
+    if (ShowPhotosWindow(dialog)) {
+        MovePhotos(pane, dialog);
+    } else {
+        FocusView(pane);
+    }
+}
+
+// From the ... menu, or the menu for an empty spot.
+void SortOpenFolderPhotos() {
+    Pane* pane = ActivePane();
+    SortPhotos(pane, {}, TerminalFolder(pane));
+}
+
+void AddPhotosMenu(HMENU menu, const std::vector<std::wstring>& paths) {
+    if (paths.size() == 1 && IsFolderPath(paths[0])) {
+        AddCompactCommand(menu, kPhotosSort, L"Sort photos in it by date",
+                          kGlyphCalendar);
+        return;
+    }
+    size_t photos = 0;
+    for (const std::wstring& path : paths) {
+        if (photodates::KindOf(LowerText(PathFindExtensionW(path.c_str()))) !=
+            photodates::Kind::Other) {
+            photos++;
+        }
+    }
+    if (photos >= 2) {
+        AddCompactCommand(menu, kPhotosSort, L"Sort photos by date",
+                          kGlyphCalendar);
+    }
+}
+
+bool HandlePhotosCommand(UINT command,
+                         Pane* pane,
+                         const std::vector<std::wstring>& paths) {
+    if (command != kPhotosSort || paths.empty()) {
+        return false;
+    }
+    if (paths.size() == 1 && IsFolderPath(paths[0])) {
+        SortPhotos(pane, {}, paths[0]);
+        return true;
+    }
+    std::vector<std::wstring> files = paths;
+    std::erase_if(files, IsFolderPath);
+    std::wstring folder = TerminalFolder(pane);
+    SortPhotos(pane, files,
+               folder.empty() && !files.empty() ? FolderOf(files[0]) : folder);
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Layout
 
 void LayoutPane(Pane* pane) {
@@ -15445,6 +16469,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
 
         case WM_TIMER:
             if (wParam == kStatusTimer) {
+                TidyAfterUndo();
                 CheckInbox();
                 for (Pane* pane : g.panes) {
                     if (pane) {
@@ -15888,6 +16913,15 @@ bool RegisterClasses() {
     sizes.hCursor = LoadCursor(nullptr, IDC_ARROW);
     sizes.lpszClassName = kSizesClass;
     if (!RegisterClassExW(&sizes)) {
+        return false;
+    }
+
+    WNDCLASSEXW photos = {sizeof(photos)};
+    photos.lpfnWndProc = PhotosWndProc;
+    photos.hInstance = g.instance;
+    photos.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    photos.lpszClassName = kPhotosClass;
+    if (!RegisterClassExW(&photos)) {
         return false;
     }
 
