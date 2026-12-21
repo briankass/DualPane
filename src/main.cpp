@@ -341,6 +341,11 @@ struct Pane {
     bool expectSearchResults = false;
     bool inSearchResults = false;
     Pidl searchOrigin;
+    struct ShownSearch {
+        Pidl results;
+        Pidl origin;
+    };
+    std::vector<ShownSearch> shownSearches;  // To know them after Back
 
     // Preview column
     RECT previewRect = {};
@@ -988,12 +993,39 @@ void ResetPathText(Pane* pane) {
                    PidlName(folder.Get(), SIGDN_DESKTOPABSOLUTEEDITING).c_str());
 }
 
-void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+Pidl ClonePidl(PCIDLIST_ABSOLUTE pidl);
+
+// Works out whether the pane now shows search results, and for which folder:
+// a new search, or an earlier one after Back or Forward.
+void NoteSearchResults(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     pane->inSearchResults = pane->expectSearchResults;
     pane->expectSearchResults = false;
-    if (!pane->inSearchResults) {
+    auto& shown = pane->shownSearches;
+    auto known = shown.end();
+    if (!shown.empty() && PidlName(pidl, SIGDN_FILESYSPATH).empty()) {
+        known = std::find_if(shown.begin(), shown.end(), [&](const auto& entry) {
+            return ILIsEqual(entry.results.Get(), pidl);
+        });
+    }
+    if (pane->inSearchResults && pane->searchOrigin) {
+        if (known != shown.end()) {
+            shown.erase(known);
+        }
+        constexpr size_t kMaxShownSearches = 50;
+        if (shown.size() >= kMaxShownSearches) {
+            shown.erase(shown.begin());
+        }
+        shown.push_back({ClonePidl(pidl), ClonePidl(pane->searchOrigin.Get())});
+    } else if (known != shown.end()) {
+        pane->inSearchResults = true;
+        pane->searchOrigin = ClonePidl(known->origin.Get());
+    } else if (!pane->inSearchResults) {
         pane->searchOrigin = Pidl();
     }
+}
+
+void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+    NoteSearchResults(pane, pidl);
 
     SetWindowTextW(pane->path,
                    PidlName(pidl, SIGDN_DESKTOPABSOLUTEEDITING).c_str());
@@ -2453,6 +2485,18 @@ std::wstring UrlEncode(const std::wstring& text) {
     return result;
 }
 
+void ShowSearchResults(Pane* pane,
+                       PCIDLIST_ABSOLUTE where,
+                       const std::wstring& query,
+                       const std::wstring& title);
+
+// The folder the pane shows, or the one it was searching.
+Pidl SearchOrigin(Pane* pane) {
+    return pane->inSearchResults && pane->searchOrigin
+               ? ClonePidl(pane->searchOrigin.Get())
+               : GetPaneFolder(pane);
+}
+
 // Searches the folder and its subfolders with Windows Search; the results
 // show in the pane like a folder.
 void SearchSubfolders(Pane* pane) {
@@ -2460,37 +2504,14 @@ void SearchSubfolders(Pane* pane) {
     if (query.empty()) {
         return;
     }
-
-    Pidl origin = (pane->inSearchResults && pane->searchOrigin)
-                      ? ClonePidl(pane->searchOrigin.Get())
-                      : GetPaneFolder(pane);
+    Pidl origin = SearchOrigin(pane);
     if (!origin) {
         MessageBeep(MB_ICONWARNING);
         return;
     }
-    std::wstring location = PidlName(origin.Get(), SIGDN_DESKTOPABSOLUTEPARSING);
-    std::wstring name = PidlName(origin.Get(), SIGDN_NORMALDISPLAY);
-    std::wstring url = L"search-ms:displayname=" +
-                       UrlEncode(L"Search results in " + name) +
-                       L"&query=" + UrlEncode(query) +
-                       L"&crumb=location:" + UrlEncode(location);
-
-    Pidl results;
-    if (FAILED(SHParseDisplayName(url.c_str(), nullptr, results.Put(), 0,
-                                  nullptr))) {
-        MessageBeep(MB_ICONWARNING);
-        return;
-    }
-
-    KillTimer(pane->hwnd, kFilterTimer);
-    if (pane->filter && pane->filterActive) {
-        pane->filter->SetText(L"");
-        pane->filterActive = false;
-    }
-    pane->searchOrigin = std::move(origin);
-    pane->expectSearchResults = true;
-    Navigate(pane, results.Get());
-    FocusView(pane);
+    ShowSearchResults(pane, origin.Get(), query,
+                      query + L" - Search results in " +
+                          PidlName(origin.Get(), SIGDN_NORMALDISPLAY));
 }
 
 // Esc in the search box: clear it, and leave search results.
@@ -8443,32 +8464,14 @@ bool ForgetSelectedSuggestion(Pane* pane) {
 // which Windows indexes, so results come quickly.
 void SearchEverywhere(Pane* pane) {
     std::wstring query = Trimmed(GetWindowString(pane->search));
-    std::wstring profile = KnownFolderPath(FOLDERID_Profile);
-    if (query.empty() || profile.empty()) {
+    Pidl profile;
+    if (query.empty() ||
+        FAILED(SHGetKnownFolderIDList(FOLDERID_Profile, 0, nullptr,
+                                      profile.Put()))) {
         return;
     }
-    Pidl origin = (pane->inSearchResults && pane->searchOrigin)
-                      ? ClonePidl(pane->searchOrigin.Get())
-                      : GetPaneFolder(pane);
-    std::wstring url = L"search-ms:displayname=" +
-                       UrlEncode(L"Search results in your files") +
-                       L"&query=" + UrlEncode(query) +
-                       L"&crumb=location:" + UrlEncode(profile);
-    Pidl results;
-    if (FAILED(SHParseDisplayName(url.c_str(), nullptr, results.Put(), 0,
-                                  nullptr))) {
-        MessageBeep(MB_ICONWARNING);
-        return;
-    }
-    KillTimer(pane->hwnd, kFilterTimer);
-    if (pane->filter && pane->filterActive) {
-        pane->filter->SetText(L"");
-        pane->filterActive = false;
-    }
-    pane->searchOrigin = std::move(origin);
-    pane->expectSearchResults = true;
-    Navigate(pane, results.Get());
-    FocusView(pane);
+    ShowSearchResults(pane, profile.Get(), query,
+                      query + L" - Search results in your files");
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -8506,6 +8509,37 @@ struct IConditionFactoryLocal : public IUnknown {
                                               const SYSTEMTIME* now,
                                               ICondition** result) = 0;
 };
+// Neither are the interfaces that read what's typed in a search box.
+struct IQuerySolutionLocal : public IConditionFactoryLocal {
+    virtual HRESULT STDMETHODCALLTYPE GetQuery(ICondition** query,
+                                               IUnknown** mainType) = 0;
+    // More methods follow, which DualPane doesn't use.
+};
+struct IQueryParserLocal : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Parse(LPCWSTR text,
+                                            IEnumUnknown* customProperties,
+                                            IQuerySolutionLocal** result) = 0;
+    // More methods follow, which DualPane doesn't use.
+};
+struct IQueryParserManagerLocal : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateLoadedParser(LPCWSTR catalog,
+                                                         LANGID language,
+                                                         REFIID riid,
+                                                         void** parser) = 0;
+    virtual HRESULT STDMETHODCALLTYPE InitializeOptions(
+        BOOL naturalLanguage,
+        BOOL autoWildcard,
+        IQueryParserLocal* parser) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetOption(int option,
+                                                const PROPVARIANT* value) = 0;
+};
+const IID kIIDQueryParser = {
+    0x2EBDEE67, 0x3505, 0x43F8, {0x99, 0x46, 0xEA, 0x44, 0xAB, 0xC8, 0xE5, 0xB0}};
+const IID kIIDQueryParserManager = {
+    0xA879E3C4, 0xAF77, 0x44FB, {0x8F, 0x37, 0xEB, 0xD1, 0x48, 0x7C, 0xF9, 0x20}};
+const CLSID kCLSIDQueryParserManager = {
+    0x5088B39A, 0x29B4, 0x4D9D, {0x82, 0x45, 0x4E, 0xE2, 0x89, 0x22, 0x2F, 0x66}};
+
 const IID kIIDConditionFactory = {
     0xA5EFE073, 0xB16F, 0x474F, {0x9F, 0x3E, 0x9F, 0x8B, 0x49, 0x7A, 0x3E, 0x08}};
 const CLSID kCLSIDConditionFactory = {
@@ -8704,6 +8738,122 @@ void ApplyRecentSort(Pane* pane) {
         SORTCOLUMN sort = {kKeyDateModified, SORT_DESCENDING};
         folderView->SetSortColumns(&sort, 1);
     }
+}
+
+// Turns what was typed in a search box into a search condition, the way File
+// Explorer does: words, and things like "size:>10MB" or "date:today".
+bool ParseSearch(const std::wstring& query, ComPtr<ICondition>& result) {
+    ComPtr<IQueryParserManagerLocal> manager;
+    ComPtr<IQueryParserLocal> parser;
+    ComPtr<IQuerySolutionLocal> solution;
+    ComPtr<ICondition> condition;
+    if (SUCCEEDED(CoCreateInstance(kCLSIDQueryParserManager, nullptr,
+                                   CLSCTX_INPROC_SERVER, kIIDQueryParserManager,
+                                   reinterpret_cast<void**>(manager.Put()))) &&
+        SUCCEEDED(manager->CreateLoadedParser(
+            L"SystemIndex", GetUserDefaultUILanguage(), kIIDQueryParser,
+            reinterpret_cast<void**>(parser.Put()))) &&
+        SUCCEEDED(manager->InitializeOptions(FALSE, TRUE, parser.Get())) &&
+        SUCCEEDED(parser->Parse(query.c_str(), nullptr, solution.Put())) &&
+        solution && SUCCEEDED(solution->GetQuery(condition.Put(), nullptr)) &&
+        condition) {
+        // Works out dates such as "today".
+        constexpr int kDontSplitWords = 0x10;
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        if (SUCCEEDED(solution->Resolve(condition.Get(), kDontSplitWords, &now,
+                                        result.Put())) &&
+            result) {
+            return true;
+        }
+    }
+    // Look for the text in the names.
+    ComPtr<IConditionFactoryLocal> factory;
+    if (FAILED(CoCreateInstance(kCLSIDConditionFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, kIIDConditionFactory,
+                                reinterpret_cast<void**>(factory.Put())))) {
+        return false;
+    }
+    PROPVARIANT text;
+    if (FAILED(InitPropVariantFromString(query.c_str(), &text))) {
+        return false;
+    }
+    HRESULT hr = factory->MakeLeaf(L"System.FileName", COP_VALUE_CONTAINS,
+                                   nullptr, &text, nullptr, nullptr, nullptr,
+                                   FALSE, result.Put());
+    PropVariantClear(&text);
+    return SUCCEEDED(hr) && result;
+}
+
+// Makes the list of search results as a folder that the pane can show.
+bool MakeSearchResults(PCIDLIST_ABSOLUTE where,
+                       const std::wstring& query,
+                       const std::wstring& title,
+                       Pidl& results) {
+    ComPtr<IShellItem> folder;
+    ComPtr<IShellItemArray> scope;
+    ComPtr<ICondition> condition;
+    ComPtr<ISearchFolderItemFactory> search;
+    if (SUCCEEDED(SHCreateItemFromIDList(where, IID_PPV_ARGS(folder.Put()))) &&
+        SUCCEEDED(SHCreateShellItemArrayFromShellItem(
+            folder.Get(), IID_PPV_ARGS(scope.Put()))) &&
+        ParseSearch(query, condition) &&
+        SUCCEEDED(CoCreateInstance(CLSID_SearchFolderItemFactory, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(search.Put())))) {
+        search->SetDisplayName(title.c_str());
+        search->SetFolderLogicalViewMode(FLVM_DETAILS);
+        PROPERTYKEY columns[] = {kKeyItemName, kKeyFolderPath, kKeyDateModified,
+                                 kKeySize};
+        search->SetVisibleColumns(ARRAYSIZE(columns), columns);
+        if (SUCCEEDED(search->SetScope(scope.Get())) &&
+            SUCCEEDED(search->SetCondition(condition.Get())) &&
+            SUCCEEDED(search->GetIDList(results.Put())) &&
+            IsBrowsableFolder(results.Get())) {
+            return true;
+        }
+    }
+    // The same as a Windows Search link. Not every PC sees it as a folder.
+    std::wstring url =
+        L"search-ms:displayname=" + UrlEncode(title) + L"&query=" +
+        UrlEncode(query) + L"&crumb=location:" +
+        UrlEncode(PidlName(where, SIGDN_DESKTOPABSOLUTEPARSING));
+    Pidl link;
+    if (SUCCEEDED(SHParseDisplayName(url.c_str(), nullptr, link.Put(), 0,
+                                     nullptr)) &&
+        IsBrowsableFolder(link.Get())) {
+        results = std::move(link);
+        return true;
+    }
+    return false;
+}
+
+// Searches a folder and its subfolders and shows the results in the pane.
+// Back, or Esc, returns to the folder. The title has to say what was searched
+// for: Windows takes results with the same title for the same folder, and
+// would keep showing the earlier ones.
+void ShowSearchResults(Pane* pane,
+                       PCIDLIST_ABSOLUTE where,
+                       const std::wstring& query,
+                       const std::wstring& title) {
+    Pidl results;
+    if (!MakeSearchResults(where, query, title, results)) {
+        ShowMessage(L"Couldn't search",
+                    L"Windows didn't make the list of results. Windows Search "
+                    L"may be turned off on this PC. Typing in the search box "
+                    L"still filters the open folder.",
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+    KillTimer(pane->hwnd, kFilterTimer);
+    if (pane->filter && pane->filterActive) {
+        pane->filter->SetText(L"");
+        pane->filterActive = false;
+    }
+    pane->searchOrigin = SearchOrigin(pane);
+    pane->expectSearchResults = true;
+    Navigate(pane, results.Get());
+    FocusView(pane);
 }
 
 // Shows recent files in a pane. Back, or Esc, returns to the folder.
