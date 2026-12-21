@@ -1,11 +1,13 @@
 # Checks the parts of DualPane that need a real Windows PC: finding and
-# closing the programs that have a file open.
+# closing the programs that have a file open, and finding duplicate files.
 name: Test
 
 on:
   workflow_dispatch:
   push:
     paths:
+      - "src/duplicates.h"
+      - "src/file_check.h"
       - "src/file_locks.h"
       - "tests/**"
       - ".github/workflows/test.yml"
@@ -22,9 +24,15 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          g++ -std=c++20 -O1 -Wall -municode -DUNICODE -D_UNICODE \
-            -D_WIN32_WINNT=0x0A00 tests/file_locks_test.cpp \
-            -o file_locks_test.exe -static -lrstrtmgr
-      - name: Test
+          for name in file_locks duplicates; do
+            g++ -std=c++20 -O1 -Wall -municode -DUNICODE -D_UNICODE \
+              -D_WIN32_WINNT=0x0A00 tests/${name}_test.cpp \
+              -o ${name}_test.exe -static -lrstrtmgr -lbcrypt -lole32 -lshell32 -luuid
+          done
+      - name: Finding and closing programs
         shell: bash
         run: ./file_locks_test.exe
+      - name: Finding duplicates
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ./duplicates_test.exe

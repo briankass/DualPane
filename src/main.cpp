@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "duplicates.h"
 #include "file_check.h"
 #include "file_locks.h"
 #include "update_check.h"
@@ -122,6 +123,7 @@ enum : UINT {
     IDM_JUMP,
     IDM_SHOW_INBOX,
     IDM_RECENT,
+    IDM_DUPLICATES,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -422,6 +424,7 @@ void ApplyRecentSort(Pane* pane);
 void SetInboxButtonShown(bool show);
 bool ShowBatchRename(Pane* pane);
 void AppendTerminalMenu(HMENU menu, Pane* pane);
+void ShowFindDuplicates();
 bool HandleTerminalCommand(UINT command, const std::wstring& folder);
 std::wstring TerminalFolder(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
@@ -5855,6 +5858,7 @@ void ShowMoreMenu() {
     AppendMenuItem(menu, IDM_SHOW_INBOX, L"Show the Quick Share button",
                    g.showInbox, false);
     AppendTerminalMenu(menu, ActivePane());
+    AppendMenuW(menu, MF_STRING, IDM_DUPLICATES, L"Find duplicate files...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for updates");
     AppendMenuItem(menu, IDM_AUTO_UPDATES,
@@ -5895,6 +5899,9 @@ void ShowMoreMenu() {
             break;
         case IDM_RECENT:
             ShowRecentFiles(ActivePane());
+            break;
+        case IDM_DUPLICATES:
+            ShowFindDuplicates();
             break;
         case IDM_SHOW_INBOX:
             SetInboxButtonShown(!g.showInbox);
@@ -6684,6 +6691,9 @@ bool HandleCheckCommand(UINT command,
 void AddTerminalMenu(HMENU menu);
 void AddLocksMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleLocksCommand(UINT command, const std::vector<std::wstring>& paths);
+void AddDuplicatesMenu(HMENU menu);
+bool HandleDuplicatesCommand(UINT command,
+                             const std::vector<std::wstring>& folders);
 
 // Shows DualPane's menu for the selected items. Returns false to let the
 // folder view show its own menu instead (with nothing selected, it shows the
@@ -6949,6 +6959,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     if (allPaths.size() == count) {
         AddLocksMenu(menu, allPaths);
     }
+    if (singleFolder && allPaths.size() == 1) {
+        AddDuplicatesMenu(menu);
+    }
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
     if (nanaZip && g.menuNanaZip) {
@@ -7027,6 +7040,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     if (HandleConvertCommand(command, pane, filePaths) ||
         HandleCheckCommand(command, pane, filePaths) ||
         HandleLocksCommand(command, allPaths) ||
+        HandleDuplicatesCommand(command, allPaths) ||
         HandleTerminalCommand(command, firstPath)) {
         // Done
     } else if (command >= kClassicFirst && command <= kClassicLast) {
@@ -12385,6 +12399,812 @@ bool HandleLocksCommand(UINT command, const std::vector<std::wstring>& paths) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Finding duplicate files (comparing them is in duplicates.h)
+//
+// Lists identical files in a folder, or in both panes, and moves the copies
+// the user picks to the Recycle Bin. At least one file of each group always
+// stays, and nothing is picked until the user does.
+
+constexpr UINT kDuplicatesFind = 0x7600;
+constexpr WCHAR kDuplicatesClass[] = L"DualPaneDuplicates";
+
+enum : int {
+    ID_DUPLICATES_SELECT = 4201,
+    ID_DUPLICATES_DELETE,
+    ID_DUPLICATES_CLOSE,
+};
+
+struct DuplicateSearch {
+    std::vector<std::wstring> folders;
+    std::vector<std::wstring> avoid;  // Windows' and programs' own folders
+    duplicates::Result result;
+    size_t files = 0;
+};
+
+struct DuplicatesDialog {
+    struct Row {
+        int group;
+        int file;  // -1 for the line above a group
+    };
+    HWND window = nullptr;
+    HWND list = nullptr;
+    HWND select = nullptr;
+    HWND remove = nullptr;
+    HWND close = nullptr;
+    HFONT headingFont = nullptr;
+    RECT headingRect = {};
+    RECT hintRect = {};
+    RECT summaryRect = {};
+    std::wstring heading;
+    std::wstring summary;
+    const std::vector<std::wstring>* folders = nullptr;
+    const std::vector<duplicates::Group>* groups = nullptr;
+    std::vector<std::vector<bool>>* chosen = nullptr;
+    std::vector<Row> rows;
+    bool done = false;
+    bool apply = false;
+    WCHAR text[1024] = {};
+};
+
+std::wstring FolderOf(const std::wstring& path) {
+    return path.substr(0, path.find_last_of(L'\\'));
+}
+
+void UpdateDuplicates(DuplicatesDialog& dialog, bool lastCopy = false) {
+    int count = 0;
+    ULONGLONG bytes = 0;
+    for (size_t i = 0; i < dialog.groups->size(); i++) {
+        int chosen = static_cast<int>(std::count((*dialog.chosen)[i].begin(),
+                                                 (*dialog.chosen)[i].end(), true));
+        count += chosen;
+        bytes += chosen * (*dialog.groups)[i].size;
+    }
+    if (count == 0) {
+        dialog.summary = L"Tick the copies you don't need, or use Select. "
+                         L"Nothing is ticked yet.";
+    } else {
+        dialog.summary = CountText(count, L"file", L"files") + L" ticked, " +
+                         FormatBytes(bytes) + L".";
+    }
+    if (lastCopy) {
+        dialog.summary = L"One copy of each file always stays. " +
+                         (count ? dialog.summary : L"");
+        MessageBeep(MB_ICONINFORMATION);
+    }
+    EnableWindow(dialog.remove, count > 0);
+    InvalidateRect(dialog.list, nullptr, FALSE);
+    InvalidateRect(dialog.window, &dialog.summaryRect, FALSE);
+}
+
+void ToggleDuplicate(DuplicatesDialog& dialog, int index) {
+    if (index < 0 || index >= static_cast<int>(dialog.rows.size()) ||
+        dialog.rows[index].file < 0) {
+        return;
+    }
+    std::vector<bool>& chosen = (*dialog.chosen)[dialog.rows[index].group];
+    int file = dialog.rows[index].file;
+    chosen[file] = !chosen[file];
+    bool all = std::find(chosen.begin(), chosen.end(), false) == chosen.end();
+    if (all) {
+        chosen[file] = false;
+    }
+    UpdateDuplicates(dialog, all);
+}
+
+// Ticks every copy but one in each group: the one `better` likes best.
+void ChooseDuplicates(
+    DuplicatesDialog& dialog,
+    const std::function<bool(const duplicates::Item&, const duplicates::Item&)>&
+        better) {
+    for (size_t i = 0; i < dialog.groups->size(); i++) {
+        const auto& files = (*dialog.groups)[i].files;
+        size_t keep = 0;
+        for (size_t j = 1; j < files.size(); j++) {
+            if (better(files[j], files[keep])) {
+                keep = j;
+            }
+        }
+        for (size_t j = 0; j < files.size(); j++) {
+            (*dialog.chosen)[i][j] = j != keep;
+        }
+    }
+}
+
+// Ticks the copies in one folder that are also somewhere else.
+void ChooseDuplicatesIn(DuplicatesDialog& dialog, const std::wstring& folder) {
+    for (size_t i = 0; i < dialog.groups->size(); i++) {
+        const auto& files = (*dialog.groups)[i].files;
+        bool elsewhere =
+            std::any_of(files.begin(), files.end(), [&](const auto& file) {
+                return !duplicates::IsWithin(file.path, folder);
+            });
+        for (size_t j = 0; j < files.size(); j++) {
+            (*dialog.chosen)[i][j] =
+                elsewhere && duplicates::IsWithin(files[j].path, folder);
+        }
+    }
+}
+
+void ShowDuplicatesSelectMenu(DuplicatesDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, L"All but the newest of each");
+    AppendMenuW(menu, MF_STRING, 2, L"All but the oldest of each");
+    if (dialog.folders->size() > 1) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        for (size_t i = 0; i < dialog.folders->size(); i++) {
+            std::wstring label =
+                L"Copies in " + ShortName((*dialog.folders)[i], 60);
+            for (size_t at = 0;
+                 (at = label.find(L'&', at)) != std::wstring::npos; at += 2) {
+                label.insert(at, 1, L'&');
+            }
+            AppendMenuW(menu, MF_STRING, 10 + i, label.c_str());
+        }
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3, L"None");
+    RECT rc;
+    GetWindowRect(dialog.select, &rc);
+    TPMPARAMS params = {sizeof(params), rc};
+    UINT command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        rc.left, rc.bottom, dialog.window, &params);
+    DestroyMenu(menu);
+    if (command == 0) {
+        return;
+    }
+    if (command == 1) {
+        ChooseDuplicates(dialog, [](const auto& a, const auto& b) {
+            return a.modified > b.modified;
+        });
+    } else if (command == 2) {
+        ChooseDuplicates(dialog, [](const auto& a, const auto& b) {
+            return a.modified < b.modified;
+        });
+    } else if (command == 3) {
+        for (auto& chosen : *dialog.chosen) {
+            chosen.assign(chosen.size(), false);
+        }
+    } else if (command >= 10) {
+        ChooseDuplicatesIn(dialog, (*dialog.folders)[command - 10]);
+    }
+    UpdateDuplicates(dialog);
+}
+
+LRESULT CALLBACK DuplicatesWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                   LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog = reinterpret_cast<DuplicatesDialog*>(
+        GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                        DT_END_ELLIPSIS | DT_NOPREFIX;
+            SetTextColor(dc, g.colors.text);
+            HGDIOBJ oldFont = SelectObject(dc, dialog->headingFont);
+            DrawTextW(dc, dialog->heading.c_str(), -1, &dialog->headingRect,
+                      line);
+            SelectObject(dc, g.textFont);
+            DrawTextW(dc, dialog->summary.c_str(), -1, &dialog->summaryRect,
+                      line);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc,
+                      L"The files in each group are identical. Double-click "
+                      L"one to open it.",
+                      -1, &dialog->hintRect, line);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_NOTIFY: {
+            auto* header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->hwndFrom != dialog->list) {
+                break;
+            }
+            if (header->code == LVN_GETDISPINFOW) {
+                auto* info = reinterpret_cast<NMLVDISPINFOW*>(lParam);
+                int index = info->item.iItem;
+                if (!(info->item.mask & LVIF_TEXT) || index < 0 ||
+                    index >= static_cast<int>(dialog->rows.size())) {
+                    return 0;
+                }
+                const DuplicatesDialog::Row& row = dialog->rows[index];
+                const duplicates::Group& group = (*dialog->groups)[row.group];
+                std::wstring text;
+                if (row.file < 0) {
+                    if (info->item.iSubItem == 1) {
+                        text = CountText(static_cast<int>(group.files.size()),
+                                         L"copy", L"copies") +
+                               L", " + FormatBytes(group.size) + L" each";
+                    }
+                } else {
+                    const duplicates::Item& file = group.files[row.file];
+                    switch (info->item.iSubItem) {
+                        case 0:  // For screen readers; drawn as a box
+                            text = (*dialog->chosen)[row.group][row.file]
+                                       ? L"Ticked"
+                                       : L"Not ticked";
+                            break;
+                        case 1:
+                            text = FileNameOf(file.path);
+                            break;
+                        case 2:
+                            text = FolderOf(file.path);
+                            break;
+                        case 3:
+                            text = FormatFileTime(file.modified);
+                            break;
+                    }
+                }
+                lstrcpynW(dialog->text, text.c_str(), ARRAYSIZE(dialog->text));
+                info->item.pszText = dialog->text;
+                return 0;
+            }
+            if (header->code == NM_CLICK || header->code == NM_DBLCLK) {
+                auto* click = reinterpret_cast<NMITEMACTIVATE*>(lParam);
+                if (click->iSubItem == 0) {  // Quick clicks count too
+                    ToggleDuplicate(*dialog, click->iItem);
+                } else if (header->code == NM_DBLCLK && click->iItem >= 0 &&
+                           click->iItem <
+                               static_cast<int>(dialog->rows.size())) {
+                    const auto& row = dialog->rows[click->iItem];
+                    if (row.file >= 0) {
+                        ShellExecuteW(hWnd, nullptr,
+                                      (*dialog->groups)[row.group]
+                                          .files[row.file]
+                                          .path.c_str(),
+                                      nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                }
+                return 0;
+            }
+            if (header->code == LVN_KEYDOWN) {
+                auto* key = reinterpret_cast<NMLVKEYDOWN*>(lParam);
+                if (key->wVKey == VK_SPACE) {
+                    ToggleDuplicate(*dialog, ListView_GetNextItem(
+                                                 dialog->list, -1, LVNI_FOCUSED));
+                }
+                return 0;
+            }
+            if (header->code == NM_CUSTOMDRAW) {
+                auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                size_t index = draw->nmcd.dwItemSpec;
+                switch (draw->nmcd.dwDrawStage) {
+                    case CDDS_PREPAINT:
+                        return CDRF_NOTIFYITEMDRAW;
+                    case CDDS_ITEMPREPAINT:
+                        return CDRF_NOTIFYSUBITEMDRAW;
+                    case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+                        if (index >= dialog->rows.size()) {
+                            return CDRF_DODEFAULT;
+                        }
+                        const auto& row = dialog->rows[index];
+                        if (row.file < 0) {
+                            draw->clrText = g.colors.accent;
+                            SelectObject(draw->nmcd.hdc, g.boldFont);
+                            return CDRF_NEWFONT;
+                        }
+                        draw->clrText = g.colors.text;
+                        SelectObject(draw->nmcd.hdc, g.textFont);
+                        if (draw->iSubItem != 0) {
+                            return CDRF_NEWFONT;
+                        }
+                        RECT box = {};
+                        ListView_GetSubItemRect(
+                            dialog->list, static_cast<int>(index), 0,
+                            LVIR_LABEL, &box);
+                        box.left = 0;
+                        bool ticked = (*dialog->chosen)[row.group][row.file];
+                        FillRect(draw->nmcd.hdc, &box, g.editBrush);
+                        SetBkMode(draw->nmcd.hdc, TRANSPARENT);
+                        DrawGlyph(draw->nmcd.hdc,
+                                  ticked ? kGlyphCheckboxChecked
+                                         : kGlyphCheckbox,
+                                  g.iconFont, box,
+                                  ticked ? g.colors.accent : g.colors.subtle);
+                        return CDRF_SKIPDEFAULT;
+                    }
+                }
+            }
+            break;
+        }
+        case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                if (LOWORD(wParam) == ID_DUPLICATES_SELECT) {
+                    ShowDuplicatesSelectMenu(*dialog);
+                } else if (LOWORD(wParam) == ID_DUPLICATES_DELETE) {
+                    dialog->apply = true;
+                    dialog->done = true;
+                } else if (LOWORD(wParam) == ID_DUPLICATES_CLOSE) {
+                    dialog->done = true;
+                }
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows the groups. Returns true if the ticked files should go.
+bool ShowDuplicatesList(const std::vector<std::wstring>& folders,
+                        const std::vector<duplicates::Group>& groups,
+                        std::vector<std::vector<bool>>& chosen,
+                        const std::wstring& leftOut) {
+    DuplicatesDialog dialog;
+    dialog.folders = &folders;
+    dialog.groups = &groups;
+    dialog.chosen = &chosen;
+    int extra = 0;
+    ULONGLONG wasted = 0;
+    for (size_t i = 0; i < groups.size(); i++) {
+        dialog.rows.push_back({static_cast<int>(i), -1});
+        for (size_t j = 0; j < groups[i].files.size(); j++) {
+            dialog.rows.push_back({static_cast<int>(i), static_cast<int>(j)});
+        }
+        extra += static_cast<int>(groups[i].files.size()) - 1;
+        wasted += groups[i].size * (groups[i].files.size() - 1);
+    }
+    dialog.heading = CountText(extra, L"extra copy", L"extra copies") +
+                     (extra == 1 ? L" takes up " : L" take up ") +
+                     FormatBytes(wasted);
+
+    LOGFONTW headingFont = {};
+    GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
+    headingFont.lfHeight = headingFont.lfHeight * 4 / 3;
+    headingFont.lfWeight = FW_SEMIBOLD;
+    dialog.headingFont = CreateFontIndirectW(&headingFont);
+
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int margin = S(24);
+    int buttonHeight = S(34);
+    int width = std::max(S(700), std::min(S(980), static_cast<int>(
+                                                      owner.right - owner.left) -
+                                                      S(80)));
+    int inner = width - 2 * margin;
+    int y = margin;
+    dialog.headingRect = {margin, y, width - margin, y + S(32)};
+    y += S(34);
+    dialog.hintRect = {margin, y, width - margin, y + S(24)};
+    y += S(34);
+    int listTop = y;
+    int listHeight = std::max(
+        S(240),
+        std::min(S(460),
+                 static_cast<int>(owner.bottom - owner.top) - S(300)));
+    y += listHeight + S(10);
+    dialog.summaryRect = {margin, y, width - margin, y + S(24)};
+    y += S(36);
+    int buttonsTop = y;
+    y += buttonHeight + margin;
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kDuplicatesClass,
+        L"Duplicate files",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x,
+        std::max(static_cast<int>(owner.top), top), frameWidth, frameHeight,
+        g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.headingFont);
+        return false;
+    }
+    StyleDialogWindow(dialog.window, false);
+
+    dialog.list = CreateWindowExW(
+        0, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA |
+            LVS_NOSORTHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        margin, listTop, inner, listHeight, dialog.window, nullptr, g.instance,
+        nullptr);
+    ListView_SetExtendedListViewStyle(
+        dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(dialog.list, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
+                 FALSE);
+    if (g.dark) {
+        SetWindowTheme(dialog.list, L"DarkMode_Explorer", nullptr);
+        SetWindowTheme(ListView_GetHeader(dialog.list), L"DarkMode_ItemsView",
+                       nullptr);
+    } else {
+        SetWindowTheme(dialog.list, L"Explorer", nullptr);
+    }
+    ListView_SetBkColor(dialog.list, g.colors.editBackground);
+    ListView_SetTextBkColor(dialog.list, g.colors.editBackground);
+    ListView_SetTextColor(dialog.list, g.colors.text);
+    int rest = inner - S(40) - S(150) - S(24);
+    PCWSTR columnNames[] = {L"", L"Name", L"Folder", L"Date modified"};
+    int columnWidths[] = {S(40), rest * 9 / 20, rest - rest * 9 / 20, S(150)};
+    for (int i = 0; i < 4; i++) {
+        LVCOLUMNW column = {};
+        column.mask = LVCF_TEXT | LVCF_WIDTH;
+        column.pszText = const_cast<PWSTR>(columnNames[i]);
+        column.cx = columnWidths[i];
+        ListView_InsertColumn(dialog.list, i, &column);
+    }
+    ListView_SetItemCountEx(dialog.list, static_cast<int>(dialog.rows.size()),
+                            0);
+
+    dialog.select = CreateButton(dialog.window, ID_DUPLICATES_SELECT,
+                                 kGlyphCheckboxChecked, L"Select...", nullptr);
+    dialog.remove = CreateButton(dialog.window, ID_DUPLICATES_DELETE,
+                                 kGlyphDelete, L"Move to Recycle Bin", nullptr);
+    dialog.close = CreateButton(dialog.window, ID_DUPLICATES_CLOSE, kGlyphClose,
+                                L"Close", nullptr);
+    SetPropW(dialog.remove, L"primary", reinterpret_cast<HANDLE>(1));
+    int selectWidth = std::max(LabelButtonWidth(dialog.select), S(90));
+    int removeWidth = LabelButtonWidth(dialog.remove);
+    int closeWidth = std::max(LabelButtonWidth(dialog.close), S(90));
+    int right = width - margin;
+    SetWindowPos(dialog.select, dialog.list, margin, buttonsTop, selectWidth,
+                 buttonHeight, SWP_NOACTIVATE);
+    SetWindowPos(dialog.remove, dialog.select,
+                 right - closeWidth - S(8) - removeWidth, buttonsTop,
+                 removeWidth, buttonHeight, SWP_NOACTIVATE);
+    SetWindowPos(dialog.close, dialog.remove, right - closeWidth, buttonsTop,
+                 closeWidth, buttonHeight, SWP_NOACTIVATE);
+    for (HWND button : {dialog.select, dialog.remove, dialog.close}) {
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+    }
+    UpdateDuplicates(dialog);
+    if (!leftOut.empty()) {
+        dialog.summary += L"  " + leftOut;
+    }
+
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    SetFocus(dialog.list);
+
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            GetParent(msg.hwnd) == dialog.window && msg.hwnd != dialog.list) {
+            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            continue;
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.headingFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return false;
+    }
+    return dialog.apply;
+}
+
+// Moves the ticked files to the Recycle Bin. Takes what is gone out of the
+// groups. Returns false to stop there.
+bool RemoveDuplicates(std::vector<duplicates::Group>& groups,
+                      std::vector<std::vector<bool>>& chosen) {
+    std::vector<std::wstring> recycle;
+    std::vector<std::wstring> forGood;
+    size_t picked = 0;
+    ULONGLONG freed = 0;
+    int gone = 0;
+    std::vector<std::wstring> stuck;
+    size_t safeCount = 0;
+    {
+        PreviewPause pause;  // A file in the preview can't be deleted
+        std::vector<std::unique_ptr<duplicates::Keeper>> keepers;
+        std::vector<duplicates::Item> safe =
+            duplicates::SafeToDelete(groups, chosen, keepers);
+        safeCount = safe.size();
+        for (const auto& group : chosen) {
+            picked += std::count(group.begin(), group.end(), true);
+        }
+        for (const duplicates::Item& item : safe) {
+            (duplicates::HasRecycleBin(item.path) ? recycle : forGood).push_back(item.path);
+        }
+        if (!forGood.empty()) {
+            std::wstring count = CountText(static_cast<int>(forGood.size()),
+                                           L"file", L"files");
+            std::vector<DialogButton> buttons;
+            buttons.push_back({kGlyphDelete, L"Delete for good"});
+            if (!recycle.empty()) {
+                buttons.push_back({0, L"Skip those"});
+            }
+            buttons.push_back({0, L"Cancel"});
+            int answer = ShowMessage(
+                L"There's no Recycle Bin for " + count,
+                L"Network drives and USB sticks don't have one. If you delete " +
+                    std::wstring(forGood.size() == 1 ? L"it" : L"them") +
+                    L", you can't get " +
+                    (forGood.size() == 1 ? L"it" : L"them") +
+                    L" back. One copy of each file stays.\n\n\u2022 " +
+                    ShortName(forGood[0], 70) +
+                    (forGood.size() > 1
+                         ? L"\n\u2022 " + std::to_wstring(forGood.size() - 1) +
+                               L" more"
+                         : L""),
+                buttons, static_cast<int>(buttons.size()) - 1);
+            if (answer < 0 || answer == static_cast<int>(buttons.size()) - 1) {
+                return true;  // Back to the list
+            }
+            if (answer == 1) {
+                forGood.clear();
+            }
+        }
+        duplicates::DeleteFiles(g.main, recycle, true);
+        duplicates::DeleteFiles(g.main, forGood, false);
+        for (const std::vector<std::wstring>* list : {&recycle, &forGood}) {
+            for (const std::wstring& path : *list) {
+                if (!duplicates::IsGone(path)) {
+                    stuck.push_back(path);
+                }
+            }
+        }
+    }
+
+    // Leave out what is gone, and groups with a single file left.
+    std::vector<duplicates::Group> left;
+    std::vector<std::vector<bool>> leftChosen;
+    std::set<std::wstring> tried(recycle.begin(), recycle.end());
+    tried.insert(forGood.begin(), forGood.end());
+    for (duplicates::Group& group : groups) {
+        duplicates::Group rest;
+        rest.size = group.size;
+        for (duplicates::Item& file : group.files) {
+            if (!duplicates::IsGone(file.path)) {
+                rest.files.push_back(std::move(file));
+            } else if (tried.count(file.path)) {
+                gone++;
+                freed += group.size;
+            }
+        }
+        if (rest.files.size() > 1) {
+            leftChosen.push_back(std::vector<bool>(rest.files.size(), false));
+            left.push_back(std::move(rest));
+        }
+    }
+    groups = std::move(left);
+    chosen = std::move(leftChosen);
+
+    OfferWhatsUsing(stuck, nullptr);
+
+    std::wstring heading;
+    std::wstring body;
+    if (gone == 0) {
+        heading = L"No files were removed";
+    } else if (forGood.empty()) {
+        heading = CountText(gone, L"copy is", L"copies are") +
+                  L" in the Recycle Bin";
+        body = L"Empty the Recycle Bin to free " + FormatBytes(freed) +
+               L". Until then you can restore " +
+               (gone == 1 ? L"it" : L"them") + L" from there.";
+    } else {
+        heading = CountText(gone, L"copy was", L"copies were") + L" removed";
+        body = FormatBytes(freed) + L" in all.";
+    }
+    if (picked > safeCount) {
+        body += (body.empty() ? L"" : L"\n\n") +
+                CountText(static_cast<int>(picked - safeCount), L"file",
+                          L"files") +
+                L" stayed, because a file changed since the search or the copy "
+                L"to keep is in use.";
+    }
+    if (groups.empty()) {
+        ShowMessage(heading, body, {{kGlyphCheck, L"Done"}});
+        return false;
+    }
+    body += (body.empty() ? L"" : L"\n\n") +
+            CountText(static_cast<int>(groups.size()), L"group", L"groups") +
+            L" of duplicates left.";
+    return ShowMessage(heading, body,
+                       {{kGlyphBack, L"Back to the list"},
+                        {kGlyphCheck, L"Done"}},
+                       1) == 0;
+}
+
+// Windows' and programs' own files: they need their copies.
+std::vector<std::wstring> ProgramFolders() {
+    std::vector<std::wstring> folders;
+    for (const KNOWNFOLDERID* id :
+         {&FOLDERID_Windows, &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86,
+          &FOLDERID_ProgramFilesX64, &FOLDERID_ProgramData}) {
+        std::wstring path = KnownFolderPath(*id);
+        if (!path.empty()) {
+            folders.push_back(path);
+        }
+    }
+    return folders;
+}
+
+// The files to compare. Leaves out hidden files and folders (such as AppData
+// and .git), which programs look after themselves.
+std::vector<duplicates::Item> ListForDuplicates(const DuplicateSearch& search,
+                                                const std::atomic<bool>& cancel) {
+    std::vector<duplicates::Item> items;
+    std::deque<std::wstring> folders(search.folders.begin(),
+                                     search.folders.end());
+    while (!folders.empty() && !cancel) {
+        std::wstring folder = std::move(folders.front());
+        folders.pop_front();
+        std::vector<DirEntry> entries;
+        ListFolder(folder, entries);
+        if (folder.back() != L'\\') {
+            folder += L'\\';
+        }
+        for (const DirEntry& entry : entries) {
+            if ((entry.attributes & FILE_ATTRIBUTE_HIDDEN) ||
+                entry.name == L".git") {
+                continue;
+            }
+            std::wstring path = folder + entry.name;
+            if (!entry.isFolder) {
+                items.push_back(
+                    {std::move(path), entry.size, entry.modified,
+                     entry.attributes});
+            } else if (std::none_of(search.avoid.begin(), search.avoid.end(),
+                                    [&](const std::wstring& avoid) {
+                                        return duplicates::IsWithin(path, avoid);
+                                    })) {
+                folders.push_back(std::move(path));
+            }
+        }
+    }
+    return items;
+}
+
+void FindDuplicatesIn(const std::vector<std::wstring>& folders) {
+    auto search = std::make_shared<DuplicateSearch>();
+    search->folders = duplicates::SeparateFolders(folders);
+    search->avoid = ProgramFolders();
+    for (const std::wstring& folder : search->folders) {
+        for (const std::wstring& avoid : search->avoid) {
+            if (duplicates::IsWithin(folder, avoid)) {
+                ShowMessage(L"DualPane doesn't look for duplicates there",
+                            L"\"" + ShortName(folder, 70) +
+                                L"\" belongs to Windows or your programs. They "
+                                L"need their files, even if there are several "
+                                L"copies.",
+                            {{0, L"OK"}});
+                return;
+            }
+        }
+    }
+    bool finished = RunFileTask(
+        L"Looking for duplicates", 0,
+        [search](FileTask& task) {
+            std::vector<duplicates::Item> items =
+                ListForDuplicates(*search, task.cancel);
+            search->files = items.size();
+            search->result = duplicates::Find(
+                items, task.cancel,
+                {[&task](uint64_t total) { task.total = total; },
+                 [&task](uint64_t bytes) { task.Add(bytes); }});
+        },
+        L"Comparing files. Large folders can take a few minutes...");
+    if (!finished) {
+        return;
+    }
+
+    std::wstring leftOut;
+    if (search->result.onlineOnly) {
+        leftOut = CountText(static_cast<int>(search->result.onlineOnly),
+                            L"online-only file was", L"online-only files were") +
+                  L" left out.";
+    }
+    if (search->result.unreadable) {
+        leftOut += (leftOut.empty() ? L"" : L" ") +
+                   CountText(static_cast<int>(search->result.unreadable),
+                             L"file", L"files") +
+                   L" couldn't be read.";
+    }
+    std::vector<duplicates::Group> groups = std::move(search->result.groups);
+    if (groups.empty()) {
+        std::wstring body = L"DualPane looked at " +
+                            CountText(static_cast<int>(search->files), L"file",
+                                      L"files") +
+                            L".";
+        ShowMessage(L"No duplicates found",
+                    leftOut.empty() ? body : body + L" " + leftOut,
+                    {{kGlyphCheck, L"Done"}});
+        return;
+    }
+    std::vector<std::vector<bool>> chosen;
+    for (const duplicates::Group& group : groups) {
+        chosen.push_back(std::vector<bool>(group.files.size(), false));
+    }
+    while (ShowDuplicatesList(search->folders, groups, chosen, leftOut) &&
+           RemoveDuplicates(groups, chosen)) {
+        leftOut.clear();
+    }
+}
+
+// From the ... menu: asks where to look.
+void ShowFindDuplicates() {
+    Pane* pane = ActivePane();
+    std::wstring here = TerminalFolder(pane);
+    std::wstring there = TerminalFolder(OtherPane());
+    if (here.empty()) {
+        here.swap(there);
+    }
+    if (here.empty()) {
+        ShowMessage(L"Open a folder first",
+                    L"DualPane looks for duplicates in the folder that is open "
+                    L"in a pane.",
+                    {{0, L"OK"}});
+        return;
+    }
+    bool both = !there.empty() &&
+                duplicates::SeparateFolders({here, there}).size() > 1;
+    std::wstring body = L"This folder:\n" + ShortName(here, 70);
+    std::vector<DialogButton> buttons = {{kGlyphSearch, L"This folder"}};
+    if (both) {
+        body += L"\n\nOther pane:\n" + ShortName(there, 70);
+        buttons.push_back({kGlyphSwap, L"Both panes"});
+    }
+    body += L"\n\nDualPane also looks in the folders inside. You choose what to "
+            L"remove afterwards, and one copy of each file always stays.";
+    buttons.push_back({kGlyphClose, L"Cancel"});
+    int answer = ShowMessage(L"Find duplicate files", body, buttons, 0);
+    if (answer == 0) {
+        FindDuplicatesIn({here});
+    } else if (both && answer == 1) {
+        FindDuplicatesIn({here, there});
+    }
+    FocusView(pane);
+}
+
+void AddDuplicatesMenu(HMENU menu) {
+    AddCompactCommand(menu, kDuplicatesFind, L"Find duplicates in it",
+                      kGlyphCopy);
+}
+
+bool HandleDuplicatesCommand(UINT command,
+                             const std::vector<std::wstring>& folders) {
+    if (command != kDuplicatesFind) {
+        return false;
+    }
+    FindDuplicatesIn(folders);
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Layout
 
 void LayoutPane(Pane* pane) {
@@ -13816,6 +14636,15 @@ bool RegisterClasses() {
     rename.hCursor = LoadCursor(nullptr, IDC_ARROW);
     rename.lpszClassName = kRenameClass;
     if (!RegisterClassExW(&rename)) {
+        return false;
+    }
+
+    WNDCLASSEXW duplicate = {sizeof(duplicate)};
+    duplicate.lpfnWndProc = DuplicatesWndProc;
+    duplicate.hInstance = g.instance;
+    duplicate.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    duplicate.lpszClassName = kDuplicatesClass;
+    if (!RegisterClassExW(&duplicate)) {
         return false;
     }
 
