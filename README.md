@@ -151,7 +151,8 @@ DualPane draws one that looks and works the same way:
   the other pane.
 * Open, Open in other pane and [Open in Terminal](#terminal) (folders), Open
   with, [Convert to](#converting-files), [Checksum and
-  compare](#checksums-and-comparing-files) (files), Copy as path
+  compare](#checksums-and-comparing-files) (files), [What's using this
+  file?](#whats-using-this-file), Copy as path
   (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
   (folders) and Properties.
 * **App extensions:** what other apps add to the menu, such as Quick Share,
@@ -288,6 +289,28 @@ Right-click files and choose **Checksum and compare**:
 
 Large files show progress and can be cancelled.
 
+## What's using this file?
+
+When Windows says a file is open in another program, right-click it and choose
+**What's using this file?** DualPane lists the programs that have it open. It
+works for folders too: it checks the files inside (the first 5,000) and shows
+which ones are open. If moving with DualPane or renaming several items leaves
+something behind because it's in use, the list comes up by itself.
+
+* **Close program** asks the program to close, as if you had clicked its X, so
+  it can ask you to save first. It closes the whole program, not just the file.
+* **End now** stops a program that has no window or won't close. Anything you
+  haven't saved in it is lost, so DualPane asks first.
+
+DualPane doesn't close Windows' own programs and services, or Windows Explorer,
+which also runs the desktop. It isn't allowed to close programs that run as
+administrator.
+
+Windows can't say which program has a *folder* itself open (often a terminal
+that is in that folder), or whether another computer has a file on a network
+drive open. DualPane's own preview lets go of a file when you move it or check
+what's using it.
+
 ## Terminal
 
 **Ctrl+`** (the key left of 1) opens the active pane's folder in a terminal, and
@@ -343,6 +366,9 @@ release workflow also downloads FFmpeg's Windows build to ship alongside it.)
 On Linux, or on Windows with [MSYS2](https://www.msys2.org/), install the
 MinGW-w64 toolchain and run `./build.sh`. The result is
 `build/DualPane.exe`.
+
+`tests/file_locks_test.cpp` checks finding and closing programs. It needs a
+real Windows PC, so the Test workflow on GitHub runs it.
 
 To redraw the icon (needs Python with Pillow):
 `python3 tools/make_icon.py src/dualpane.ico`

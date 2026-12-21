@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "file_check.h"
+#include "file_locks.h"
 #include "update_check.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -245,6 +246,7 @@ struct App {
     bool showFavoritesBar = true;
     HWND favoritesBar = nullptr;
     bool showPreview = false;
+    int previewPaused = 0;  // While files have to be let go of (PreviewPause)
     double previewRatio = 0.36;
     HWND previewButton = nullptr;
     HWND moreButton = nullptr;
@@ -1298,6 +1300,27 @@ std::wstring NumberedName(const std::wstring& folder,
     return name;
 }
 
+// Lets go of the files DualPane's own previews have open, and doesn't open
+// any until this goes away.
+struct PreviewPause {
+    PreviewPause() {
+        g.previewPaused++;
+        for (Pane* pane : g.panes) {
+            if (pane) {
+                ClearPreview(pane);
+            }
+        }
+    }
+    ~PreviewPause() { g.previewPaused--; }
+    PreviewPause(const PreviewPause&) = delete;
+    PreviewPause& operator=(const PreviewPause&) = delete;
+};
+
+// Shows what keeps these from being moved or renamed, if that's why they are
+// still there.
+void OfferWhatsUsing(const std::vector<std::wstring>& paths,
+                     const std::function<void()>& retry);
+
 // Copies or moves the active pane's selection into the other pane's folder,
 // with the usual Windows progress, conflict and undo handling.
 void TransferSelection(bool move) {
@@ -1331,6 +1354,7 @@ void TransferSelection(bool move) {
     std::vector<bool> inSameFolder(count, false);
     int conflictCount = 0;
     int sameFolderCount = 0;
+    std::vector<std::wstring> sources(count);
     std::wstring firstConflictName;
     bool firstConflictIsFolder = false;
     for (DWORD i = 0; i < count && !destinationPath.empty(); i++) {
@@ -1358,6 +1382,7 @@ void TransferSelection(bool move) {
             sameFolderCount++;
             continue;
         }
+        sources[i] = path;
         DWORD attributes = GetFileAttributesW(
             (destinationPath + L"\\" + name).c_str());
         if (attributes != INVALID_FILE_ATTRIBUTES) {
@@ -1461,9 +1486,28 @@ void TransferSelection(bool move) {
             return;
         }
     }
-    if (SUCCEEDED(hr)) {
+    if (FAILED(hr)) {
+        return;
+    }
+    if (!move) {
+        operation->PerformOperations();
+        return;
+    }
+    {
+        PreviewPause pause;  // A file in the preview can't be moved
         operation->PerformOperations();
     }
+    for (DWORD i = 0; i < count; i++) {
+        if (conflicts[i] && choice == ConflictChoice::Skip) {
+            sources[i].clear();  // It's meant to stay behind
+        }
+    }
+    std::erase(sources, L"");
+    int index = ActivePane()->index;
+    OfferWhatsUsing(sources, [index] {
+        SetActivePane(index);
+        TransferSelection(true);
+    });
 }
 
 void FocusPathBox(Pane* pane) {
@@ -4763,7 +4807,7 @@ void OnPreviewReady(Pane* pane, LPARAM lParam) {
 }
 
 void UpdatePreview(Pane* pane) {
-    if (!g.showPreview || !pane->browser) {
+    if (!g.showPreview || g.previewPaused || !pane->browser) {
         return;
     }
     ComPtr<IFolderView2> folderView;
@@ -6618,6 +6662,8 @@ bool HandleCheckCommand(UINT command,
                         Pane* pane,
                         const std::vector<std::wstring>& files);
 void AddTerminalMenu(HMENU menu);
+void AddLocksMenu(HMENU menu, const std::vector<std::wstring>& paths);
+bool HandleLocksCommand(UINT command, const std::vector<std::wstring>& paths);
 
 // Shows DualPane's menu for the selected items. Returns false to let the
 // folder view show its own menu instead (with nothing selected, it shows the
@@ -6672,6 +6718,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     std::wstring firstPath;
     Pidl firstPidl;
     std::vector<std::wstring> filePaths;  // For "Convert to"
+    std::vector<std::wstring> allPaths;   // Files and folders
     for (DWORD i = 0; i < count; i++) {
         ComPtr<IShellItem> item;
         if (FAILED(items->GetItemAt(i, item.Put()))) {
@@ -6690,10 +6737,13 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
             itemExtension = LowerText(PathFindExtensionW(name));
             CoTaskMemFree(name);
         }
-        if (!folder && (attributes & SFGAO_FILESYSTEM)) {
+        if (attributes & SFGAO_FILESYSTEM) {
             PWSTR path = nullptr;
             if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-                filePaths.push_back(path);
+                allPaths.push_back(path);
+                if (!folder) {
+                    filePaths.push_back(path);
+                }
                 CoTaskMemFree(path);
             }
         }
@@ -6876,6 +6926,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     if (filePaths.size() == count) {  // Only files selected
         AddCheckMenu(menu, pane, filePaths);
     }
+    if (allPaths.size() == count) {
+        AddLocksMenu(menu, allPaths);
+    }
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
     if (nanaZip && g.menuNanaZip) {
@@ -6953,6 +7006,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     HWND owner = viewWindow ? viewWindow : source;
     if (HandleConvertCommand(command, pane, filePaths) ||
         HandleCheckCommand(command, pane, filePaths) ||
+        HandleLocksCommand(command, allPaths) ||
         HandleTerminalCommand(command, firstPath)) {
         // Done
     } else if (command >= kClassicFirst && command <= kClassicLast) {
@@ -9098,15 +9152,21 @@ bool ShowBatchRename(Pane* pane) {
             operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR |
                                          kFofxAddUndoRecord);
             int queued = 0;
+            std::vector<std::wstring> sources;
             for (const RenameEntry& entry : dialog.entries) {
                 if (entry.newName != entry.name &&
                     SUCCEEDED(operation->RenameItem(
                         entry.item.Get(), entry.newName.c_str(), nullptr))) {
                     queued++;
+                    sources.push_back(FileSystemPath(entry.item.Get()));
                 }
             }
             if (queued > 0) {
-                operation->PerformOperations();
+                {
+                    PreviewPause pause;  // It can't rename a previewed file
+                    operation->PerformOperations();
+                }
+                OfferWhatsUsing(sources, nullptr);
             }
         }
     }
@@ -11087,7 +11147,7 @@ struct FileTask {
     std::atomic<bool> cancel{false};
     std::atomic<HWND> window{nullptr};  // The progress dialog, once shown
     std::atomic<bool> finished{false};
-    uint64_t total = 0;                 // Bytes to read
+    std::atomic<uint64_t> total{0};     // Bytes to read, or files to check
     std::atomic<uint64_t> read{0};
     std::atomic<int> percent{-1};
 
@@ -11109,7 +11169,9 @@ struct FileTask {
 // call then, so it must own what it uses.
 bool RunFileTask(const std::wstring& heading,
                  uint64_t total,
-                 std::function<void(FileTask&)> work) {
+                 std::function<void(FileTask&)> work,
+                 const std::wstring& body = L"",
+                 const std::wstring& cancelLabel = L"Cancel") {
     auto task = std::make_shared<FileTask>();
     task->total = total;
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -11132,9 +11194,10 @@ bool RunFileTask(const std::wstring& heading,
 
     MessageDialog progress;
     progress.heading = heading;
-    progress.progressBody = L"Reading " + FormatBytes(total) + L"...";
+    progress.progressBody =
+        body.empty() ? L"Reading " + FormatBytes(total) + L"..." : body;
     progress.body = progress.progressBody;
-    progress.buttons = {{kGlyphClose, L"Cancel"}};
+    progress.buttons = {{kGlyphClose, cancelLabel}};
     progress.start = [task](HWND window) {
         task->window = window;
         if (task->finished) {  // Finished just before it could be told
@@ -11699,6 +11762,493 @@ void AppendTerminalMenu(HMENU menu, Pane* pane) {
                 L"Ctrl+` opens");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(open),
                 L"Open in Terminal");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// What's using this file? (asking Windows and closing programs is in
+// file_locks.h)
+
+constexpr UINT kLocksShow = 0x7500;
+constexpr WCHAR kGlyphLock = 0xE72E;
+constexpr size_t kLocksMaxFiles = 5000;  // In folders
+
+struct LockCheck {
+    std::vector<std::wstring> paths;  // What was asked about
+    std::vector<filelocks::Program> programs;
+    size_t files = 0;
+    bool limited = false;     // More files than it looked at
+    bool held = false;        // Something keeps one of `paths` as it is
+    bool heldFolder = false;  // ...and it's a folder
+    size_t failed = 0;
+    DWORD error = 0;
+};
+
+bool IsFolderPath(const std::wstring& path) {
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool IsNetworkPath(const std::wstring& path) {
+    return path.starts_with(L"\\\\") ||
+           GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_REMOTE;
+}
+
+// The files in these files and folders, folder by folder, up to the limit.
+std::vector<std::wstring> FilesInside(const std::vector<std::wstring>& paths,
+                                      const std::atomic<bool>& cancel,
+                                      bool& limited) {
+    std::vector<std::wstring> files;
+    std::deque<std::wstring> folders;
+    limited = false;
+    for (const std::wstring& path : paths) {
+        (IsFolderPath(path) ? static_cast<void>(folders.push_back(path))
+                            : files.push_back(path));
+    }
+    while (!folders.empty() && !cancel) {
+        std::wstring folder = std::move(folders.front());
+        folders.pop_front();
+        std::vector<DirEntry> entries;
+        ListFolder(folder, entries);
+        for (const DirEntry& entry : entries) {
+            std::wstring path = folder + L"\\" + entry.name;
+            if (entry.isFolder) {
+                folders.push_back(std::move(path));
+            } else if (files.size() >= kLocksMaxFiles) {
+                limited = true;
+                return files;
+            } else {
+                files.push_back(std::move(path));
+            }
+        }
+    }
+    return files;
+}
+
+// Fills in the check on a background thread. Returns false if cancelled.
+bool RunLockCheck(std::shared_ptr<LockCheck>& check) {
+    auto fresh = std::make_shared<LockCheck>();
+    fresh->paths = check->paths;
+    bool done = RunFileTask(
+        L"Looking for programs", 0,
+        [fresh](FileTask& task) {
+            std::vector<std::wstring> files =
+                FilesInside(fresh->paths, task.cancel, fresh->limited);
+            fresh->files = files.size();
+            task.total = files.size();
+            // A preview that was just closed can take a moment to let go.
+            for (int attempt = 0; attempt < 4 && !task.cancel; attempt++) {
+                filelocks::Search search{task.cancel,
+                                         [&task, attempt](size_t n) {
+                                             if (attempt == 0) {
+                                                 task.Add(n);
+                                             }
+                                         },
+                                         {}};
+                filelocks::FindUsers(files.data(), files.size(), search);
+                fresh->programs = std::move(search.programs);
+                fresh->failed = search.failed;
+                fresh->error = search.error;
+                bool onlyOurs =
+                    !fresh->programs.empty() &&
+                    std::all_of(fresh->programs.begin(), fresh->programs.end(),
+                                [](const filelocks::Program& p) {
+                                    return p.kind == filelocks::Kind::Self ||
+                                           _wcsicmp(p.exe.c_str(),
+                                                    L"prevhost.exe") == 0;
+                                });
+                if (!onlyOurs || attempt == 3) {
+                    break;
+                }
+                Sleep(400);
+            }
+            for (const std::wstring& path : fresh->paths) {
+                if (filelocks::IsHeld(path)) {
+                    fresh->held = true;
+                    fresh->heldFolder = fresh->heldFolder || IsFolderPath(path);
+                }
+            }
+        },
+        L"Checking which programs have files open...");
+    if (done) {
+        check = fresh;
+    }
+    return done;
+}
+
+std::wstring ShortName(const std::wstring& name, size_t longest) {
+    if (name.size() <= longest) {
+        return name;
+    }
+    return name.substr(0, longest - 14) + L"..." + name.substr(name.size() - 11);
+}
+
+// One line for each program, with processes of the same program together.
+std::wstring ProgramLines(const std::vector<filelocks::Program>& programs,
+                          bool showFiles) {
+    struct Line {
+        std::wstring label;
+        std::wstring note;
+        int processes = 0;
+        std::set<std::wstring> files;
+    };
+    std::vector<Line> lines;
+    for (const filelocks::Program& program : programs) {
+        std::wstring label = ShortName(program.name, 60);
+        std::wstring note;
+        if (!program.exe.empty() &&
+            _wcsicmp(program.exe.c_str(), program.name.c_str()) != 0) {
+            note = program.exe;
+        }
+        PCWSTR kind = nullptr;
+        switch (program.kind) {
+            case filelocks::Kind::Service:
+                kind = L"a Windows service";
+                break;
+            case filelocks::Kind::System:
+                kind = L"part of Windows";
+                break;
+            case filelocks::Kind::NoAccess:
+                kind = L"runs as administrator or another user";
+                break;
+            default:
+                break;
+        }
+        if (kind) {
+            note += (note.empty() ? L"" : L", ") + std::wstring(kind);
+        }
+        auto line = std::find_if(lines.begin(), lines.end(), [&](const Line& l) {
+            return l.label == label && l.note == note;
+        });
+        if (line == lines.end()) {
+            lines.push_back({label, note, 0, {}});
+            line = lines.end() - 1;
+        }
+        line->processes++;
+        line->files.insert(program.files.begin(), program.files.end());
+    }
+
+    std::wstring text;
+    size_t shown = 0;
+    for (const Line& line : lines) {
+        if (shown == 8 && lines.size() > 9) {
+            text += L"\n\u2022 " + std::to_wstring(lines.size() - shown) +
+                    L" more";
+            break;
+        }
+        shown++;
+        std::wstring note = line.note;
+        if (line.processes > 1) {
+            note += (note.empty() ? L"" : L", ") +
+                    std::to_wstring(line.processes) + L" processes";
+        }
+        text += (text.empty() ? L"\u2022 " : L"\n\u2022 ") + line.label;
+        if (!note.empty()) {
+            text += L" (" + note + L")";
+        }
+        if (showFiles && !line.files.empty()) {
+            text += L": " + ShortName(FileNameOf(*line.files.begin()), 50);
+            if (line.files.size() > 1) {
+                text += L" and " + std::to_wstring(line.files.size() - 1) +
+                        L" more";
+            }
+        }
+    }
+    return text;
+}
+
+size_t CountPrograms(const std::vector<filelocks::Program>& programs) {
+    std::set<std::wstring> names;
+    for (const filelocks::Program& program : programs) {
+        names.insert(program.name + L"\n" + program.exe);
+    }
+    return names.size();
+}
+
+// Asks before ending programs, and ends them.
+void EndPrograms(const std::vector<filelocks::Program>& programs) {
+    size_t count = CountPrograms(programs);
+    std::wstring name = ShortName(programs[0].name, 40);
+    int answer = ShowMessage(
+        count == 1 ? L"End \"" + name + L"\" without saving?"
+                   : L"End " + std::to_wstring(count) +
+                         L" programs without saving?",
+        ProgramLines(programs, false) +
+            L"\n\nThis stops the whole program right away, in all its windows. "
+            L"Anything you haven't saved in it is lost.",
+        {{kGlyphClose, count == 1 ? L"End program" : L"End programs"},
+         {0, L"Cancel"}},
+        1);
+    if (answer != 0) {
+        return;
+    }
+    std::wstring failed;
+    for (const filelocks::Program& program : programs) {
+        if (filelocks::End(program) != ERROR_SUCCESS) {
+            failed = program.name;
+        }
+    }
+    if (!failed.empty()) {
+        ShowMessage(L"Windows didn't let DualPane end it",
+                    L"\"" + failed + L"\" is still running.", {{0, L"OK"}});
+    }
+}
+
+// Shows the programs that have these files (or files in these folders) open,
+// and offers to close them. `retry` is what to offer once nothing does.
+void ShowWhatsUsing(const std::vector<std::wstring>& paths,
+                    const std::function<void()>& retry = nullptr,
+                    std::shared_ptr<LockCheck> check = nullptr) {
+    if (paths.empty()) {
+        return;
+    }
+    bool again = false;
+    {
+        PreviewPause pause;
+        bool folders = std::any_of(paths.begin(), paths.end(), IsFolderPath);
+        bool single = paths.size() == 1;
+        std::wstring name = single
+                                ? L"\"" + ShortName(FileNameOf(paths[0]), 60) + L"\""
+                                : CountText(static_cast<int>(paths.size()),
+                                            L"item", L"items");
+        std::vector<filelocks::Program> asked;  // To close, already
+        if (!check) {
+            check = std::make_shared<LockCheck>();
+            check->paths = paths;
+            if (!RunLockCheck(check)) {
+                return;
+            }
+        }
+        enum Action { Close, EndNow, Recheck, Retry, Done };
+        while (true) {
+            std::vector<filelocks::Program> closable;
+            std::vector<filelocks::Program> endable;
+            bool explorer = false;
+            bool noAccess = false;
+            bool leftAlone = false;
+            for (const filelocks::Program& program : check->programs) {
+                bool before = std::any_of(
+                    asked.begin(), asked.end(), [&](const auto& other) {
+                        return filelocks::SameProgram(program, other);
+                    });
+                switch (program.kind) {
+                    case filelocks::Kind::Window:
+                        closable.push_back(program);
+                        if (before) {
+                            endable.push_back(program);
+                        }
+                        break;
+                    case filelocks::Kind::NoWindow:
+                        endable.push_back(program);
+                        break;
+                    case filelocks::Kind::Explorer:
+                        explorer = true;
+                        break;
+                    case filelocks::Kind::NoAccess:
+                        noAccess = true;
+                        break;
+                    case filelocks::Kind::Service:
+                    case filelocks::Kind::System:
+                        leftAlone = true;
+                        break;
+                    case filelocks::Kind::Self:
+                        break;
+                }
+            }
+
+            std::wstring heading;
+            std::wstring body;
+            std::vector<DialogButton> buttons;
+            std::vector<Action> actions;
+            if (check->programs.empty()) {
+                bool unsure = check->held || check->failed > 0;
+                if (check->held) {
+                    heading = name + (single ? L" is in use" : L" are in use");
+                    body = check->heldFolder
+                               ? L"No program has a file in it open, but one "
+                                 L"has the folder itself open, and Windows "
+                                 L"doesn't say which. It's often a terminal "
+                                 L"that is in this folder."
+                               : L"Something has it open, but Windows doesn't "
+                                 L"say what.";
+                } else if (check->failed > 0) {
+                    heading = L"Windows couldn't check " +
+                              std::wstring(check->failed == check->files
+                                               ? name
+                                               : L"some of the files");
+                    body = L"No program was found using the others.";
+                    if (check->failed == check->files) {
+                        body = L"";
+                    }
+                    body += (body.empty() ? L"" : L" ") +
+                            std::wstring(L"Windows error ") +
+                            std::to_wstring(check->error) + L".";
+                } else {
+                    heading = L"No program is using " + name;
+                    body = !folders ? L"Nothing on this PC has it open."
+                           : check->files == 0
+                               ? L"There are no files in it."
+                               : L"DualPane checked " +
+                                     CountText(static_cast<int>(check->files),
+                                               L"file", L"files") +
+                                     L".";
+                    if (!single && !folders) {
+                        body = L"Nothing on this PC has them open.";
+                    }
+                }
+                if (retry && !unsure) {
+                    buttons.push_back({kGlyphMove, L"Try again"});
+                    actions.push_back(Retry);
+                } else if (unsure) {
+                    buttons.push_back({kGlyphRefresh, L"Check again"});
+                    actions.push_back(Recheck);
+                }
+            } else {
+                size_t count = CountPrograms(check->programs);
+                heading = (folders ? L"Files in " + name + L" are open in "
+                                   : name + (single ? L" is open in "
+                                                    : L" are open in ")) +
+                          CountText(static_cast<int>(count), L"program",
+                                    L"programs");
+                body = ProgramLines(check->programs, folders || !single) +
+                       L"\n\nUntil it's closed there, Windows may not let you "
+                       L"move, rename or delete it.";
+                if (!closable.empty()) {
+                    body += L"\n\nClosing it here closes the whole program, not "
+                            L"just this file. It asks about unsaved work "
+                            L"first, as when you click its X.";
+                }
+                if (explorer) {
+                    body += L"\n\nDualPane doesn't close Windows Explorer, "
+                            L"which also runs the desktop. Close its folder "
+                            L"windows, or select another file in them.";
+                }
+                if (leftAlone) {
+                    body += L"\n\nDualPane doesn't close Windows' own programs "
+                            L"and services. They often let go by themselves "
+                            L"after a moment.";
+                }
+                if (noAccess) {
+                    body += L"\n\nDualPane isn't allowed to close programs "
+                            L"that run as administrator or as another user. "
+                            L"Close them yourself, then check again.";
+                }
+                if (!closable.empty()) {
+                    buttons.push_back(
+                        {kGlyphClose,
+                         CountPrograms(closable) == 1 ? L"Close program"
+                                                      : L"Close programs"});
+                    actions.push_back(Close);
+                }
+                if (!endable.empty()) {
+                    buttons.push_back({kGlyphDelete, L"End now..."});
+                    actions.push_back(EndNow);
+                }
+                if (buttons.size() < 2) {
+                    buttons.push_back({kGlyphRefresh, L"Check again"});
+                    actions.push_back(Recheck);
+                }
+            }
+            if (check->limited) {
+                body += L"\n\nThere are more files in it: only the first " +
+                        std::to_wstring(kLocksMaxFiles) + L" were checked.";
+            }
+            if (std::any_of(paths.begin(), paths.end(), IsNetworkPath)) {
+                body += L"\n\nIt's on a network drive. Windows can't say "
+                        L"whether another computer has it open.";
+            }
+            buttons.push_back({kGlyphCheck, L"Done"});
+            actions.push_back(Done);
+
+            int answer = ShowMessage(heading, body, buttons,
+                                     static_cast<int>(actions.size()) - 1);
+            Action action = answer < 0 ? Done : actions[answer];
+            if (action == Done) {
+                break;
+            }
+            if (action == Retry) {
+                again = true;
+                break;
+            }
+            if (action == Close) {
+                asked.insert(asked.end(), closable.begin(), closable.end());
+                RunFileTask(
+                    L"Waiting for it to close", 0,
+                    [closable](FileTask& task) {
+                        filelocks::AskToClose(closable, task.cancel);
+                    },
+                    L"If the program asks whether to save your work, answer it "
+                    L"first. To keep it open after all, choose Stop waiting.",
+                    L"Stop waiting");
+            } else if (action == EndNow) {
+                EndPrograms(endable);
+            }
+            if (!RunLockCheck(check)) {
+                break;
+            }
+        }
+    }
+    if (again && retry) {
+        retry();
+    }
+}
+
+void OfferWhatsUsing(const std::vector<std::wstring>& paths,
+                     const std::function<void()>& retry) {
+    // Most of the time everything worked, or the user chose to skip items:
+    // only go on for what is still there and can't be moved.
+    std::vector<std::wstring> stuck;
+    for (const std::wstring& path : paths) {
+        DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        PCWSTR extension = PathFindExtensionW(path.c_str());
+        // Windows doesn't call running programs "in use", and a folder is
+        // stuck because of what's in it.
+        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) || filelocks::IsHeld(path) ||
+            _wcsicmp(extension, L".exe") == 0 ||
+            _wcsicmp(extension, L".dll") == 0) {
+            stuck.push_back(path);
+        }
+    }
+    if (stuck.empty()) {
+        return;
+    }
+    auto check = std::make_shared<LockCheck>();
+    check->paths = stuck;
+    {
+        PreviewPause pause;
+        if (!RunLockCheck(check)) {
+            return;
+        }
+    }
+    if (!check->programs.empty() || check->held) {
+        ShowWhatsUsing(stuck, retry, check);
+    }
+}
+
+void AddLocksMenu(HMENU menu, const std::vector<std::wstring>& paths) {
+    // Not for whole drives.
+    if (paths.empty() ||
+        std::any_of(paths.begin(), paths.end(), [](const std::wstring& path) {
+            return path.size() <= 3 || path.back() == L'\\';
+        })) {
+        return;
+    }
+    AddCompactCommand(menu, kLocksShow,
+                      paths.size() > 1         ? L"What's using these items?"
+                      : IsFolderPath(paths[0]) ? L"What's using this folder?"
+                                               : L"What's using this file?",
+                      kGlyphLock);
+}
+
+bool HandleLocksCommand(UINT command, const std::vector<std::wstring>& paths) {
+    if (command != kLocksShow) {
+        return false;
+    }
+    ShowWhatsUsing(paths);
+    return true;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

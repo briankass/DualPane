@@ -1,0 +1,30 @@
+# Checks the parts of DualPane that need a real Windows PC: finding and
+# closing the programs that have a file open.
+name: Test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/file_locks.h"
+      - "tests/**"
+      - ".github/workflows/test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          g++ -std=c++20 -O1 -Wall -municode -DUNICODE -D_UNICODE \
+            -D_WIN32_WINNT=0x0A00 tests/file_locks_test.cpp \
+            -o file_locks_test.exe -static -lrstrtmgr
+      - name: Test
+        shell: bash
+        run: ./file_locks_test.exe
