@@ -1812,6 +1812,8 @@ int CrumbHitTest(Pane* pane, POINT pt) {
 void DrawGlyph(HDC dc, WCHAR glyph, HFONT font, RECT rc, COLORREF color) {
     WCHAR text[2] = {glyph, 0};
     HGDIOBJ old = SelectObject(dc, font);
+    // When Windows redraws a single menu item, the DC starts out opaque.
+    SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, color);
     DrawTextW(dc, text, 1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dc, old);
@@ -13489,10 +13491,14 @@ void ShowSizesOf(SizesDialog& dialog, int index, int select = -1) {
                            : ShortName(ItemName(node.path), 60)) +
         (node.path.empty() ? L" take up " : L" takes up ") +
         FormatBytes(node.size);
-    dialog.hint = CountLarge(node.files, L"file", L"files") + L" in " +
-                  CountLarge(node.folders, L"folder", L"folders") +
+    dialog.hint = CountLarge(node.files, L"file", L"files") +
+                  (node.folders ? L" in " + CountLarge(node.folders, L"folder",
+                                                       L"folders")
+                                : L"") +
                   (node.path.empty() ? L"" : L"  \u00B7  " + node.path);
-    dialog.summary = L"Double-click a folder to see what's in it.";
+    dialog.summary = node.children.empty()
+                         ? L""
+                         : L"Double-click a folder to see what's in it.";
     if (node.onlineOnly) {
         dialog.summary =
             CountLarge(node.onlineOnly, L"file is", L"files are") +
@@ -13947,8 +13953,8 @@ void ShowOpenFolderSizes() {
 }
 
 void AddSizesMenu(HMENU menu, const std::vector<std::wstring>& paths) {
-    if (std::none_of(paths.begin(), paths.end(), IsFolderPath)) {
-        return;  // The status bar shows the size of files
+    if (paths.empty() || (paths.size() == 1 && !IsFolderPath(paths[0]))) {
+        return;  // The status bar shows the size of one file
     }
     AddCompactCommand(menu, kSizesShow,
                       paths.size() == 1 ? L"Folder size" : L"Sizes of these",
