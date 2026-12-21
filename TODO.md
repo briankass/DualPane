@@ -2,22 +2,6 @@
 
 Ideas that are planned but not built yet, in the suggested order.
 
-## 3.7: Terminal, checksums and comparing files
-
-- [ ] **Open in Terminal.** Ctrl+` and a menu item open the active pane's
-      folder in Windows Terminal, PowerShell, Command Prompt or Git Bash
-      (only the ones installed are listed).
-  - [ ] An "as administrator" choice, through Windows' usual UAC prompt.
-  - [ ] Remember which one Ctrl+` opens.
-- [ ] **Checksums.** Copy SHA-256 from the right-click menu, and Verify
-      checksum, which compares a file with a pasted value. Uses Windows'
-      BCrypt, with progress and Cancel for large files.
-- [ ] **Compare two files.** One selected in each pane, or two in the same
-      pane. Different sizes answer at once; otherwise the bytes are compared
-      directly, stopping at the first difference.
-- [ ] **Compare by content in Sync.** Uses the same comparison, for files
-      whose name, size and date match.
-
 ## 3.8: What's using this file?
 
 - [ ] Show which programs have a file open (Windows' Restart Manager), and

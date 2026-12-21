@@ -63,7 +63,11 @@ folder. First it compares the two folders and shows what it will do:
   running Sync again doesn't pile up copies.
 
 **Include subfolders** compares and copies the folders inside too (on by
-default). **Reverse direction** swaps which way it copies. Click **Sync** to
+default). **Compare contents** reads both files when they have the same name and
+size, instead of going by the date: a file whose date changed but not its
+contents isn't copied again, and a difference the date doesn't show is found.
+It's slower, because it reads the files. Files that are only in the cloud are
+still compared by date, so Sync doesn't download them. **Reverse direction** swaps which way it copies. Click **Sync** to
 start; Windows shows its usual progress window, and Ctrl+Z undoes it.
 
 Windows' own `desktop.ini` and `Thumbs.db` files, system files and folder
@@ -145,7 +149,9 @@ DualPane draws one that looks and works the same way:
   it's installed) and Delete. Copy puts the items on the clipboard;
   right-click it to copy them to the other pane instead. Move moves them to
   the other pane.
-* Open, Open in other pane (folders), Open with, Copy as path
+* Open, Open in other pane and [Open in Terminal](#terminal) (folders), Open
+  with, [Convert to](#converting-files), [Checksum and
+  compare](#checksums-and-comparing-files) (files), Copy as path
   (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
   (folders) and Properties.
 * **App extensions:** what other apps add to the menu, such as Quick Share,
@@ -266,6 +272,36 @@ Balanced or Smaller files). DualPane remembers them.
 FFmpeg is licensed under the GPL version 3; `FFmpeg-NOTICE.txt` and
 `FFmpeg-LICENSE.txt` in the zip say where its source code is.
 
+## Checksums and comparing files
+
+Right-click files and choose **Checksum and compare**:
+
+* **Copy SHA-256** puts the file's checksum on the clipboard. With several
+  files selected, it copies a list with each file's name.
+* **Verify copied checksum** checks a download. Copy the checksum from the
+  website first; DualPane finds it in the copied text and works out which
+  kind it is (MD5, SHA-1, SHA-256, SHA-384 or SHA-512). If you copy a whole
+  list, it uses the line with the file's name.
+* **Compare** tells you whether two files are identical, byte for byte. Select
+  one file in each pane, or two in the same pane. It stops at the first
+  difference, so files that differ usually answer right away.
+
+Large files show progress and can be cancelled.
+
+## Terminal
+
+**Ctrl+`** (the key left of 1) opens the active pane's folder in a terminal, and
+**Ctrl+Shift+`** opens it as administrator, after Windows asks you.
+
+**⋯ > Open in Terminal** lists the terminals on the PC: Windows Terminal,
+PowerShell 7, Windows PowerShell, Command Prompt and Git Bash. **Ctrl+` opens**
+there picks which one the shortcut uses. Right-clicking a folder has **Open in
+Terminal** too, for that folder.
+
+Windows doesn't show mapped network drives (like `N:`) to programs running as
+administrator, so an administrator terminal may not be able to open a folder on
+one.
+
 ## Updates
 
 DualPane checks GitHub for a newer version a few seconds after it starts. If
@@ -292,7 +328,7 @@ DualPane keeps its settings in `DualPane.ini` next to the .exe. If that folder
 can't be written to, it uses `%APPDATA%\DualPane\DualPane.ini` instead. It
 remembers each pane's folder, the window position and size, the divider
 position, the active pane, your favorites, recent folders, the Quick
-Share button's folder and the Convert to choices.
+Share button's folder, the terminal Ctrl+` opens and the Convert to choices.
 
 To show a navigation pane (the folder tree) in each pane, choose
 **View > Navigation pane**. DualPane remembers it.

@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "file_check.h"
 #include "update_check.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -96,6 +97,7 @@ constexpr WCHAR kGlyphCheckbox = 0xE739;
 constexpr WCHAR kGlyphCheckboxChecked = 0xE73A;
 constexpr WCHAR kGlyphStarFilled = 0xE735;
 constexpr WCHAR kGlyphHistory = 0xE81C;
+constexpr WCHAR kGlyphTerminal = 0xE756;
 
 // Menu commands for the Sort and View menus.
 enum : UINT {
@@ -417,6 +419,9 @@ void ShowRecentFiles(Pane* pane);
 void ApplyRecentSort(Pane* pane);
 void SetInboxButtonShown(bool show);
 bool ShowBatchRename(Pane* pane);
+void AppendTerminalMenu(HMENU menu, Pane* pane);
+bool HandleTerminalCommand(UINT command, const std::wstring& folder);
+std::wstring TerminalFolder(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
 constexpr UINT kPreviewReady = WM_APP + 2;
 void LayoutMain();
@@ -3353,14 +3358,17 @@ struct SyncJob {
     std::wstring source;
     std::wstring destination;
     bool subfolders = true;
+    bool contents = false;  // Compare what's in the files, not their dates
 
     std::atomic<bool> cancel{false};
     std::atomic<int> checked{0};
+    std::atomic<uint64_t> bytesRead{0};
 
     // Filled by the scan thread; read once it's done.
     std::vector<SyncItem> items;
     int sameCount = 0;
     int unreadable = 0;
+    int byDateOnly = 0;  // Contents wanted, but couldn't be read
 };
 
 struct DirEntry {
@@ -3368,6 +3376,7 @@ struct DirEntry {
     bool isFolder = false;
     ULONGLONG size = 0;
     ULONGLONG modified = 0;
+    DWORD attributes = 0;
 };
 
 ULONGLONG FileTimeValue(const FILETIME& time) {
@@ -3418,6 +3427,7 @@ bool ListFolder(const std::wstring& folder,
         entry.size = (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) |
                      data.nFileSizeLow;
         entry.modified = FileTimeValue(data.ftLastWriteTime);
+        entry.attributes = data.dwFileAttributes;
         entries.push_back(std::move(entry));
     } while (FindNextFileW(find, &data));
     FindClose(find);
@@ -3430,6 +3440,39 @@ bool SameFile(const DirEntry& a, const DirEntry& b) {
                                                    : b.modified - a.modified;
     return !a.isFolder && !b.isFolder && a.size == b.size &&
            difference <= 20000000ULL;
+}
+
+// Whether a file is already there. By size and date, or, if asked, by reading
+// both files: then a changed date alone doesn't matter, and a difference the
+// date doesn't show is found.
+bool AlreadyThere(SyncJob& job,
+                  const DirEntry& source,
+                  const std::wstring& sourceFolder,
+                  const DirEntry& there,
+                  const std::wstring& thereFolder) {
+    if (!job.contents || source.isFolder || there.isFolder ||
+        source.size != there.size) {
+        return SameFile(source, there);
+    }
+    // Reading a file that's only in the cloud would download it.
+    if (!((source.attributes | there.attributes) &
+          filecheck::kOnlineOnlyAttributes)) {
+        filecheck::Comparison comparison = filecheck::CompareFiles(
+            sourceFolder + L"\\" + source.name, thereFolder + L"\\" + there.name,
+            job.cancel, [&job](uint64_t bytes) { job.bytesRead += bytes; });
+        switch (comparison.result) {
+            case filecheck::Compared::Same:
+            case filecheck::Compared::SameFile:
+                return true;
+            case filecheck::Compared::Different:
+            case filecheck::Compared::DifferentSize:
+                return false;
+            default:
+                break;
+        }
+    }
+    job.byDateOnly++;
+    return SameFile(source, there);
 }
 
 void SplitName(const std::wstring& name,
@@ -3541,7 +3584,8 @@ void ScanForSync(SyncJob& job, const std::wstring& relative) {
             job.items.push_back(std::move(item));
             continue;
         }
-        if (SameFile(entry, *match->second)) {
+        if (AlreadyThere(job, entry, sourceFolder, *match->second,
+                         destinationFolder)) {
             job.sameCount++;
             continue;
         }
@@ -3560,7 +3604,8 @@ void ScanForSync(SyncJob& job, const std::wstring& relative) {
             std::wstring lower = LowerCase(candidate);
             auto variant = there.find(lower);
             if (variant != there.end()) {
-                if (SameFile(entry, *variant->second)) {
+                if (AlreadyThere(job, entry, sourceFolder, *variant->second,
+                                 destinationFolder)) {
                     alreadyThere = true;
                     break;
                 }
@@ -3594,6 +3639,7 @@ enum : int {
     ID_SYNC_CANCEL,
     ID_SYNC_SUBFOLDERS,
     ID_SYNC_REVERSE,
+    ID_SYNC_CONTENTS,
 };
 
 struct SyncDialog {
@@ -3603,6 +3649,7 @@ struct SyncDialog {
     HWND cancelButton = nullptr;
     HWND subfoldersButton = nullptr;
     HWND reverseButton = nullptr;
+    HWND contentsButton = nullptr;
     HFONT boldFont = nullptr;
 
     Pane* sourcePane = nullptr;
@@ -3610,6 +3657,7 @@ struct SyncDialog {
     std::wstring source;
     std::wstring destination;
     bool subfolders = true;
+    bool contents = false;
 
     std::shared_ptr<SyncJob> job;
     UINT generation = 0;  // Which scan is current
@@ -3672,6 +3720,7 @@ void StartSyncScan(SyncDialog* dialog) {
     job->source = dialog->source;
     job->destination = dialog->destination;
     job->subfolders = dialog->subfolders;
+    job->contents = dialog->contents;
     dialog->job = job;
     UINT generation = ++dialog->generation;
     dialog->scanning = true;
@@ -3762,6 +3811,11 @@ void OnSyncScanDone(SyncDialog* dialog) {
                   CountText(job.unreadable, L"folder", L"folders") +
                   L" couldn't be read and were skipped.";
     }
+    if (job.byDateOnly) {
+        status += L" " +
+                  CountText(job.byDateOnly, L"file was", L"files were") +
+                  L" compared by date only (in use, or only in the cloud).";
+    }
     status += L" Nothing in the destination is replaced or deleted.";
     dialog->status = status;
 
@@ -3778,7 +3832,11 @@ void UpdateSyncHeader(SyncDialog* dialog) {
     SetPropW(dialog->subfoldersButton, L"glyph",
              reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(
                  dialog->subfolders ? kGlyphCheckboxChecked : kGlyphCheckbox)));
+    SetPropW(dialog->contentsButton, L"glyph",
+             reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(
+                 dialog->contents ? kGlyphCheckboxChecked : kGlyphCheckbox)));
     InvalidateRect(dialog->subfoldersButton, nullptr, FALSE);
+    InvalidateRect(dialog->contentsButton, nullptr, FALSE);
     InvalidateRect(dialog->window, nullptr, FALSE);
 }
 
@@ -3818,6 +3876,9 @@ void PaintSyncDialog(SyncDialog* dialog, HDC dc) {
         status = L"Comparing the folders... " +
                  CountText(dialog->job->checked, L"file", L"files") +
                  L" checked";
+        if (dialog->contents) {
+            status += L", " + FormatBytes(dialog->job->bytesRead) + L" read";
+        }
     }
     SelectObject(dc, g.textFont);
     SetTextColor(dc, g.colors.text);
@@ -3940,6 +4001,11 @@ LRESULT CALLBACK SyncWndProc(HWND hWnd,
                     UpdateSyncHeader(dialog);
                     StartSyncScan(dialog);
                     return 0;
+                case ID_SYNC_CONTENTS:
+                    dialog->contents = !dialog->contents;
+                    UpdateSyncHeader(dialog);
+                    StartSyncScan(dialog);
+                    return 0;
                 case ID_SYNC_REVERSE:
                     std::swap(dialog->source, dialog->destination);
                     std::swap(dialog->sourcePane, dialog->destinationPane);
@@ -4035,6 +4101,7 @@ void ShowSyncDialog() {
         return;
     }
     dialog.subfolders = ReadIniInt(L"SyncSubfolders", 1) != 0;
+    dialog.contents = ReadIniInt(L"SyncCompareContents", 0) != 0;
 
     LOGFONTW bold = {};
     GetObjectW(g.textFont, sizeof(bold), &bold);
@@ -4098,10 +4165,16 @@ void ShowSyncDialog() {
                    margin - S(6), optionsTop);
     RECT subfoldersRect;
     GetWindowRect(dialog.subfoldersButton, &subfoldersRect);
+    int optionsX =
+        margin - S(6) + (subfoldersRect.right - subfoldersRect.left) + S(8);
+    dialog.contentsButton =
+        makeButton(ID_SYNC_CONTENTS, kGlyphCheckbox,
+                   L"Compare contents (slower)", optionsX, optionsTop);
+    RECT contentsRect;
+    GetWindowRect(dialog.contentsButton, &contentsRect);
     dialog.reverseButton = makeButton(
         ID_SYNC_REVERSE, kGlyphSwap, L"Reverse direction",
-        margin - S(6) + (subfoldersRect.right - subfoldersRect.left) + S(8),
-        optionsTop);
+        optionsX + (contentsRect.right - contentsRect.left) + S(8), optionsTop);
 
     dialog.list = CreateWindowExW(
         0, WC_LISTVIEWW, L"",
@@ -4199,6 +4272,7 @@ void ShowSyncDialog() {
     DeleteObject(dialog.boldFont);
     SetActiveWindow(g.main);
     WriteIniInt(L"SyncSubfolders", dialog.subfolders ? 1 : 0);
+    WriteIniInt(L"SyncCompareContents", dialog.contents ? 1 : 0);
     if (quit) {
         PostQuitMessage(static_cast<int>(msg.wParam));
         return;
@@ -5716,6 +5790,7 @@ void ShowMoreMenu() {
     AppendMenuW(menu, MF_STRING, IDM_RECENT, L"Recent files");
     AppendMenuItem(menu, IDM_SHOW_INBOX, L"Show the Quick Share button",
                    g.showInbox, false);
+    AppendTerminalMenu(menu, ActivePane());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for updates");
     AppendMenuItem(menu, IDM_AUTO_UPDATES,
@@ -5735,6 +5810,9 @@ void ShowMoreMenu() {
         menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
         rc.right, rc.bottom, g.main, &params);
     DestroyMenu(menu);
+    if (HandleTerminalCommand(command, TerminalFolder(ActivePane()))) {
+        return;
+    }
 
     switch (command) {
         case IDM_CHECK_UPDATES:
@@ -6382,6 +6460,40 @@ LRESULT CALLBACK CompactMenuFilter(int code, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(g_compact.hook, code, wParam, lParam);
 }
 
+bool SetClipboardText(const std::wstring& text) {
+    if (!OpenClipboard(g.main)) {
+        return false;
+    }
+    EmptyClipboard();
+    bool ok = false;
+    size_t bytes = (text.size() + 1) * sizeof(WCHAR);
+    if (HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        memcpy(GlobalLock(memory), text.c_str(), bytes);
+        GlobalUnlock(memory);
+        ok = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+        if (!ok) {
+            GlobalFree(memory);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+std::wstring ClipboardText() {
+    std::wstring text;
+    if (!OpenClipboard(g.main)) {
+        return text;
+    }
+    if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* chars = static_cast<PCWSTR>(GlobalLock(data))) {
+            text.assign(chars, wcsnlen(chars, GlobalSize(data) / sizeof(WCHAR)));
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    return text;
+}
+
 void CopyItemPaths(IShellItemArray* items) {
     DWORD count = 0;
     if (!items || FAILED(items->GetCount(&count)) || count == 0) {
@@ -6401,19 +6513,9 @@ void CopyItemPaths(IShellItemArray* items) {
             CoTaskMemFree(path);
         }
     }
-    if (text.empty() || !OpenClipboard(g.main)) {
-        return;
+    if (!text.empty()) {
+        SetClipboardText(text);
     }
-    EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(WCHAR);
-    if (HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-        memcpy(GlobalLock(memory), text.c_str(), bytes);
-        GlobalUnlock(memory);
-        if (!SetClipboardData(CF_UNICODETEXT, memory)) {
-            GlobalFree(memory);
-        }
-    }
-    CloseClipboard();
 }
 
 // Ctrl+Shift+C, as in File Explorer.
@@ -6511,6 +6613,11 @@ bool HandleConvertCommand(UINT command,
                           Pane* pane,
                           const std::vector<std::wstring>& files);
 constexpr WCHAR kGlyphConvertMenu = 0xE8AB;
+void AddCheckMenu(HMENU menu, Pane* pane, const std::vector<std::wstring>& files);
+bool HandleCheckCommand(UINT command,
+                        Pane* pane,
+                        const std::vector<std::wstring>& files);
+void AddTerminalMenu(HMENU menu);
 
 // Shows DualPane's menu for the selected items. Returns false to let the
 // folder view show its own menu instead (with nothing selected, it shows the
@@ -6725,6 +6832,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     if (singleFolder) {
         AddCompactCommand(menu, IDC_OPEN_OTHER_PANE, L"Open in other pane",
                           kGlyphOpenPane, L"Ctrl+M");
+        if (!firstPath.empty()) {
+            AddTerminalMenu(menu);
+        }
     }
     if (allFiles) {
         HMENU openWith = CreateCompactPopup();
@@ -6762,6 +6872,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         item->text = L"Convert to";
         item->glyph = kGlyphConvertMenu;
         AddCompactItem(menu, 0, std::move(item), convert);
+    }
+    if (filePaths.size() == count) {  // Only files selected
+        AddCheckMenu(menu, pane, filePaths);
     }
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
@@ -6838,7 +6951,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     g_compact.items.clear();
 
     HWND owner = viewWindow ? viewWindow : source;
-    if (HandleConvertCommand(command, pane, filePaths)) {
+    if (HandleConvertCommand(command, pane, filePaths) ||
+        HandleCheckCommand(command, pane, filePaths) ||
+        HandleTerminalCommand(command, firstPath)) {
         // Done
     } else if (command >= kClassicFirst && command <= kClassicLast) {
         InvokeClassicCommand(contextMenu.Get(), owner, command, pt);
@@ -10965,6 +11080,628 @@ bool HandleConvertCommand(UINT command,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Checksums and comparing files (the reading is in file_check.h)
+
+// Work on a background thread that the user may have to wait for.
+struct FileTask {
+    std::atomic<bool> cancel{false};
+    std::atomic<HWND> window{nullptr};  // The progress dialog, once shown
+    std::atomic<bool> finished{false};
+    uint64_t total = 0;                 // Bytes to read
+    std::atomic<uint64_t> read{0};
+    std::atomic<int> percent{-1};
+
+    void Add(uint64_t bytes) {
+        uint64_t now = read += bytes;
+        int value = total ? static_cast<int>(
+                                std::min<uint64_t>(100, now * 100 / total))
+                          : 0;
+        if (percent.exchange(value) != value) {
+            if (HWND target = window) {
+                PostMessageW(target, kDialogProgress, value, 0);
+            }
+        }
+    }
+};
+
+// Runs the work, showing a dialog with progress and Cancel if it takes more
+// than a moment. Returns false if it was cancelled. The work can outlive the
+// call then, so it must own what it uses.
+bool RunFileTask(const std::wstring& heading,
+                 uint64_t total,
+                 std::function<void(FileTask&)> work) {
+    auto task = std::make_shared<FileTask>();
+    task->total = total;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::shared_ptr<void> event(done, [](HANDLE h) {
+        if (h) {
+            CloseHandle(h);
+        }
+    });
+    std::thread([task, event, work = std::move(work)]() {
+        work(*task);
+        task->finished = true;
+        SetEvent(event.get());
+        if (HWND target = task->window) {
+            PostMessageW(target, kDialogFinish, kDialogFinished, 0);
+        }
+    }).detach();
+    if (WaitForSingleObject(done, 300) == WAIT_OBJECT_0) {
+        return true;
+    }
+
+    MessageDialog progress;
+    progress.heading = heading;
+    progress.progressBody = L"Reading " + FormatBytes(total) + L"...";
+    progress.body = progress.progressBody;
+    progress.buttons = {{kGlyphClose, L"Cancel"}};
+    progress.start = [task](HWND window) {
+        task->window = window;
+        if (task->finished) {  // Finished just before it could be told
+            PostMessageW(window, kDialogFinish, kDialogFinished, 0);
+        }
+    };
+    int result = ShowMessageDialog(progress);
+    task->window = nullptr;
+    if (result != kDialogFinished) {
+        task->cancel = true;
+        return false;
+    }
+    return true;
+}
+
+std::wstring FileNameOf(const std::wstring& path) {
+    return path.substr(path.find_last_of(L'\\') + 1);
+}
+
+uint64_t FileSizeOf(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        return 0;
+    }
+    return (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
+           data.nFileSizeLow;
+}
+
+std::wstring ReadErrorText(const std::wstring& path, DWORD error) {
+    std::wstring name = L"\"" + FileNameOf(path) + L"\"";
+    switch (error) {
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_LOCK_VIOLATION:
+            return name + L" is in use by another program.";
+        case ERROR_ACCESS_DENIED:
+            return L"Windows doesn't let you read " + name + L".";
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:
+            return name + L" isn't there any more.";
+    }
+    return name + L" couldn't be read (Windows error " +
+           std::to_wstring(error) + L").";
+}
+
+// A checksum has no spaces to wrap at, so dialogs show it on several lines.
+std::wstring ChecksumLines(const std::wstring& hex) {
+    std::wstring lines;
+    for (size_t i = 0; i < hex.size(); i += 32) {
+        lines += (i ? L"\n" : L"") + hex.substr(i, 32);
+    }
+    return lines;
+}
+
+// The files (not folders) selected in a pane.
+std::vector<std::wstring> SelectedFiles(Pane* pane) {
+    std::vector<std::wstring> files;
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IShellItemArray> items;
+    DWORD count = 0;
+    if (!pane || !pane->browser ||
+        FAILED(pane->browser->GetCurrentView(
+            IID_PPV_ARGS(folderView.Put()))) ||
+        FAILED(folderView->GetSelection(FALSE, items.Put())) || !items ||
+        FAILED(items->GetCount(&count))) {
+        return files;
+    }
+    for (DWORD i = 0; i < count; i++) {
+        ComPtr<IShellItem> item;
+        PWSTR path = nullptr;
+        if (FAILED(items->GetItemAt(i, item.Put())) ||
+            FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+            continue;
+        }
+        DWORD attributes = GetFileAttributesW(path);
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            files.push_back(path);
+        }
+        CoTaskMemFree(path);
+    }
+    return files;
+}
+
+void CopyChecksums(const std::vector<std::wstring>& files) {
+    struct State {
+        std::vector<std::wstring> files;
+        std::vector<std::wstring> checksums;
+        std::wstring error;
+    };
+    auto state = std::make_shared<State>();
+    state->files = files;
+    uint64_t total = 0;
+    for (const std::wstring& file : files) {
+        total += FileSizeOf(file);
+    }
+    if (!RunFileTask(L"Working out the checksum", total,
+                     [state](FileTask& task) {
+                         for (const std::wstring& file : state->files) {
+                             std::wstring hex;
+                             DWORD error = 0;
+                             if (filecheck::HashFile(
+                                     file, BCRYPT_SHA256_ALGORITHM, task.cancel,
+                                     [&task](uint64_t n) { task.Add(n); }, hex,
+                                     error) != filecheck::HashResult::Done) {
+                                 state->error = ReadErrorText(file, error);
+                                 return;
+                             }
+                             state->checksums.push_back(hex);
+                         }
+                     })) {
+        return;
+    }
+    if (!state->error.empty()) {
+        ShowMessage(L"Couldn't work out the checksum", state->error,
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+    // One file: just the checksum. Several: a list as sha256sum writes it.
+    std::wstring text;
+    if (files.size() == 1) {
+        text = state->checksums[0];
+    } else {
+        for (size_t i = 0; i < files.size(); i++) {
+            text += state->checksums[i] + L"  " + FileNameOf(files[i]) + L"\r\n";
+        }
+    }
+    if (!SetClipboardText(text)) {
+        ShowMessage(L"Couldn't copy the checksum",
+                    L"Another program is using the clipboard. Try again.",
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+    if (files.size() == 1) {
+        ShowMessage(L"SHA-256 copied",
+                    FileNameOf(files[0]) + L"\n\n" + ChecksumLines(text),
+                    {{kGlyphClose, L"Close"}});
+    } else {
+        ShowMessage(L"SHA-256 copied",
+                    L"The checksums of " +
+                        CountText(static_cast<int>(files.size()), L"file",
+                                  L"files") +
+                        L" are on the clipboard, one per line with the file's "
+                        L"name.",
+                    {{kGlyphClose, L"Close"}});
+    }
+}
+
+// Checks a file against the checksum on the clipboard.
+void VerifyChecksum(const std::wstring& file) {
+    filecheck::Checksum expected =
+        filecheck::FindChecksum(ClipboardText(), FileNameOf(file));
+    if (expected.hex.empty()) {
+        ShowMessage(
+            expected.ambiguous ? L"Which checksum?" : L"Copy the checksum first",
+            expected.ambiguous
+                ? L"The copied text has several checksums, and none is clearly "
+                  L"for \"" + FileNameOf(file) +
+                      L"\". Copy just that file's checksum, then try again."
+                : L"Copy the checksum from the website or message it came in, "
+                  L"then choose Verify copied checksum again. MD5, SHA-1, "
+                  L"SHA-256, SHA-384 and SHA-512 all work.",
+            {{kGlyphClose, L"Close"}});
+        return;
+    }
+    struct State {
+        std::wstring hex;
+        std::wstring error;
+    };
+    auto state = std::make_shared<State>();
+    if (!RunFileTask(L"Checking the file", FileSizeOf(file),
+                     [state, file, expected](FileTask& task) {
+                         DWORD error = 0;
+                         if (filecheck::HashFile(
+                                 file, expected.algorithm, task.cancel,
+                                 [&task](uint64_t n) { task.Add(n); },
+                                 state->hex,
+                                 error) != filecheck::HashResult::Done) {
+                             state->error = ReadErrorText(file, error);
+                         }
+                     })) {
+        return;
+    }
+    if (!state->error.empty()) {
+        ShowMessage(L"Couldn't check the file", state->error,
+                    {{kGlyphClose, L"Close"}});
+    } else if (state->hex == expected.hex) {
+        ShowMessage(L"The checksum matches",
+                    L"\"" + FileNameOf(file) + L"\" matches the copied " +
+                        expected.name + L" checksum.\n\n" +
+                        ChecksumLines(state->hex),
+                    {{kGlyphClose, L"Close"}});
+    } else {
+        ShowMessage(L"The checksum doesn't match",
+                    L"\"" + FileNameOf(file) + L"\" isn't the file this " +
+                        expected.name +
+                        L" checksum was made from. The download may be "
+                        L"damaged or changed, or the checksum may be for "
+                        L"another file.\n\nCopied checksum:\n" +
+                        ChecksumLines(expected.hex) + L"\n\nThis file:\n" +
+                        ChecksumLines(state->hex),
+                    {{kGlyphClose, L"Close"}});
+    }
+}
+
+void CompareTwoFiles(const std::wstring& a, const std::wstring& b) {
+    auto comparison = std::make_shared<filecheck::Comparison>();
+    if (!RunFileTask(L"Comparing the files", FileSizeOf(a),
+                     [comparison, a, b](FileTask& task) {
+                         *comparison = filecheck::CompareFiles(
+                             a, b, task.cancel,
+                             [&task](uint64_t n) { task.Add(n); });
+                     })) {
+        return;
+    }
+    const filecheck::Comparison& c = *comparison;
+    std::wstring paths = a + L"\n" + b;
+    std::wstring heading;
+    std::wstring body;
+    switch (c.result) {
+        case filecheck::Compared::Same:
+            heading = L"The files are identical";
+            body = L"Every byte is the same (" + FormatBytes(c.sizeA) + L").";
+            break;
+        case filecheck::Compared::SameFile:
+            heading = L"These are the same file";
+            body = L"Both names lead to one file on the disk, so changing or "
+                   L"emptying one changes the other.";
+            break;
+        case filecheck::Compared::DifferentSize: {
+            heading = L"The files are different";
+            uint64_t gap = c.sizeA > c.sizeB ? c.sizeA - c.sizeB
+                                             : c.sizeB - c.sizeA;
+            body = L"Their sizes differ by " + FormatBytes(gap) +
+                   L": the first is " + FormatBytes(c.sizeA) +
+                   L" and the second is " + FormatBytes(c.sizeB) + L".";
+            break;
+        }
+        case filecheck::Compared::Different:
+            heading = L"The files are different";
+            body = L"They're the same size (" + FormatBytes(c.sizeA) +
+                   L"), but the contents differ, first at byte " +
+                   std::to_wstring(c.offset + 1) + L".";
+            break;
+        default:
+            heading = L"Couldn't compare the files";
+            body = ReadErrorText(c.failedOnB ? b : a, c.error);
+            break;
+    }
+    ShowMessage(heading, body + L"\n\n" + paths, {{kGlyphClose, L"Close"}});
+}
+
+enum : UINT {
+    kCheckCopy = 0x7300,
+    kCheckVerify,
+    kCheckCompare,
+};
+
+// The two files "Compare" would compare: two selected here, or one here and
+// one in the other pane.
+bool FilesToCompare(Pane* pane,
+                    const std::vector<std::wstring>& files,
+                    std::wstring& a,
+                    std::wstring& b,
+                    bool& otherPane) {
+    otherPane = false;
+    if (files.size() == 2) {
+        a = files[0];
+        b = files[1];
+        return true;
+    }
+    if (files.size() == 1) {
+        std::vector<std::wstring> other = SelectedFiles(g.panes[1 - pane->index]);
+        if (other.size() == 1 &&
+            _wcsicmp(other[0].c_str(), files[0].c_str()) != 0) {
+            a = files[0];
+            b = other[0];
+            otherPane = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void AddCheckMenu(HMENU menu, Pane* pane, const std::vector<std::wstring>& files) {
+    if (files.empty()) {
+        return;
+    }
+    HMENU check = CreateCompactPopup();
+    AddCompactCommand(check, kCheckCopy, L"Copy SHA-256", kGlyphCopy);
+    if (files.size() == 1) {
+        AddCompactCommand(check, kCheckVerify, L"Verify copied checksum",
+                          kGlyphCheck);
+    }
+    std::wstring a, b;
+    bool otherPane = false;
+    AddCompactSeparator(check);
+    if (FilesToCompare(pane, files, a, b, otherPane)) {
+        std::wstring label = L"Compare the two files";
+        if (otherPane) {
+            std::wstring name = FileNameOf(b);
+            if (name.size() > 40) {
+                name = name.substr(0, 26) + L"..." + name.substr(name.size() - 11);
+            }
+            label = L"Compare with \"" + name + L"\" in the other pane";
+        }
+        AddCompactCommand(check, kCheckCompare, label, kGlyphMirror);
+    } else if (files.size() == 1) {
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = L"To compare, select a file in the other pane too";
+        item->disabled = true;
+        AddCompactItem(check, 0, std::move(item));
+    }
+    RemoveTrailingSeparator(check);
+    auto item = std::make_unique<CompactMenuItem>();
+    item->text = L"Checksum and compare";
+    item->glyph = kGlyphCheck;
+    AddCompactItem(menu, 0, std::move(item), check);
+}
+
+bool HandleCheckCommand(UINT command,
+                        Pane* pane,
+                        const std::vector<std::wstring>& files) {
+    if (files.empty()) {
+        return false;
+    }
+    if (command == kCheckCopy) {
+        CopyChecksums(files);
+    } else if (command == kCheckVerify) {
+        VerifyChecksum(files[0]);
+    } else if (command == kCheckCompare) {
+        std::wstring a, b;
+        bool otherPane = false;
+        if (FilesToCompare(pane, files, a, b, otherPane)) {
+            CompareTwoFiles(a, b);
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Opening a folder in a terminal
+
+enum class TerminalKind { WindowsTerminal, PowerShell7, PowerShell, Cmd, GitBash };
+
+struct Terminal {
+    TerminalKind kind;
+    PCWSTR name;
+    PCWSTR key;  // In DualPane.ini
+    std::wstring path;
+};
+
+bool IsProgramThere(const std::wstring& path) {
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// The terminals on this PC, looked for in the places they install to (not on
+// the PATH, since one of these may be started as administrator).
+std::vector<Terminal> InstalledTerminals() {
+    std::wstring localAppData = KnownFolderPath(FOLDERID_LocalAppData);
+    std::wstring programFiles = KnownFolderPath(FOLDERID_ProgramFiles);
+    std::wstring system = KnownFolderPath(FOLDERID_System);
+    std::wstring storeApps = localAppData + L"\\Microsoft\\WindowsApps\\";
+
+    std::vector<std::wstring> gitFolders;
+    for (HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
+        WCHAR folder[MAX_PATH] = {};
+        DWORD size = sizeof(folder);
+        if (RegGetValueW(root, L"SOFTWARE\\GitForWindows", L"InstallPath",
+                         RRF_RT_REG_SZ, nullptr, folder, &size) ==
+                ERROR_SUCCESS &&
+            folder[0]) {
+            gitFolders.push_back(folder);
+        }
+    }
+    gitFolders.push_back(programFiles + L"\\Git");
+
+    struct Candidate {
+        TerminalKind kind;
+        PCWSTR name;
+        PCWSTR key;
+        std::vector<std::wstring> paths;
+    };
+    std::vector<Candidate> candidates = {
+        {TerminalKind::WindowsTerminal, L"Windows Terminal", L"wt",
+         {storeApps + L"wt.exe"}},
+        {TerminalKind::PowerShell7, L"PowerShell 7", L"pwsh",
+         {programFiles + L"\\PowerShell\\7\\pwsh.exe", storeApps + L"pwsh.exe"}},
+        {TerminalKind::PowerShell, L"Windows PowerShell", L"powershell",
+         {system + L"\\WindowsPowerShell\\v1.0\\powershell.exe"}},
+        {TerminalKind::Cmd, L"Command Prompt", L"cmd", {system + L"\\cmd.exe"}},
+        {TerminalKind::GitBash, L"Git Bash", L"gitbash", {}},
+    };
+    for (const std::wstring& folder : gitFolders) {
+        candidates.back().paths.push_back(folder + L"\\git-bash.exe");
+    }
+    std::vector<Terminal> terminals;
+    for (const Candidate& candidate : candidates) {
+        for (const std::wstring& path : candidate.paths) {
+            if (IsProgramThere(path)) {
+                terminals.push_back(
+                    {candidate.kind, candidate.name, candidate.key, path});
+                break;
+            }
+        }
+    }
+    return terminals;
+}
+
+// The one Ctrl+` opens: the one picked, or the first there is.
+size_t DefaultTerminal(const std::vector<Terminal>& terminals) {
+    std::wstring key = ReadIniString(L"Terminal");
+    for (size_t i = 0; i < terminals.size(); i++) {
+        if (key == terminals[i].key) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+// Programs started as administrator don't get the folder to start in from
+// Windows, so each is told in its own way.
+std::wstring TerminalArguments(TerminalKind kind, const std::wstring& folder) {
+    switch (kind) {
+        case TerminalKind::WindowsTerminal:
+            return L"-d " + QuoteArgument(filecheck::TerminalPath(folder));
+        case TerminalKind::PowerShell7:
+        case TerminalKind::PowerShell:
+            return L"-NoExit -Command " +
+                   QuoteArgument(L"Set-Location -LiteralPath " +
+                                 filecheck::PowerShellString(folder));
+        case TerminalKind::Cmd:
+            // pushd also takes network folders, which cd doesn't.
+            return L"/k pushd \"" + folder + L"\"";
+        case TerminalKind::GitBash:
+            return QuoteArgument(L"--cd=" + folder);
+    }
+    return L"";
+}
+
+void OpenTerminal(const Terminal& terminal,
+                  const std::wstring& folder,
+                  bool admin) {
+    std::wstring arguments = TerminalArguments(terminal.kind, folder);
+    SHELLEXECUTEINFOW info = {sizeof(info)};
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.hwnd = g.main;
+    info.lpVerb = admin ? L"runas" : L"open";
+    info.lpFile = terminal.path.c_str();
+    info.lpParameters = arguments.c_str();
+    info.lpDirectory = folder.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&info)) {
+        DWORD error = GetLastError();
+        if (error != ERROR_CANCELLED) {  // "No" to Windows' question
+            ShowMessage(std::wstring(terminal.name) + L" didn't open",
+                        L"Windows couldn't start it in " + folder +
+                            L" (error " + std::to_wstring(error) + L").",
+                        {{kGlyphClose, L"Close"}});
+        }
+    }
+}
+
+// The folder a pane shows, or the one it was searching. Empty if it isn't a
+// folder on a disk (This PC, for one).
+std::wstring TerminalFolder(Pane* pane) {
+    if (pane->inSearchResults && pane->searchOrigin) {
+        return PidlName(pane->searchOrigin.Get(), SIGDN_FILESYSPATH);
+    }
+    Pidl folder = GetPaneFolder(pane);
+    return PidlName(folder.Get(), SIGDN_FILESYSPATH);
+}
+
+void OpenDefaultTerminal(Pane* pane, bool admin) {
+    std::vector<Terminal> terminals = InstalledTerminals();
+    std::wstring folder = TerminalFolder(pane);
+    if (terminals.empty() || folder.empty()) {
+        MessageBeep(MB_ICONINFORMATION);
+        return;
+    }
+    OpenTerminal(terminals[DefaultTerminal(terminals)], folder, admin);
+}
+
+enum : UINT {
+    kTerminalOpenFirst = 0x7400,     // + index into InstalledTerminals
+    kTerminalAdminFirst = 0x7410,
+    kTerminalDefaultFirst = 0x7420,
+    kTerminalLast = 0x742F,
+};
+
+bool HandleTerminalCommand(UINT command, const std::wstring& folder) {
+    if (command < kTerminalOpenFirst || command > kTerminalLast) {
+        return false;
+    }
+    std::vector<Terminal> terminals = InstalledTerminals();
+    size_t index = (command - kTerminalOpenFirst) % 16;
+    if (index >= terminals.size()) {
+        return true;
+    }
+    if (command >= kTerminalDefaultFirst) {
+        WriteIniString(L"Terminal", terminals[index].key);
+    } else {
+        OpenTerminal(terminals[index], folder, command >= kTerminalAdminFirst);
+    }
+    return true;
+}
+
+// "Open in Terminal" on the right-click menu of a folder.
+void AddTerminalMenu(HMENU menu) {
+    std::vector<Terminal> terminals = InstalledTerminals();
+    if (terminals.empty()) {
+        return;
+    }
+    HMENU open = CreateCompactPopup();
+    HMENU admin = CreateCompactPopup();
+    for (size_t i = 0; i < terminals.size(); i++) {
+        UINT index = static_cast<UINT>(i);
+        AddCompactCommand(open, kTerminalOpenFirst + index, terminals[i].name, 0);
+        AddCompactCommand(admin, kTerminalAdminFirst + index, terminals[i].name,
+                          0);
+    }
+    AddCompactSeparator(open);
+    auto adminItem = std::make_unique<CompactMenuItem>();
+    adminItem->text = L"As administrator";
+    adminItem->glyph = kGlyphAdmin;
+    AddCompactItem(open, 0, std::move(adminItem), admin);
+    auto item = std::make_unique<CompactMenuItem>();
+    item->text = L"Open in Terminal";
+    item->glyph = kGlyphTerminal;
+    AddCompactItem(menu, 0, std::move(item), open);
+}
+
+// The same for the pane's own folder, on the "..." menu, with the choice of
+// what Ctrl+` opens.
+void AppendTerminalMenu(HMENU menu, Pane* pane) {
+    std::vector<Terminal> terminals = InstalledTerminals();
+    if (terminals.empty()) {
+        return;
+    }
+    size_t standard = DefaultTerminal(terminals);
+    UINT state = TerminalFolder(pane).empty() ? MF_GRAYED : MF_ENABLED;
+    HMENU open = CreatePopupMenu();
+    HMENU admin = CreatePopupMenu();
+    HMENU choose = CreatePopupMenu();
+    for (size_t i = 0; i < terminals.size(); i++) {
+        UINT index = static_cast<UINT>(i);
+        std::wstring name = terminals[i].name;
+        AppendMenuW(open, MF_STRING | state, kTerminalOpenFirst + index,
+                    (name + (i == standard ? L"\tCtrl+`" : L"")).c_str());
+        AppendMenuW(admin, MF_STRING | state, kTerminalAdminFirst + index,
+                    (name + (i == standard ? L"\tCtrl+Shift+`" : L"")).c_str());
+        AppendMenuItem(choose, kTerminalDefaultFirst + index, name.c_str(),
+                       i == standard, true);
+    }
+    AppendMenuW(open, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(open, MF_POPUP, reinterpret_cast<UINT_PTR>(admin),
+                L"As administrator");
+    AppendMenuW(open, MF_POPUP, reinterpret_cast<UINT_PTR>(choose),
+                L"Ctrl+` opens");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(open),
+                L"Open in Terminal");
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Layout
 
 void LayoutPane(Pane* pane) {
@@ -12249,6 +12986,13 @@ bool HandleAppKeys(const MSG& msg) {
     if (ctrl && shift && !alt && key == 'C' && !inTextBox &&
         PaneFromWindow(msg.hwnd)) {
         CopySelectedPaths(pane);
+        return true;
+    }
+    // Ctrl+`: the key left of 1, whatever the keyboard layout calls it.
+    if (ctrl && !alt && ((msg.lParam >> 16) & 0x1FF) == 0x29) {
+        if (!(msg.lParam & 0x40000000)) {  // Not again while it's held down
+            OpenDefaultTerminal(pane, shift);
+        }
         return true;
     }
     if (alt && !ctrl && !shift && key == 'P') {
