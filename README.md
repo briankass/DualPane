@@ -152,7 +152,8 @@ DualPane draws one that looks and works the same way:
 * Open, Open in other pane and [Open in Terminal](#terminal) (folders), Open
   with, [Convert to](#converting-files), [Checksum and
   compare](#checksums-and-comparing-files) (files), [What's using this
-  file?](#whats-using-this-file), Copy as path
+  file?](#whats-using-this-file), [Find duplicates in
+  it](#finding-duplicate-files) (folders), Copy as path
   (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
   (folders) and Properties.
 * **App extensions:** what other apps add to the menu, such as Quick Share,
@@ -316,6 +317,28 @@ that is in that folder), or whether another computer has a file on a network
 drive open. DualPane's own preview lets go of a file when you move it or check
 what's using it.
 
+## Finding duplicate files
+
+**⋯ > Find duplicate files** looks for identical files in the open folder and
+the folders inside it, or in both panes together. Right-clicking a folder has
+**Find duplicates in it** too. Files are compared by what's in them, not by
+name: first their size, then both ends, and then the whole file (SHA-256).
+
+The list shows the files in groups, with the most wasted space first. Check the
+copies you don't need, or let **Select** do it: all but the newest, all but the
+oldest, or the copies in one of the two panes. **Move to Recycle Bin** removes
+them.
+
+* Nothing is selected until you do it, and one copy of each file always stays.
+  DualPane checks again right before removing anything, and leaves files that
+  changed in the meantime.
+* Network drives and USB sticks have no Recycle Bin. DualPane tells you, and
+  only deletes files there for good if you say so.
+* It leaves out hidden files and folders, Windows' and programs' own folders,
+  empty files, and files that are only online (OneDrive), which it would have
+  to download. Two names for the same file on disk (hard links) don't count as
+  duplicates.
+
 ## Terminal
 
 **Ctrl+`** (the key left of 1) opens the active pane's folder in a terminal, and
@@ -372,8 +395,9 @@ On Linux, or on Windows with [MSYS2](https://www.msys2.org/), install the
 MinGW-w64 toolchain and run `./build.sh`. The result is
 `build/DualPane.exe`.
 
-`tests/file_locks_test.cpp` checks finding and closing programs. It needs a
-real Windows PC, so the Test workflow on GitHub runs it.
+The programs in `tests` check finding and closing programs, and finding
+duplicates. They need a real Windows PC, so the Test workflow on GitHub runs
+them.
 
 To redraw the icon (needs Python with Pillow):
 `python3 tools/make_icon.py src/dualpane.ico`

@@ -12460,10 +12460,10 @@ void UpdateDuplicates(DuplicatesDialog& dialog, bool lastCopy = false) {
         bytes += chosen * (*dialog.groups)[i].size;
     }
     if (count == 0) {
-        dialog.summary = L"Tick the copies you don't need, or use Select. "
-                         L"Nothing is ticked yet.";
+        dialog.summary = L"Check the copies you don't need, or use Select. "
+                         L"Nothing is selected yet.";
     } else {
-        dialog.summary = CountText(count, L"file", L"files") + L" ticked, " +
+        dialog.summary = CountText(count, L"file", L"files") + L" selected, " +
                          FormatBytes(bytes) + L".";
     }
     if (lastCopy) {
@@ -12640,8 +12640,8 @@ LRESULT CALLBACK DuplicatesWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                     switch (info->item.iSubItem) {
                         case 0:  // For screen readers; drawn as a box
                             text = (*dialog->chosen)[row.group][row.file]
-                                       ? L"Ticked"
-                                       : L"Not ticked";
+                                       ? L"Selected"
+                                       : L"Not selected";
                             break;
                         case 1:
                             text = FileNameOf(file.path);
@@ -12838,6 +12838,9 @@ bool ShowDuplicatesList(const std::vector<std::wstring>& folders,
     ListView_SetBkColor(dialog.list, g.colors.editBackground);
     ListView_SetTextBkColor(dialog.list, g.colors.editBackground);
     ListView_SetTextColor(dialog.list, g.colors.text);
+    // An empty picture this tall makes the rows taller.
+    HIMAGELIST spacer = ImageList_Create(1, S(26), ILC_COLOR32, 1, 1);
+    ListView_SetImageList(dialog.list, spacer, LVSIL_SMALL);
     int rest = inner - S(40) - S(150) - S(24);
     PCWSTR columnNames[] = {L"", L"Name", L"Folder", L"Date modified"};
     int columnWidths[] = {S(40), rest * 9 / 20, rest - rest * 9 / 20, S(150)};
