@@ -294,8 +294,13 @@ Large files show progress and can be cancelled.
 When Windows says a file is open in another program, right-click it and choose
 **What's using this file?** DualPane lists the programs that have it open. It
 works for folders too: it checks the files inside (the first 5,000) and shows
-which ones are open. If moving with DualPane or renaming several items leaves
-something behind because it's in use, the list comes up by itself.
+which ones are open.
+
+When you move files to the other pane, DualPane checks this first. If a program
+has one open, **Close and move** closes the program (letting you save) and then
+moves the file. **Move the rest** leaves the open files where they are. If
+renaming several items leaves something behind because it's in use, the list
+comes up by itself too.
 
 * **Close program** asks the program to close, as if you had clicked its X, so
   it can ask you to save first. It closes the whole program, not just the file.

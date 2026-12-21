@@ -18,12 +18,16 @@ void Check(bool ok, const char* what) {
     failures += !ok;
 }
 
+HANDLE g_held = nullptr;
+
 LRESULT CALLBACK HolderProc(HWND window, UINT message, WPARAM wParam,
                             LPARAM lParam) {
     if (message == WM_CLOSE && GetPropW(window, L"stubborn")) {
         return 0;
     }
-    if (message == WM_DESTROY) {
+    WCHAR title[32] = {};
+    GetWindowTextW(window, title, ARRAYSIZE(title));
+    if (message == WM_DESTROY && wcscmp(title, L"lingering") != 0) {
         PostQuitMessage(0);
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -38,12 +42,23 @@ int Hold(const std::wstring& mode, const std::wstring& path,
     if (file == INVALID_HANDLE_VALUE) {
         return 2;
     }
+    if (mode == L"lingering") {
+        SetTimer(nullptr, 0, 100, [](HWND, UINT, UINT_PTR, DWORD) {
+            // Its window is gone but the program stays
+            if (!FindWindowW(L"Holder", L"lingering")) {
+                CloseHandle(g_held);
+                g_held = nullptr;
+                Sleep(60000);
+            }
+        });
+    }
+    g_held = file;
     if (mode != L"plain") {
         WNDCLASSW wc = {};
         wc.lpfnWndProc = HolderProc;
         wc.lpszClassName = L"Holder";
         RegisterClassW(&wc);
-        HWND window = CreateWindowW(L"Holder", L"Holder", WS_OVERLAPPEDWINDOW,
+        HWND window = CreateWindowW(L"Holder", mode.c_str(), WS_OVERLAPPEDWINDOW,
                                     0, 0, 200, 200, nullptr, nullptr, nullptr,
                                     nullptr);
         if (mode == L"stubborn") {
@@ -168,6 +183,7 @@ int wmain(int argc, wchar_t** argv) {
         Check(program && program->kind == Kind::Window, "one has a window");
         ULONGLONG begin = GetTickCount64();
         AskToClose(search.programs, cancel, 10000);
+        printf("closing took %llu ms\n", GetTickCount64() - begin);
         Check(!holder.Running(), "it closes when asked");
         Check(GetTickCount64() - begin < 5000, "without waiting long");
         Check(second.Running(), "the one without a window is left alone");
@@ -181,6 +197,18 @@ int wmain(int argc, wchar_t** argv) {
         Check(program && IsRunning(*program), "one that won't close stays");
         Check(program && End(*program) == ERROR_SUCCESS && !holder.Running(),
               "and can be ended");
+    }
+    {
+        Holder holder(L"lingering", file);
+        Search search{cancel, nullptr, {}};
+        FindUsers(&file, 1, search);
+        ULONGLONG begin = GetTickCount64();
+        AskToClose(search.programs, cancel, 10000,
+                   [&] { return !IsHeld(file); });
+        printf("closing took %llu ms\n", GetTickCount64() - begin);
+        Check(!IsHeld(file), "one that stays without a window lets go");
+        Check(holder.Running() && GetTickCount64() - begin < 2500,
+              "and isn't waited for");
     }
     {
         HANDLE own = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ,

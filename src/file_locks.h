@@ -282,10 +282,13 @@ inline void FindUsers(const std::wstring* files, size_t count, Search& search) {
 
 // Asks the programs to close, as if their X had been clicked, and waits until
 // they have or it's clear that they won't. A program that asks something
-// first (such as whether to save) is brought to the front.
+// first (such as whether to save) is brought to the front. With `enough`, it
+// also stops once that is true and the programs' windows are gone: some stay
+// running for a while without them.
 inline void AskToClose(const std::vector<Program>& programs,
                        const std::atomic<bool>& cancel,
-                       DWORD timeout = 120000) {
+                       DWORD timeout = 120000,
+                       const std::function<bool()>& enough = nullptr) {
     for (const Program& program : programs) {
         if (program.kind != Kind::Window || !IsRunning(program)) {
             continue;
@@ -322,6 +325,9 @@ inline void AskToClose(const std::vector<Program>& programs,
         }
         ULONGLONG now = GetTickCount64();
         if (!visible) {
+            if (enough && enough()) {
+                return;
+            }
             // Closed its windows but stays on in the background.
             if (!hiddenSince) {
                 hiddenSince = now;

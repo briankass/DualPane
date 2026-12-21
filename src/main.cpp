@@ -1321,6 +1321,11 @@ struct PreviewPause {
 void OfferWhatsUsing(const std::vector<std::wstring>& paths,
                      const std::function<void()>& retry);
 
+// Before moving: if programs have some of these open, offers to close them.
+// Returns false to call the move off. `skip` gets the items to leave behind.
+bool FreeForMove(const std::vector<std::wstring>& paths,
+                 std::set<std::wstring>& skip);
+
 // Copies or moves the active pane's selection into the other pane's folder,
 // with the usual Windows progress, conflict and undo handling.
 void TransferSelection(bool move) {
@@ -1426,6 +1431,23 @@ void TransferSelection(bool move) {
         return;
     }
 
+    std::unique_ptr<PreviewPause> pause;
+    std::set<std::wstring> inUse;  // To leave behind
+    if (move) {
+        for (DWORD i = 0; i < count; i++) {
+            if (conflicts[i] && choice == ConflictChoice::Skip) {
+                sources[i].clear();  // It's meant to stay behind
+            }
+        }
+        // A file in the preview can't be moved.
+        pause = std::make_unique<PreviewPause>();
+        std::vector<std::wstring> moving = sources;
+        std::erase(moving, L"");
+        if (!FreeForMove(moving, inUse)) {
+            return;
+        }
+    }
+
     ComPtr<IFileOperation> operation;
     if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
                                 IID_PPV_ARGS(operation.Put())))) {
@@ -1439,7 +1461,7 @@ void TransferSelection(bool move) {
     operation->SetOperationFlags(flags);
 
     HRESULT hr = S_OK;
-    if (conflictCount == 0 && sameFolderCount == 0) {
+    if (conflictCount == 0 && sameFolderCount == 0 && inUse.empty()) {
         hr = move ? operation->MoveItems(selection.Get(), destination.Get())
                   : operation->CopyItems(selection.Get(), destination.Get());
     } else {
@@ -1454,6 +1476,9 @@ void TransferSelection(bool move) {
         }
         bool any = false;
         for (DWORD i = 0; i < count && SUCCEEDED(hr); i++) {
+            if (inUse.count(sources[i])) {
+                continue;
+            }
             std::wstring newName;
             if (inSameFolder[i]) {
                 if (move) {
@@ -1489,20 +1514,14 @@ void TransferSelection(bool move) {
     if (FAILED(hr)) {
         return;
     }
+    operation->PerformOperations();
     if (!move) {
-        operation->PerformOperations();
         return;
     }
-    {
-        PreviewPause pause;  // A file in the preview can't be moved
-        operation->PerformOperations();
-    }
-    for (DWORD i = 0; i < count; i++) {
-        if (conflicts[i] && choice == ConflictChoice::Skip) {
-            sources[i].clear();  // It's meant to stay behind
-        }
-    }
-    std::erase(sources, L"");
+    pause.reset();
+    std::erase_if(sources, [&](const std::wstring& path) {
+        return path.empty() || inUse.count(path);
+    });
     int index = ActivePane()->index;
     OfferWhatsUsing(sources, [index] {
         SetActivePane(index);
@@ -5000,6 +5019,7 @@ struct MessageDialog {
     std::wstring progressBody;  // Shown with " 42%" after it once progress comes
     std::vector<DialogButton> buttons;
     int defaultButton = 0;
+    int width = 480;
     std::function<void(HWND)> start;  // Called once the dialog is showing
 
     HWND window = nullptr;
@@ -5092,7 +5112,7 @@ int ShowMessageDialog(MessageDialog& dialog) {
     dialog.headingFont = CreateFontIndirectW(&headingFont);
 
     int margin = S(24);
-    int width = S(480);
+    int width = S(dialog.width);
     int textWidth = width - 2 * margin;
     int y = margin;
     int headingHeight =
@@ -11996,9 +12016,18 @@ void EndPrograms(const std::vector<filelocks::Program>& programs) {
 
 // Shows the programs that have these files (or files in these folders) open,
 // and offers to close them. `retry` is what to offer once nothing does.
+// With `moving`, it's asked before a move, and ends as soon as nothing keeps
+// the files where they are.
+enum class MoveAnswer { Move, Skip, Cancel };
+struct Moving {
+    bool others = false;  // There are more items, which can be moved
+    MoveAnswer answer = MoveAnswer::Cancel;
+};
+
 void ShowWhatsUsing(const std::vector<std::wstring>& paths,
                     const std::function<void()>& retry = nullptr,
-                    std::shared_ptr<LockCheck> check = nullptr) {
+                    std::shared_ptr<LockCheck> check = nullptr,
+                    Moving* moving = nullptr) {
     if (paths.empty()) {
         return;
     }
@@ -12019,8 +12048,14 @@ void ShowWhatsUsing(const std::vector<std::wstring>& paths,
                 return;
             }
         }
-        enum Action { Close, EndNow, Recheck, Retry, Done };
+        enum Action { Close, EndNow, Recheck, Retry, Skip, Done };
         while (true) {
+            if (moving && (!check->held || check->programs.empty())) {
+                // If it's stuck without Windows knowing why, Windows' own
+                // message is as good as any.
+                moving->answer = MoveAnswer::Move;
+                return;
+            }
             std::vector<filelocks::Program> closable;
             std::vector<filelocks::Program> endable;
             bool explorer = false;
@@ -12108,11 +12143,21 @@ void ShowWhatsUsing(const std::vector<std::wstring>& paths,
                 heading = (folders ? L"Files in " + name + L" are open in "
                                    : name + (single ? L" is open in "
                                                     : L" are open in ")) +
-                          CountText(static_cast<int>(count), L"program",
-                                    L"programs");
-                body = ProgramLines(check->programs, folders || !single) +
+                          (count == 1
+                               ? ShortName(check->programs[0].name, 60)
+                               : CountText(static_cast<int>(count), L"program",
+                                           L"programs"));
+                body = ProgramLines(check->programs, folders || !single);
+                if (moving) {
+                    body += single ? L"\n\nIt can't be moved until it's "
+                                     L"closed there."
+                                   : L"\n\nThey can't be moved until they're "
+                                     L"closed there.";
+                } else {
+                    body +=
                        L"\n\nUntil it's closed there, Windows may not let you "
                        L"move, rename or delete it.";
+                }
                 if (!closable.empty()) {
                     body += L"\n\nClosing it here closes the whole program, not "
                             L"just this file. It asks about unsaved work "
@@ -12135,9 +12180,10 @@ void ShowWhatsUsing(const std::vector<std::wstring>& paths,
                 }
                 if (!closable.empty()) {
                     buttons.push_back(
-                        {kGlyphClose,
-                         CountPrograms(closable) == 1 ? L"Close program"
-                                                      : L"Close programs"});
+                        {moving ? kGlyphMove : kGlyphClose,
+                         moving                         ? L"Close and move"
+                         : CountPrograms(closable) == 1 ? L"Close program"
+                                                        : L"Close programs"});
                     actions.push_back(Close);
                 }
                 if (!endable.empty()) {
@@ -12157,12 +12203,32 @@ void ShowWhatsUsing(const std::vector<std::wstring>& paths,
                 body += L"\n\nIt's on a network drive. Windows can't say "
                         L"whether another computer has it open.";
             }
-            buttons.push_back({kGlyphCheck, L"Done"});
+            if (moving && moving->others) {
+                buttons.push_back({kGlyphForward, L"Move the rest"});
+                actions.push_back(Skip);
+            }
+            if (moving) {
+                buttons.push_back({kGlyphClose, L"Cancel"});
+            } else {
+                buttons.push_back({kGlyphCheck, L"Done"});
+            }
             actions.push_back(Done);
 
-            int answer = ShowMessage(heading, body, buttons,
-                                     static_cast<int>(actions.size()) - 1);
+            MessageDialog dialog;
+            dialog.heading = heading;
+            dialog.body = body;
+            dialog.buttons = buttons;
+            dialog.width = moving ? 580 : 480;
+            // Closing lets the user save first, so it's safe to suggest.
+            dialog.defaultButton = moving && actions[0] == Close
+                                       ? 0
+                                       : static_cast<int>(actions.size()) - 1;
+            int answer = ShowMessageDialog(dialog);
             Action action = answer < 0 ? Done : actions[answer];
+            if (action == Skip) {
+                moving->answer = MoveAnswer::Skip;
+                return;
+            }
             if (action == Done) {
                 break;
             }
@@ -12174,11 +12240,23 @@ void ShowWhatsUsing(const std::vector<std::wstring>& paths,
                 asked.insert(asked.end(), closable.begin(), closable.end());
                 RunFileTask(
                     L"Waiting for it to close", 0,
-                    [closable](FileTask& task) {
-                        filelocks::AskToClose(closable, task.cancel);
+                    [closable, paths, move = moving != nullptr](FileTask& task) {
+                        std::function<bool()> free;
+                        if (move) {
+                            free = [&paths] {
+                                return std::none_of(paths.begin(), paths.end(),
+                                                    filelocks::IsHeld);
+                            };
+                        }
+                        filelocks::AskToClose(closable, task.cancel, 120000,
+                                              free);
                     },
-                    L"If the program asks whether to save your work, answer it "
-                    L"first. To keep it open after all, choose Stop waiting.",
+                    moving ? L"If the program asks whether to save your work, "
+                             L"answer it first. The move goes on once it's "
+                             L"closed."
+                           : L"If the program asks whether to save your work, "
+                             L"answer it first. To keep it open after all, "
+                             L"choose Stop waiting.",
                     L"Stop waiting");
             } else if (action == EndNow) {
                 EndPrograms(endable);
@@ -12226,6 +12304,61 @@ void OfferWhatsUsing(const std::vector<std::wstring>& paths,
     if (!check->programs.empty() || check->held) {
         ShowWhatsUsing(stuck, retry, check);
     }
+}
+
+bool FreeForMove(const std::vector<std::wstring>& paths,
+                 std::set<std::wstring>& skip) {
+    struct State {
+        std::vector<std::wstring> paths;
+        std::vector<std::wstring> held;  // Files, also inside folders
+        std::set<std::wstring> items;    // The items they're in
+    };
+    auto state = std::make_shared<State>();
+    state->paths = paths;
+    bool done = RunFileTask(
+        L"Getting ready to move", 0,
+        [state](FileTask& task) {
+            for (const std::wstring& path : state->paths) {
+                if (task.cancel) {
+                    return;
+                }
+                std::vector<std::wstring> files;
+                if (!IsFolderPath(path)) {
+                    files.push_back(path);
+                } else if (!IsNetworkPath(path)) {  // Slow to look through
+                    bool limited = false;
+                    files = FilesInside({path}, task.cancel, limited);
+                }
+                for (const std::wstring& file : files) {
+                    if (task.cancel) {
+                        return;
+                    }
+                    if (filelocks::IsHeld(file)) {
+                        state->held.push_back(file);
+                        state->items.insert(path);
+                    }
+                }
+            }
+        },
+        L"Checking whether any of the files are in use...");
+    if (!done) {
+        return false;
+    }
+    if (state->held.empty()) {
+        return true;
+    }
+    auto check = std::make_shared<LockCheck>();
+    check->paths = state->held;
+    if (!RunLockCheck(check)) {
+        return false;
+    }
+    Moving moving;
+    moving.others = state->items.size() < paths.size();
+    ShowWhatsUsing(state->held, nullptr, check, &moving);
+    if (moving.answer == MoveAnswer::Skip) {
+        skip = state->items;
+    }
+    return moving.answer != MoveAnswer::Cancel;
 }
 
 void AddLocksMenu(HMENU menu, const std::vector<std::wstring>& paths) {
