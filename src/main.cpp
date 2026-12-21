@@ -36,6 +36,7 @@
 #include "duplicates.h"
 #include "file_check.h"
 #include "file_locks.h"
+#include "folder_sizes.h"
 #include "update_check.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -124,6 +125,7 @@ enum : UINT {
     IDM_SHOW_INBOX,
     IDM_RECENT,
     IDM_DUPLICATES,
+    IDM_SIZES,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -425,6 +427,7 @@ void SetInboxButtonShown(bool show);
 bool ShowBatchRename(Pane* pane);
 void AppendTerminalMenu(HMENU menu, Pane* pane);
 void ShowFindDuplicates();
+void ShowOpenFolderSizes();
 bool HandleTerminalCommand(UINT command, const std::wstring& folder);
 std::wstring TerminalFolder(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
@@ -5059,6 +5062,7 @@ void TogglePreview() {
 
 constexpr UINT kDialogFinish = WM_APP + 10;    // wParam: the result
 constexpr UINT kDialogProgress = WM_APP + 11;  // wParam: percent done
+constexpr UINT kDialogCount = WM_APP + 14;     // wParam: files so far
 constexpr int kDialogFinished = 1000;
 
 struct DialogButton {
@@ -5139,6 +5143,11 @@ LRESULT CALLBACK MessageWndProc(HWND hWnd,
         case kDialogFinish:
             dialog->result = static_cast<int>(wParam);
             dialog->done = true;
+            return 0;
+
+        case kDialogCount:
+            dialog->body = dialog->progressBody + L" " + std::to_wstring(wParam);
+            InvalidateRect(hWnd, &dialog->bodyRect, FALSE);
             return 0;
 
         case kDialogProgress:
@@ -5909,6 +5918,7 @@ void ShowMoreMenu() {
                    g.showInbox, false);
     AppendTerminalMenu(menu, ActivePane());
     AppendMenuW(menu, MF_STRING, IDM_DUPLICATES, L"Find duplicate files...");
+    AppendMenuW(menu, MF_STRING, IDM_SIZES, L"Folder sizes");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for updates");
     AppendMenuItem(menu, IDM_AUTO_UPDATES,
@@ -5952,6 +5962,9 @@ void ShowMoreMenu() {
             break;
         case IDM_DUPLICATES:
             ShowFindDuplicates();
+            break;
+        case IDM_SIZES:
+            ShowOpenFolderSizes();
             break;
         case IDM_SHOW_INBOX:
             SetInboxButtonShown(!g.showInbox);
@@ -6741,6 +6754,10 @@ bool HandleCheckCommand(UINT command,
 void AddTerminalMenu(HMENU menu);
 void AddLocksMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleLocksCommand(UINT command, const std::vector<std::wstring>& paths);
+void AddSizesMenu(HMENU menu, const std::vector<std::wstring>& paths);
+bool HandleSizesCommand(UINT command,
+                        Pane* pane,
+                        const std::vector<std::wstring>& paths);
 void AddDuplicatesMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleDuplicatesCommand(UINT command,
                              Pane* pane,
@@ -7012,6 +7029,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     }
     if (allPaths.size() == count) {
         AddDuplicatesMenu(menu, allPaths);
+        AddSizesMenu(menu, allPaths);
     }
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
@@ -7092,6 +7110,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         HandleCheckCommand(command, pane, filePaths) ||
         HandleLocksCommand(command, allPaths) ||
         HandleDuplicatesCommand(command, pane, allPaths) ||
+        HandleSizesCommand(command, pane, allPaths) ||
         HandleTerminalCommand(command, firstPath)) {
         // Done
     } else if (command >= kClassicFirst && command <= kClassicLast) {
@@ -11226,6 +11245,19 @@ struct FileTask {
     std::atomic<uint64_t> total{0};     // Bytes to read, or files to check
     std::atomic<uint64_t> read{0};
     std::atomic<int> percent{-1};
+    std::atomic<ULONGLONG> toldAt{0};
+
+    // For work where the total isn't known: shows how many files are done.
+    void Count(uint64_t files) {
+        uint64_t now = read += files;
+        ULONGLONG time = GetTickCount64();
+        if (time - toldAt >= 100) {
+            if (HWND target = window) {
+                toldAt = time;
+                PostMessageW(target, kDialogCount, static_cast<WPARAM>(now), 0);
+            }
+        }
+    }
 
     void Add(uint64_t bytes) {
         uint64_t now = read += bytes;
@@ -13343,6 +13375,597 @@ bool HandleDuplicatesCommand(UINT command,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Folder sizes (adding them up is in folder_sizes.h)
+//
+// Shows what takes up the space in a folder, or in the selected items: the
+// largest first, with a bar for each one's share. Folders can be opened to see
+// what's in them, without measuring again.
+
+constexpr UINT kSizesShow = 0x7700;
+constexpr WCHAR kGlyphFolder = 0xE8B7;
+constexpr WCHAR kGlyphChart = 0xE9D9;
+constexpr WCHAR kSizesClass[] = L"DualPaneSizes";
+
+enum : int {
+    ID_SIZES_UP = 4301,
+    ID_SIZES_SHOW,
+    ID_SIZES_CLOSE,
+};
+
+struct SizesDialog {
+    struct Row {
+        std::wstring path;
+        uint64_t size = 0;
+        uint64_t files = 0;
+        int node = -1;  // In the tree, for folders
+        bool onlineOnly = false;
+        bool unreadable = false;
+    };
+    HWND window = nullptr;
+    HWND list = nullptr;
+    HWND up = nullptr;
+    HWND show = nullptr;
+    HWND close = nullptr;
+    HFONT headingFont = nullptr;
+    RECT headingRect = {};
+    RECT hintRect = {};
+    RECT summaryRect = {};
+    std::wstring heading;
+    std::wstring hint;
+    std::wstring summary;
+    std::shared_ptr<foldersizes::Tree> tree;
+    std::vector<foldersizes::FileEntry> selectedFiles;
+    int node = 0;
+    std::vector<Row> rows;
+    std::wstring showPath;  // What to show in the pane afterwards
+    bool done = false;
+    WCHAR text[1024] = {};
+};
+
+// The name of a folder, or of a drive.
+std::wstring ItemName(const std::wstring& path) {
+    std::wstring name = FileNameOf(path);
+    return name.empty() ? path : name;
+}
+
+std::wstring CountLarge(uint64_t count, PCWSTR one, PCWSTR many) {
+    WCHAR plain[32], grouped[64];
+    swprintf_s(plain, L"%llu", static_cast<unsigned long long>(count));
+    NUMBERFMTW format = {0, 0, 3, const_cast<PWSTR>(L"."),
+                         const_cast<PWSTR>(L","), 1};
+    WCHAR separator[8] = {};
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STHOUSAND, separator,
+                        ARRAYSIZE(separator))) {
+        format.lpThousandSep = separator;
+    }
+    if (!GetNumberFormatEx(LOCALE_NAME_USER_DEFAULT, 0, plain, &format, grouped,
+                           ARRAYSIZE(grouped))) {
+        lstrcpynW(grouped, plain, ARRAYSIZE(grouped));
+    }
+    return std::wstring(grouped) + L" " + (count == 1 ? one : many);
+}
+
+// Shows what's in one of the folders. `select` is the folder to select, when
+// going back up from it.
+void ShowSizesOf(SizesDialog& dialog, int index, int select = -1) {
+    const foldersizes::Tree& tree = *dialog.tree;
+    const foldersizes::Node& node = tree[index];
+    dialog.node = index;
+    dialog.rows.clear();
+    std::vector<foldersizes::FileEntry> files;
+    if (node.path.empty()) {
+        files = dialog.selectedFiles;
+    } else {
+        std::vector<std::wstring> folders;
+        foldersizes::List(node.path, files, folders);
+    }
+    for (const foldersizes::FileEntry& file : files) {
+        SizesDialog::Row row;
+        row.path = file.path;
+        row.size = file.size;
+        row.onlineOnly = file.onlineOnly;
+        dialog.rows.push_back(std::move(row));
+    }
+    for (int child : node.children) {
+        SizesDialog::Row row;
+        row.path = tree[child].path;
+        row.size = tree[child].size;
+        row.files = tree[child].files;
+        row.node = child;
+        row.unreadable = tree[child].unreadable && !tree[child].files;
+        dialog.rows.push_back(std::move(row));
+    }
+    std::stable_sort(dialog.rows.begin(), dialog.rows.end(),
+                     [](const auto& a, const auto& b) {
+                         if (a.size != b.size) {
+                             return a.size > b.size;
+                         }
+                         return StrCmpLogicalW(a.path.c_str(),
+                                               b.path.c_str()) < 0;
+                     });
+
+    dialog.heading =
+        (node.path.empty() ? std::wstring(L"The selected items")
+                           : ShortName(ItemName(node.path), 60)) +
+        (node.path.empty() ? L" take up " : L" takes up ") +
+        FormatBytes(node.size);
+    dialog.hint = CountLarge(node.files, L"file", L"files") + L" in " +
+                  CountLarge(node.folders, L"folder", L"folders") +
+                  (node.path.empty() ? L"" : L"  \u00B7  " + node.path);
+    dialog.summary = L"Double-click a folder to see what's in it.";
+    if (node.onlineOnly) {
+        dialog.summary =
+            CountLarge(node.onlineOnly, L"file is", L"files are") +
+            L" only online and " + (node.onlineOnly == 1 ? L"takes" : L"take") +
+            L" no space here.";
+    }
+    if (node.unreadable) {
+        dialog.summary =
+            L"Windows doesn't let DualPane look in " +
+            CountLarge(node.unreadable, L"folder", L"folders") +
+            L", so the real size is larger." +
+            (node.onlineOnly ? L" " + dialog.summary : L"");
+    }
+    EnableWindow(dialog.up, node.parent >= 0);
+    int focus = 0;
+    for (size_t i = 0; i < dialog.rows.size(); i++) {
+        if (select >= 0 && dialog.rows[i].node == select) {
+            focus = static_cast<int>(i);
+        }
+    }
+    ListView_SetItemState(dialog.list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetItemCountEx(dialog.list, static_cast<int>(dialog.rows.size()),
+                            0);
+    if (!dialog.rows.empty()) {
+        ListView_SetItemState(dialog.list, focus, LVIS_SELECTED | LVIS_FOCUSED,
+                              LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(dialog.list, focus, FALSE);
+    }
+    InvalidateRect(dialog.window, nullptr, FALSE);
+    InvalidateRect(dialog.list, nullptr, FALSE);
+}
+
+void OpenSizesRow(SizesDialog& dialog, int index) {
+    if (index < 0 || index >= static_cast<int>(dialog.rows.size())) {
+        return;
+    }
+    if (dialog.rows[index].node >= 0) {
+        ShowSizesOf(dialog, dialog.rows[index].node);
+    } else {
+        ShellExecuteW(dialog.window, nullptr, dialog.rows[index].path.c_str(),
+                      nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+void SizesUp(SizesDialog& dialog) {
+    int parent = (*dialog.tree)[dialog.node].parent;
+    if (parent >= 0) {
+        ShowSizesOf(dialog, parent, dialog.node);
+        SetFocus(dialog.list);
+    }
+}
+
+LRESULT CALLBACK SizesWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                              LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<SizesDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                        DT_END_ELLIPSIS | DT_NOPREFIX;
+            SetTextColor(dc, g.colors.text);
+            HGDIOBJ oldFont = SelectObject(dc, dialog->headingFont);
+            DrawTextW(dc, dialog->heading.c_str(), -1, &dialog->headingRect,
+                      line);
+            SelectObject(dc, g.textFont);
+            DrawTextW(dc, dialog->summary.c_str(), -1, &dialog->summaryRect,
+                      line);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, dialog->hint.c_str(), -1, &dialog->hintRect, line);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_NOTIFY: {
+            auto* header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->hwndFrom != dialog->list) {
+                break;
+            }
+            uint64_t whole = (*dialog->tree)[dialog->node].size;
+            if (header->code == LVN_GETDISPINFOW) {
+                auto* info = reinterpret_cast<NMLVDISPINFOW*>(lParam);
+                int index = info->item.iItem;
+                if (!(info->item.mask & LVIF_TEXT) || index < 0 ||
+                    index >= static_cast<int>(dialog->rows.size())) {
+                    return 0;
+                }
+                const SizesDialog::Row& row = dialog->rows[index];
+                std::wstring text;
+                switch (info->item.iSubItem) {
+                    case 0:  // For screen readers; drawn as a picture
+                        text = row.node >= 0 ? L"Folder" : L"File";
+                        break;
+                    case 1:
+                        text = ItemName(row.path);
+                        break;
+                    case 2:
+                        text = row.onlineOnly   ? L"Online only"
+                               : row.unreadable ? L"Not allowed"
+                                                : FormatBytes(row.size);
+                        break;
+                    case 3:
+                        text = std::to_wstring(whole ? row.size * 100 / whole
+                                                     : 0) +
+                               L"%";
+                        break;
+                    case 4:
+                        if (row.node >= 0) {
+                            text = CountLarge(row.files, L"file", L"files");
+                        }
+                        break;
+                }
+                lstrcpynW(dialog->text, text.c_str(), ARRAYSIZE(dialog->text));
+                info->item.pszText = dialog->text;
+                return 0;
+            }
+            if (header->code == NM_DBLCLK) {
+                OpenSizesRow(*dialog,
+                             reinterpret_cast<NMITEMACTIVATE*>(lParam)->iItem);
+                return 0;
+            }
+            if (header->code == NM_CUSTOMDRAW) {
+                auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                size_t index = draw->nmcd.dwItemSpec;
+                HDC dc = draw->nmcd.hdc;
+                switch (draw->nmcd.dwDrawStage) {
+                    case CDDS_PREPAINT:
+                        return CDRF_NOTIFYITEMDRAW;
+                    case CDDS_ITEMPREPAINT:
+                        return CDRF_NOTIFYSUBITEMDRAW;
+                    case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+                        if (index >= dialog->rows.size() ||
+                            (draw->iSubItem != 0 && draw->iSubItem != 3)) {
+                            return CDRF_DODEFAULT;
+                        }
+                        const SizesDialog::Row& row = dialog->rows[index];
+                        RECT box = {};
+                        ListView_GetSubItemRect(
+                            dialog->list, static_cast<int>(index),
+                            draw->iSubItem, LVIR_LABEL, &box);
+                        if (draw->iSubItem == 0) {
+                            box.left = 0;
+                        }
+                        FillRect(dc, &box, g.editBrush);
+                        SetBkMode(dc, TRANSPARENT);
+                        if (draw->iSubItem == 0) {
+                            DrawGlyph(dc,
+                                      row.node >= 0 ? kGlyphFolder
+                                                    : kGlyphDocument,
+                                      g.iconFont, box,
+                                      row.node >= 0 ? g.colors.accent
+                                                    : g.colors.subtle);
+                            return CDRF_SKIPDEFAULT;
+                        }
+                        // The bar, with the percentage after it.
+                        double share =
+                            whole ? static_cast<double>(row.size) / whole : 0;
+                        RECT text = box;
+                        text.left = box.right - S(48);
+                        RECT bar = {box.left + S(8), 0, text.left - S(4), 0};
+                        int middle = (box.top + box.bottom) / 2;
+                        bar.top = middle - S(4);
+                        bar.bottom = middle + S(4);
+                        HBRUSH track = CreateSolidBrush(g.colors.border);
+                        FillRect(dc, &bar, track);
+                        DeleteObject(track);
+                        if (row.size) {
+                            RECT part = bar;
+                            part.right = std::max(
+                                bar.left + S(2),
+                                bar.left + static_cast<LONG>(
+                                               (bar.right - bar.left) * share));
+                            HBRUSH fill = CreateSolidBrush(g.colors.accent);
+                            FillRect(dc, &part, fill);
+                            DeleteObject(fill);
+                        }
+                        std::wstring percent =
+                            row.size && share < 0.01
+                                ? L"<1%"
+                                : std::to_wstring(
+                                      static_cast<int>(share * 100 + 0.5)) +
+                                      L"%";
+                        SelectObject(dc, g.textFont);
+                        SetTextColor(dc, g.colors.text);
+                        text.right -= S(6);
+                        DrawTextW(dc, percent.c_str(), -1, &text,
+                                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                        return CDRF_SKIPDEFAULT;
+                    }
+                }
+            }
+            break;
+        }
+        case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                if (LOWORD(wParam) == ID_SIZES_UP) {
+                    SizesUp(*dialog);
+                } else if (LOWORD(wParam) == ID_SIZES_SHOW) {
+                    int index =
+                        ListView_GetNextItem(dialog->list, -1, LVNI_SELECTED);
+                    if (index >= 0 &&
+                        index < static_cast<int>(dialog->rows.size())) {
+                        dialog->showPath = dialog->rows[index].path;
+                        dialog->done = true;
+                    } else {
+                        MessageBeep(MB_ICONINFORMATION);
+                    }
+                } else if (LOWORD(wParam) == ID_SIZES_CLOSE) {
+                    dialog->done = true;
+                }
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Returns the item to show in the pane, if the user asked for that.
+std::wstring ShowSizesWindow(std::shared_ptr<foldersizes::Tree> tree,
+                             std::vector<foldersizes::FileEntry> files) {
+    SizesDialog dialog;
+    dialog.tree = std::move(tree);
+    dialog.selectedFiles = std::move(files);
+    LOGFONTW headingFont = {};
+    GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
+    headingFont.lfHeight = headingFont.lfHeight * 4 / 3;
+    headingFont.lfWeight = FW_SEMIBOLD;
+    dialog.headingFont = CreateFontIndirectW(&headingFont);
+
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int margin = S(24);
+    int buttonHeight = S(34);
+    int width = std::max(S(700), std::min(S(900), static_cast<int>(
+                                                      owner.right - owner.left) -
+                                                      S(80)));
+    int inner = width - 2 * margin;
+    int y = margin;
+    dialog.headingRect = {margin, y, width - margin, y + S(32)};
+    y += S(34);
+    dialog.hintRect = {margin, y, width - margin, y + S(24)};
+    y += S(34);
+    int listTop = y;
+    int listHeight = std::max(
+        S(240),
+        std::min(S(500), static_cast<int>(owner.bottom - owner.top) - S(300)));
+    y += listHeight + S(10);
+    dialog.summaryRect = {margin, y, width - margin, y + S(24)};
+    y += S(36);
+    int buttonsTop = y;
+    y += buttonHeight + margin;
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kSizesClass,
+        L"Folder sizes", WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        x, std::max(static_cast<int>(owner.top), top), frameWidth, frameHeight,
+        g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.headingFont);
+        return L"";
+    }
+    StyleDialogWindow(dialog.window, false);
+
+    dialog.list = CreateWindowExW(
+        0, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA |
+            LVS_NOSORTHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        margin, listTop, inner, listHeight, dialog.window, nullptr, g.instance,
+        nullptr);
+    ListView_SetExtendedListViewStyle(
+        dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(dialog.list, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
+                 FALSE);
+    StyleList(dialog.list);
+    // An empty picture this tall makes the rows taller.
+    HIMAGELIST spacer = ImageList_Create(1, S(26), ILC_COLOR32, 1, 1);
+    ListView_SetImageList(dialog.list, spacer, LVSIL_SMALL);
+    PCWSTR columnNames[] = {L"", L"Name", L"Size", L"Share", L"Contains"};
+    int columnWidths[] = {S(40), 0, S(100), S(190), S(120)};
+    columnWidths[1] = inner - S(24) - S(40) - S(100) - S(190) - S(120);
+    for (int i = 0; i < 5; i++) {
+        LVCOLUMNW column = {};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        column.fmt = i == 2 || i == 4 ? LVCFMT_RIGHT : LVCFMT_LEFT;
+        column.pszText = const_cast<PWSTR>(columnNames[i]);
+        column.cx = columnWidths[i];
+        ListView_InsertColumn(dialog.list, i, &column);
+    }
+
+    dialog.up = CreateButton(dialog.window, ID_SIZES_UP, kGlyphUp, L"Up",
+                             nullptr);
+    dialog.show = CreateButton(dialog.window, ID_SIZES_SHOW, kGlyphOpenPane,
+                               L"Show in pane", nullptr);
+    dialog.close = CreateButton(dialog.window, ID_SIZES_CLOSE, kGlyphClose,
+                                L"Close", nullptr);
+    int upWidth = std::max(LabelButtonWidth(dialog.up), S(90));
+    int showWidth = LabelButtonWidth(dialog.show);
+    int closeWidth = std::max(LabelButtonWidth(dialog.close), S(90));
+    int right = width - margin;
+    SetWindowPos(dialog.up, dialog.list, margin, buttonsTop, upWidth,
+                 buttonHeight, SWP_NOACTIVATE);
+    SetWindowPos(dialog.show, dialog.up, right - closeWidth - S(8) - showWidth,
+                 buttonsTop, showWidth, buttonHeight, SWP_NOACTIVATE);
+    SetWindowPos(dialog.close, dialog.show, right - closeWidth, buttonsTop,
+                 closeWidth, buttonHeight, SWP_NOACTIVATE);
+    for (HWND button : {dialog.up, dialog.show, dialog.close}) {
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+    }
+    ShowSizesOf(dialog, 0);
+
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    SetFocus(dialog.list);
+
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_BACK) {
+            SizesUp(dialog);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            if (msg.hwnd == dialog.list) {
+                OpenSizesRow(dialog, ListView_GetNextItem(dialog.list, -1,
+                                                          LVNI_SELECTED));
+                continue;
+            }
+            if (GetParent(msg.hwnd) == dialog.window) {
+                SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+                continue;
+            }
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.headingFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return L"";
+    }
+    return dialog.showPath;
+}
+
+// Measures the folders and files and shows the result.
+void ShowFolderSizes(Pane* pane, const std::vector<std::wstring>& paths) {
+    struct State {
+        std::vector<std::wstring> folders;
+        std::vector<foldersizes::FileEntry> files;
+        foldersizes::Tree tree;
+    };
+    auto state = std::make_shared<State>();
+    for (const std::wstring& path : paths) {
+        WIN32_FILE_ATTRIBUTE_DATA data = {};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+            continue;
+        }
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            state->folders.push_back(path);
+            continue;
+        }
+        foldersizes::FileEntry file;
+        file.path = path;
+        file.onlineOnly =
+            data.dwFileAttributes & filecheck::kOnlineOnlyAttributes;
+        if (!file.onlineOnly) {
+            file.size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
+                        data.nFileSizeLow;
+        }
+        state->files.push_back(std::move(file));
+    }
+    if (state->folders.empty() && state->files.empty()) {
+        MessageBeep(MB_ICONINFORMATION);
+        return;
+    }
+    bool finished = RunFileTask(
+        L"Adding up folder sizes", 0,
+        [state](FileTask& task) {
+            state->tree = foldersizes::Measure(
+                state->folders, state->files, task.cancel,
+                [&task](uint64_t files) { task.Count(files); });
+        },
+        L"Files so far:");
+    if (!finished) {
+        return;
+    }
+    std::wstring show = ShowSizesWindow(
+        std::shared_ptr<foldersizes::Tree>(state, &state->tree), state->files);
+    if (!show.empty()) {
+        SetActivePane(pane->index);
+        ShowRecentFileInPane(pane, show);
+    } else {
+        FocusView(pane);
+    }
+}
+
+// From the ... menu: the folder that is open.
+void ShowOpenFolderSizes() {
+    Pane* pane = ActivePane();
+    std::wstring folder = TerminalFolder(pane);
+    if (folder.empty()) {
+        ShowMessage(L"Open a folder first",
+                    L"DualPane shows the sizes of what's in the folder that is "
+                    L"open in the active pane.",
+                    {{0, L"OK"}});
+        return;
+    }
+    ShowFolderSizes(pane, {folder});
+}
+
+void AddSizesMenu(HMENU menu, const std::vector<std::wstring>& paths) {
+    if (std::none_of(paths.begin(), paths.end(), IsFolderPath)) {
+        return;  // The status bar shows the size of files
+    }
+    AddCompactCommand(menu, kSizesShow,
+                      paths.size() == 1 ? L"Folder size" : L"Sizes of these",
+                      kGlyphChart);
+}
+
+bool HandleSizesCommand(UINT command,
+                        Pane* pane,
+                        const std::vector<std::wstring>& paths) {
+    if (command != kSizesShow) {
+        return false;
+    }
+    ShowFolderSizes(pane, paths);
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Layout
 
 void LayoutPane(Pane* pane) {
@@ -14774,6 +15397,15 @@ bool RegisterClasses() {
     rename.hCursor = LoadCursor(nullptr, IDC_ARROW);
     rename.lpszClassName = kRenameClass;
     if (!RegisterClassExW(&rename)) {
+        return false;
+    }
+
+    WNDCLASSEXW sizes = {sizeof(sizes)};
+    sizes.lpfnWndProc = SizesWndProc;
+    sizes.hInstance = g.instance;
+    sizes.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    sizes.lpszClassName = kSizesClass;
+    if (!RegisterClassExW(&sizes)) {
         return false;
     }
 

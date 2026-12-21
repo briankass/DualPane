@@ -153,7 +153,8 @@ DualPane draws one that looks and works the same way:
   with, [Convert to](#converting-files), [Checksum and
   compare](#checksums-and-comparing-files) (files), [What's using this
   file?](#whats-using-this-file), [Find
-  duplicates](#finding-duplicate-files), Copy as path
+  duplicates](#finding-duplicate-files), [Folder size](#folder-sizes)
+  (folders), Copy as path
   (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
   (folders) and Properties.
 * **App extensions:** what other apps add to the menu, such as Quick Share,
@@ -348,6 +349,25 @@ them.
   to download. Two names for the same file on disk (hard links) don't count as
   duplicates.
 
+## Folder sizes
+
+**⋯ > Folder sizes** shows what takes up the space in the open folder, with the
+largest first and a bar for each item's share. Right-click a folder or a drive
+and choose **Folder size** to look at that one, or select several items and
+choose **Sizes of these** to compare them.
+
+Double-click a folder (or press Enter) to see what's in it, and use **Up** (or
+Backspace) to go back; that doesn't measure again. **Show in pane** opens the
+place where the selected item is.
+
+* Hidden and system files count too. Folders that Windows doesn't let DualPane
+  look in are mentioned below the list.
+* Files that are only online (OneDrive) take no space on the PC, so they count
+  as nothing.
+* Links to other folders aren't followed. A file with several names on the disk
+  (a hard link, common in the Windows folder) counts once for each name, as in
+  File Explorer.
+
 ## Terminal
 
 **Ctrl+`** (the key left of 1) opens the active pane's folder in a terminal, and
@@ -404,8 +424,8 @@ On Linux, or on Windows with [MSYS2](https://www.msys2.org/), install the
 MinGW-w64 toolchain and run `./build.sh`. The result is
 `build/DualPane.exe`.
 
-The programs in `tests` check finding and closing programs, and finding
-duplicates. They need a real Windows PC, so the Test workflow on GitHub runs
+The programs in `tests` check finding and closing programs, finding
+duplicates and adding up folder sizes. They need a real Windows PC, so the Test workflow on GitHub runs
 them.
 
 To redraw the icon (needs Python with Pillow):
