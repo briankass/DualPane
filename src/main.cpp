@@ -13431,7 +13431,7 @@ std::wstring ItemName(const std::wstring& path) {
 std::wstring CountLarge(uint64_t count, PCWSTR one, PCWSTR many) {
     WCHAR plain[32], grouped[64];
     swprintf_s(plain, L"%llu", static_cast<unsigned long long>(count));
-    NUMBERFMTW format = {0, 0, 3, const_cast<PWSTR>(L"."),
+    NUMBERFMTW format = {0, 1, 3, const_cast<PWSTR>(L"."),
                          const_cast<PWSTR>(L","), 1};
     WCHAR separator[8] = {};
     if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STHOUSAND, separator,
