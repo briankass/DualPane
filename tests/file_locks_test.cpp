@@ -19,15 +19,15 @@ void Check(bool ok, const char* what) {
 }
 
 HANDLE g_held = nullptr;
+bool g_lingering = false;  // Stays when its window closes
+HWND g_window = nullptr;
 
 LRESULT CALLBACK HolderProc(HWND window, UINT message, WPARAM wParam,
                             LPARAM lParam) {
     if (message == WM_CLOSE && GetPropW(window, L"stubborn")) {
         return 0;
     }
-    WCHAR title[32] = {};
-    GetWindowTextW(window, title, ARRAYSIZE(title));
-    if (message == WM_DESTROY && wcscmp(title, L"lingering") != 0) {
+    if (message == WM_DESTROY && !g_lingering) {
         PostQuitMessage(0);
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -43,9 +43,10 @@ int Hold(const std::wstring& mode, const std::wstring& path,
         return 2;
     }
     if (mode == L"lingering") {
+        g_lingering = true;
         SetTimer(nullptr, 0, 100, [](HWND, UINT, UINT_PTR, DWORD) {
             // Its window is gone but the program stays
-            if (!FindWindowW(L"Holder", L"lingering")) {
+            if (g_window && !IsWindow(g_window)) {
                 CloseHandle(g_held);
                 g_held = nullptr;
                 Sleep(60000);
@@ -58,9 +59,10 @@ int Hold(const std::wstring& mode, const std::wstring& path,
         wc.lpfnWndProc = HolderProc;
         wc.lpszClassName = L"Holder";
         RegisterClassW(&wc);
-        HWND window = CreateWindowW(L"Holder", mode.c_str(), WS_OVERLAPPEDWINDOW,
+        HWND window = CreateWindowW(L"Holder", L"Holder", WS_OVERLAPPEDWINDOW,
                                     0, 0, 200, 200, nullptr, nullptr, nullptr,
                                     nullptr);
+        g_window = window;
         if (mode == L"stubborn") {
             SetPropW(window, L"stubborn", reinterpret_cast<HANDLE>(1));
         }
