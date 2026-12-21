@@ -3405,6 +3405,65 @@ LRESULT CALLBACK FavoritesWndProc(HWND hWnd,
     return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 }
 
+// Windows' dark theme leaves the text of column headings black, so DualPane
+// draws them.
+LRESULT CALLBACK ListHeadingProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                 LPARAM lParam, UINT_PTR id, DWORD_PTR) {
+    if (uMsg == WM_NOTIFY) {
+        auto* header = reinterpret_cast<NMHDR*>(lParam);
+        if (header->code == NM_CUSTOMDRAW &&
+            header->hwndFrom == ListView_GetHeader(hWnd)) {
+            auto* draw = reinterpret_cast<NMCUSTOMDRAW*>(lParam);
+            if (draw->dwDrawStage == CDDS_PREPAINT) {
+                return CDRF_NOTIFYITEMDRAW;
+            }
+            if (draw->dwDrawStage == CDDS_ITEMPREPAINT) {
+                WCHAR text[128] = {};
+                HDITEMW item = {};
+                item.mask = HDI_TEXT | HDI_FORMAT;
+                item.pszText = text;
+                item.cchTextMax = ARRAYSIZE(text);
+                Header_GetItem(header->hwndFrom,
+                               static_cast<int>(draw->dwItemSpec), &item);
+                RECT rc = draw->rc;
+                FillRect(draw->hdc, &rc, g.barBrush);
+                RECT line = {rc.right - 1, rc.top, rc.right, rc.bottom};
+                HBRUSH border = CreateSolidBrush(g.colors.border);
+                FillRect(draw->hdc, &line, border);
+                DeleteObject(border);
+                InflateRect(&rc, -S(6), 0);
+                SetBkMode(draw->hdc, TRANSPARENT);
+                SetTextColor(draw->hdc, g.colors.text);
+                DrawTextW(draw->hdc, text, -1, &rc,
+                          ((item.fmt & HDF_JUSTIFYMASK) == HDF_RIGHT
+                               ? DT_RIGHT
+                               : DT_LEFT) |
+                              DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                              DT_NOPREFIX);
+                return CDRF_SKIPDEFAULT;
+            }
+        }
+    } else if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, ListHeadingProc, id);
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+// Gives a list in a dialog DualPane's colors.
+void StyleList(HWND list) {
+    if (g.dark) {
+        SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
+        SetWindowTheme(ListView_GetHeader(list), L"DarkMode_ItemsView",
+                       nullptr);
+        SetWindowSubclass(list, ListHeadingProc, 1, 0);
+    } else {
+        SetWindowTheme(list, L"Explorer", nullptr);
+    }
+    ListView_SetBkColor(list, g.colors.editBackground);
+    ListView_SetTextBkColor(list, g.colors.editBackground);
+    ListView_SetTextColor(list, g.colors.text);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Sync: copies what's new or different from one pane's folder to the other's.
 // It only ever adds: nothing in the destination is replaced or deleted. A file
@@ -4252,16 +4311,7 @@ void ShowSyncDialog() {
         dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     SendMessageW(dialog.list, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
                  FALSE);
-    if (g.dark) {
-        SetWindowTheme(dialog.list, L"DarkMode_Explorer", nullptr);
-        SetWindowTheme(ListView_GetHeader(dialog.list), L"DarkMode_ItemsView",
-                       nullptr);
-    } else {
-        SetWindowTheme(dialog.list, L"Explorer", nullptr);
-    }
-    ListView_SetBkColor(dialog.list, g.colors.editBackground);
-    ListView_SetTextBkColor(dialog.list, g.colors.editBackground);
-    ListView_SetTextColor(dialog.list, g.colors.text);
+    StyleList(dialog.list);
     struct Column {
         PCWSTR name;
         int width;
@@ -9091,16 +9141,7 @@ bool ShowBatchRename(Pane* pane) {
         dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     SendMessageW(dialog.list, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
                  FALSE);
-    if (g.dark) {
-        SetWindowTheme(dialog.list, L"DarkMode_Explorer", nullptr);
-        SetWindowTheme(ListView_GetHeader(dialog.list), L"DarkMode_ItemsView",
-                       nullptr);
-    } else {
-        SetWindowTheme(dialog.list, L"Explorer", nullptr);
-    }
-    ListView_SetBkColor(dialog.list, g.colors.editBackground);
-    ListView_SetTextBkColor(dialog.list, g.colors.editBackground);
-    ListView_SetTextColor(dialog.list, g.colors.text);
+    StyleList(dialog.list);
     PCWSTR columnNames[] = {L"Current name", L"New name"};
     int columnWidths[] = {inner * 2 / 5, inner - inner * 2 / 5 - S(24)};
     for (int i = 0; i < 2; i++) {
@@ -12841,16 +12882,7 @@ bool ShowDuplicatesList(const std::vector<std::wstring>& folders,
         dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     SendMessageW(dialog.list, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
                  FALSE);
-    if (g.dark) {
-        SetWindowTheme(dialog.list, L"DarkMode_Explorer", nullptr);
-        SetWindowTheme(ListView_GetHeader(dialog.list), L"DarkMode_ItemsView",
-                       nullptr);
-    } else {
-        SetWindowTheme(dialog.list, L"Explorer", nullptr);
-    }
-    ListView_SetBkColor(dialog.list, g.colors.editBackground);
-    ListView_SetTextBkColor(dialog.list, g.colors.editBackground);
-    ListView_SetTextColor(dialog.list, g.colors.text);
+    StyleList(dialog.list);
     // An empty picture this tall makes the rows taller.
     HIMAGELIST spacer = ImageList_Create(1, S(26), ILC_COLOR32, 1, 1);
     ListView_SetImageList(dialog.list, spacer, LVSIL_SMALL);
