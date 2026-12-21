@@ -162,9 +162,21 @@ DualPane draws one that looks and works the same way:
 * **Customize menu:** show the classic menu, turn the Quick Share button or
   NanaZip on the main menu off, or always use the classic menu.
 
+Right-clicking an **empty spot** in a folder shows DualPane's menu for the
+folder:
+
+* A row of buttons: **New folder**, Paste, Undo and Refresh. New folder makes
+  the folder right there, ready for you to type its name. Paste and Undo are
+  gray when there's nothing to paste or undo.
+* **View**, **Sort by** and **Group by**, with the same choices as the toolbar.
+* **New:** Windows' own list, such as a text document or a Word file.
+* [Open in Terminal](#terminal), [Folder sizes](#folder-sizes), [Find
+  duplicates](#finding-duplicate-files), Copy folder path, Add to Favorites and
+  Properties, all for the open folder.
+* **App extensions** and **Customize menu**, as above.
+
 Shift+right-click shows the classic menu, as in File Explorer. Right-clicking
-an empty spot in a folder still shows the folder's own menu (View, Sort by,
-New, ...).
+the column headings still lets you choose the columns.
 
 ## Search box
 

@@ -6009,6 +6009,8 @@ enum : UINT {
     IDC_ALWAYS_CLASSIC,
     IDC_QUICK_SHARE_BUTTON,
     IDC_NANAZIP_ON_MENU,
+    IDC_FIND_DUPLICATES,
+    IDC_FOLDER_SIZES,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -6026,8 +6028,18 @@ constexpr WCHAR kGlyphApps = 0xE71D;
 constexpr WCHAR kGlyphSettings = 0xE713;
 constexpr WCHAR kGlyphMore = 0xE712;
 constexpr WCHAR kGlyphAdmin = 0xE7EF;
+constexpr WCHAR kGlyphChart = 0xE9D9;
+constexpr WCHAR kGlyphAdd = 0xE710;
+constexpr WCHAR kGlyphNewFolder = 0xE8F4;
+constexpr WCHAR kGlyphPaste = 0xE77F;
+constexpr WCHAR kGlyphUndo = 0xE7A7;
+constexpr WCHAR kGlyphGroup = 0xF168;
 
-enum class TopAction { Cut, Copy, Move, Rename, Share, QuickShare, Delete };
+enum class TopAction {
+    Cut, Copy, Move, Rename, Share, QuickShare, Delete,
+    // On the menu for an empty spot in the folder
+    NewFolder, Paste, Undo, Refresh
+};
 
 // One item of the menu. Drawn by DualPane (see MeasureCompactItem and
 // DrawCompactItem), like the path bar's menus.
@@ -6050,6 +6062,7 @@ struct TopButton {
     WCHAR glyph = 0;
     HBITMAP bitmap = nullptr;
     UINT classicId = 0;  // The classic menu's command, if there is one
+    bool disabled = false;
 };
 
 struct OpenWithApp {
@@ -6462,7 +6475,8 @@ void DrawCompactTopRow(const DRAWITEMSTRUCT* draw) {
         const TopButton& button = g_compact.buttons[i];
         RECT cell = {rc.left + S(4) + i * cellWidth, rc.top + S(4),
                      rc.left + S(4) + (i + 1) * cellWidth, rc.bottom - S(4)};
-        if (selected && i == g_compact.hot) {
+        COLORREF color = button.disabled ? g.colors.subtle : g.colors.text;
+        if (selected && i == g_compact.hot && !button.disabled) {
             RECT hot = cell;
             InflateRect(&hot, -S(2), 0);
             FillRoundRect(dc, hot, g.colors.hover);
@@ -6472,11 +6486,11 @@ void DrawCompactTopRow(const DRAWITEMSTRUCT* draw) {
         CompactMenuItem look;
         look.glyph = button.glyph;
         look.bitmap = button.bitmap;
-        DrawItemPicture(dc, look, picture, g.colors.text);
+        DrawItemPicture(dc, look, picture, color);
         RECT label = {cell.left + S(2), cell.top + S(32), cell.right - S(2),
                       cell.bottom - S(2)};
         HGDIOBJ old = SelectObject(dc, g.textFont);
-        SetTextColor(dc, g.colors.text);
+        SetTextColor(dc, color);
         DrawTextW(dc, button.label.c_str(),
                   static_cast<int>(button.label.size()), &label,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
@@ -6765,9 +6779,279 @@ bool HandleDuplicatesCommand(UINT command,
                              Pane* pane,
                              const std::vector<std::wstring>& paths);
 
-// Shows DualPane's menu for the selected items. Returns false to let the
-// folder view show its own menu instead (with nothing selected, it shows the
-// menu for the folder itself: View, Sort by, New, ...).
+void AddFolderViewMenus(HMENU menu, IFolderView2* folderView);
+bool HandleFolderViewCommand(UINT command, IFolderView2* folderView);
+
+// Shows a menu made with the functions above. Returns the chosen command.
+UINT TrackCompactMenu(HMENU menu, POINT pt) {
+    g_compact.active = true;
+    g_compact.hook = SetWindowsHookExW(WH_MSGFILTER, CompactMenuFilter,
+                                       nullptr, GetCurrentThreadId());
+    UINT command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x, pt.y, g.main, nullptr);
+    if (g_compact.hook) {
+        UnhookWindowsHookEx(g_compact.hook);
+    }
+    g_compact.active = false;
+    DestroyMenu(menu);
+    for (auto& item : g_compact.items) {
+        if (item->icon) {
+            DestroyIcon(item->icon);
+        }
+    }
+    g_compact.items.clear();
+    return command;
+}
+
+void AddTopRow(HMENU menu) {
+    if (!g_compact.buttons.empty()) {
+        auto row = std::make_unique<CompactMenuItem>();
+        row->topRow = true;
+        AddCompactItem(menu, IDC_TOP_ROW, std::move(row));
+        AddCompactSeparator(menu);
+    }
+}
+
+// What other apps add to the classic menu.
+void AddExtensionsMenu(HMENU menu,
+                       IContextMenu* contextMenu,
+                       const std::vector<const ClassicEntry*>& extensions) {
+    if (extensions.empty()) {
+        return;
+    }
+    HMENU appMenu = CreateCompactPopup();
+    for (const ClassicEntry* entry : extensions) {
+        AddMirroredEntry(appMenu, contextMenu, *entry);
+    }
+    RemoveTrailingSeparator(appMenu);
+    if (GetMenuItemCount(appMenu) == 0) {
+        DestroyMenu(appMenu);
+        return;
+    }
+    AddCompactSeparator(menu);
+    auto item = std::make_unique<CompactMenuItem>();
+    item->text = L"App extensions";
+    item->glyph = kGlyphApps;
+    AddCompactItem(menu, 0, std::move(item), appMenu);
+}
+
+// "Customize menu", with the settings for the menu of selected items if
+// wanted.
+void AddCustomizeMenu(HMENU menu, bool forItems) {
+    AddCompactSeparator(menu);
+    HMENU customize = CreateCompactPopup();
+    AddCompactCommand(customize, IDC_SHOW_CLASSIC, L"Show classic menu",
+                      kGlyphMore, L"Shift+right-click");
+    AddCompactSeparator(customize);
+    if (forItems) {
+        AddCompactCommand(customize, IDC_QUICK_SHARE_BUTTON,
+                          L"Quick Share button", 0)
+            ->checked = g.menuQuickShare;
+        AddCompactCommand(customize, IDC_NANAZIP_ON_MENU,
+                          L"NanaZip on this menu", 0)
+            ->checked = g.menuNanaZip;
+    }
+    AddCompactCommand(customize, IDC_ALWAYS_CLASSIC,
+                      L"Always use the classic menu", 0)
+        ->checked = g.classicMenu;
+    auto item = std::make_unique<CompactMenuItem>();
+    item->text = L"Customize menu";
+    item->glyph = kGlyphSettings;
+    AddCompactItem(menu, 0, std::move(item), customize);
+}
+
+bool HandleCustomizeCommand(UINT command, HWND source, LPARAM lParam) {
+    if (command == IDC_SHOW_CLASSIC) {
+        g_classicMenuWindow = source;
+        g_classicMenuPoint = lParam;
+        PostMessageW(g.main, kShowClassicMenu, 0, 0);
+    } else if (command == IDC_QUICK_SHARE_BUTTON) {
+        g.menuQuickShare = !g.menuQuickShare;
+        SaveSettings();
+    } else if (command == IDC_NANAZIP_ON_MENU) {
+        g.menuNanaZip = !g.menuNanaZip;
+        SaveSettings();
+    } else if (command == IDC_ALWAYS_CLASSIC) {
+        g.classicMenu = !g.classicMenu;
+        SaveSettings();
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// Entries of the classic menu for an empty spot that DualPane's menu for it
+// has in its own way. The rest goes under "App extensions".
+bool IsCoveredFolderEntry(const ClassicEntry& entry) {
+    static const std::set<std::wstring> verbs = {
+        L"refresh", L"paste", L"pastelink",  // Paste shortcut
+        L"undo",    L"redo",  L"properties",
+        L"{9f156763-7844-4dc4-b2b1-901f640f5155}",  // Open in Terminal
+    };
+    static const std::set<std::wstring> texts = {
+        L"view",  L"sort by",        L"group by",         L"new",
+        L"paste", L"paste shortcut", L"open in terminal", L"refresh",
+        L"properties",
+    };
+    return verbs.count(entry.verb) || texts.count(LowerText(entry.text));
+}
+
+// Shows DualPane's menu for an empty spot in the folder. New folder, Paste,
+// Undo and the New list are Windows' own commands, so they ask, rename and
+// undo as in File Explorer.
+bool ShowFolderMenu(Pane* pane,
+                    IShellView* view,
+                    IFolderView2* folderView,
+                    HWND source,
+                    LPARAM lParam,
+                    POINT pt) {
+    ComPtr<IContextMenu> contextMenu;
+    if (FAILED(view->GetItemObject(SVGIO_BACKGROUND,
+                                   IID_PPV_ARGS(contextMenu.Put()))) ||
+        !contextMenu) {
+        return false;
+    }
+    // Lets New folder select the folder and start typing its name.
+    IUnknown_SetSite(contextMenu.Get(), view);
+    HMENU classic = CreatePopupMenu();
+    if (FAILED(contextMenu->QueryContextMenu(classic, 0, kClassicFirst,
+                                             kClassicLast, CMF_NORMAL))) {
+        IUnknown_SetSite(contextMenu.Get(), nullptr);
+        DestroyMenu(classic);
+        return false;
+    }
+
+    std::vector<ClassicEntry> entries =
+        ReadClassicMenu(contextMenu.Get(), classic);
+    auto findVerb = [](const std::vector<ClassicEntry>& list,
+                       PCWSTR verb) -> const ClassicEntry* {
+        for (const ClassicEntry& entry : list) {
+            if (entry.verb == verb) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    };
+    const ClassicEntry* newMenu = nullptr;
+    std::vector<const ClassicEntry*> extensions;
+    for (const ClassicEntry& entry : entries) {
+        if (entry.submenu && LowerText(entry.text) == L"new") {
+            newMenu = &entry;
+        } else if (!entry.separator && !entry.text.empty() &&
+                   !IsCoveredFolderEntry(entry)) {
+            extensions.push_back(&entry);
+        }
+    }
+    std::vector<ClassicEntry> newEntries;
+    if (newMenu) {
+        InitClassicSubmenu(contextMenu.Get(), *newMenu);
+        newEntries = ReadClassicMenu(contextMenu.Get(), newMenu->submenu);
+    }
+
+    g_compact = CompactMenu();
+    auto addButton = [](TopAction action, PCWSTR label, WCHAR glyph,
+                        const ClassicEntry* entry) {
+        TopButton button;
+        button.action = action;
+        button.label = label;
+        button.glyph = glyph;
+        button.classicId = entry && !entry->disabled ? entry->id : 0;
+        button.disabled = !button.classicId && action != TopAction::Refresh;
+        g_compact.buttons.push_back(std::move(button));
+    };
+    addButton(TopAction::NewFolder, L"New folder", kGlyphNewFolder,
+              findVerb(newEntries, L"newfolder"));
+    addButton(TopAction::Paste, L"Paste", kGlyphPaste,
+              findVerb(entries, L"paste"));
+    addButton(TopAction::Undo, L"Undo", kGlyphUndo, findVerb(entries, L"undo"));
+    addButton(TopAction::Refresh, L"Refresh", kGlyphRefresh, nullptr);
+
+    HMENU menu = CreateCompactPopup();
+    AddTopRow(menu);
+    AddFolderViewMenus(menu, folderView);
+    AddCompactSeparator(menu);
+    if (!newEntries.empty()) {
+        HMENU submenu = CreateCompactPopup();
+        for (const ClassicEntry& entry : newEntries) {
+            AddMirroredEntry(submenu, contextMenu.Get(), entry, 1);
+        }
+        RemoveTrailingSeparator(submenu);
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = L"New";
+        item->glyph = kGlyphAdd;
+        AddCompactItem(menu, 0, std::move(item), submenu);
+    }
+    // In search results, these are for the folder that was searched.
+    std::wstring folder = TerminalFolder(pane);
+    if (!folder.empty()) {
+        AddTerminalMenu(menu);
+        AddCompactCommand(menu, IDC_FOLDER_SIZES, L"Folder sizes", kGlyphChart);
+        AddCompactCommand(menu, IDC_FIND_DUPLICATES, L"Find duplicates",
+                          kGlyphCopy);
+        AddCompactCommand(menu, IDC_COPY_PATH, L"Copy folder path", kGlyphPath);
+    }
+    Pidl open = GetPaneFolder(pane);
+    if (!pane->inSearchResults && open && CanBeFavorite(open.Get())) {
+        bool isFavorite = FindFavorite(open.Get()) >= 0;
+        AddCompactCommand(menu, IDC_FAVORITE,
+                          isFavorite ? L"Remove from Favorites"
+                                     : L"Add to Favorites",
+                          isFavorite ? kGlyphStarFilled : kGlyphStar);
+    }
+    const ClassicEntry* properties = findVerb(entries, L"properties");
+    if (properties && !properties->disabled) {
+        AddCompactCommand(menu, properties->id, L"Properties", kGlyphWrench);
+    }
+    AddExtensionsMenu(menu, contextMenu.Get(), extensions);
+    AddCustomizeMenu(menu, false);
+
+    UINT command = TrackCompactMenu(menu, pt);
+    TopButton button = {};
+    if (command == IDC_TOP_ROW && g_compact.hot >= 0 &&
+        g_compact.hot < static_cast<int>(g_compact.buttons.size())) {
+        button = g_compact.buttons[g_compact.hot];
+        command = button.classicId;
+    }
+
+    HWND viewWindow = nullptr;
+    view->GetWindow(&viewWindow);
+    if (button.action == TopAction::Refresh) {
+        Refresh(pane);
+    } else if (command >= kClassicFirst && command <= kClassicLast) {
+        bool creates = std::any_of(
+            newEntries.begin(), newEntries.end(),
+            [&](const ClassicEntry& entry) { return entry.id == command; });
+        if (creates && !pane->inSearchResults) {
+            ClearSearch(pane);  // The filter could hide the new item
+        }
+        InvokeClassicCommand(contextMenu.Get(), viewWindow ? viewWindow : source,
+                             command, pt);
+        if (button.action == TopAction::Undo) {
+            FocusView(pane);
+        }
+    } else if (command == IDC_COPY_PATH) {
+        SetClipboardText(L"\"" + folder + L"\"");
+    } else if (command == IDC_FAVORITE) {
+        ToggleFavorite(pane);
+    } else if (command == IDC_FOLDER_SIZES) {
+        ShowOpenFolderSizes();
+    } else if (command == IDC_FIND_DUPLICATES) {
+        ShowFindDuplicates();
+    } else if (!HandleTerminalCommand(command, folder) &&
+               !HandleFolderViewCommand(command, folderView)) {
+        HandleCustomizeCommand(command, source, lParam);
+    }
+
+    g_compact.buttons.clear();
+    IUnknown_SetSite(contextMenu.Get(), nullptr);
+    DestroyMenu(classic);
+    return true;
+}
+
+// Shows DualPane's menu for the selected items, or for the folder when
+// nothing is selected. Returns false to let the folder view show its own
+// menu instead.
 bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     ComPtr<IShellView> view;
     ComPtr<IFolderView2> folderView;
@@ -6775,13 +7059,37 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     DWORD count = 0;
     if (!pane->browser ||
         FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
-        FAILED(view->QueryInterface(IID_PPV_ARGS(folderView.Put()))) ||
-        FAILED(folderView->GetSelection(FALSE, items.Put())) || !items ||
-        FAILED(items->GetCount(&count)) || count == 0) {
+        FAILED(view->QueryInterface(IID_PPV_ARGS(folderView.Put())))) {
         return false;
     }
     HWND viewWindow = nullptr;
     view->GetWindow(&viewWindow);
+
+    // Where to show it: at the mouse, or for the menu key, near the view's
+    // corner if the mouse isn't over the view.
+    POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    if (pt.x == -1 && pt.y == -1) {
+        RECT rc = {};
+        GetWindowRect(viewWindow ? viewWindow : source, &rc);
+        GetCursorPos(&pt);
+        if (!PtInRect(&rc, pt)) {
+            pt = {rc.left + S(40), rc.top + S(40)};
+        }
+    } else if (IsWindowClass(WindowFromPoint(pt), L"SysHeader32")) {
+        return false;  // The column headings have their own menu
+    }
+    SetActivePane(pane->index);
+
+    int selected = 0;
+    if (SUCCEEDED(folderView->ItemCount(SVGIO_SELECTION, &selected)) &&
+        selected == 0) {
+        return ShowFolderMenu(pane, view.Get(), folderView.Get(), source,
+                              lParam, pt);
+    }
+    if (FAILED(folderView->GetSelection(FALSE, items.Put())) || !items ||
+        FAILED(items->GetCount(&count)) || count == 0) {
+        return false;
+    }
 
     ComPtr<IContextMenu> contextMenu;
     if (FAILED(view->GetItemObject(SVGIO_SELECTION,
@@ -6796,19 +7104,6 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         DestroyMenu(classic);
         return false;
     }
-
-    // Where to show it: at the mouse, or for the menu key, near the view's
-    // corner if the mouse isn't over the view.
-    POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-    if (pt.x == -1 && pt.y == -1) {
-        RECT rc = {};
-        GetWindowRect(viewWindow ? viewWindow : source, &rc);
-        GetCursorPos(&pt);
-        if (!PtInRect(&rc, pt)) {
-            pt = {rc.left + S(40), rc.top + S(40)};
-        }
-    }
-    SetActivePane(pane->index);
 
     // What's selected.
     bool singleFolder = false;
@@ -6946,12 +7241,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     }
 
     HMENU menu = CreateCompactPopup();
-    if (!g_compact.buttons.empty()) {
-        auto row = std::make_unique<CompactMenuItem>();
-        row->topRow = true;
-        AddCompactItem(menu, IDC_TOP_ROW, std::move(row));
-        AddCompactSeparator(menu);
-    }
+    AddTopRow(menu);
 
     // Open, with the default app's icon when there is one.
     if (singleFolder || defaultId) {
@@ -7049,63 +7339,12 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         AddCompactCommand(menu, id, L"Properties", kGlyphWrench, L"Alt+Enter");
     }
 
-    if (!extensions.empty()) {
-        HMENU appMenu = CreateCompactPopup();
-        for (const ClassicEntry* entry : extensions) {
-            AddMirroredEntry(appMenu, contextMenu.Get(), *entry);
-        }
-        RemoveTrailingSeparator(appMenu);
-        if (GetMenuItemCount(appMenu) > 0) {
-            AddCompactSeparator(menu);
-            auto item = std::make_unique<CompactMenuItem>();
-            item->text = L"App extensions";
-            item->glyph = kGlyphApps;
-            AddCompactItem(menu, 0, std::move(item), appMenu);
-        } else {
-            DestroyMenu(appMenu);
-        }
-    }
+    AddExtensionsMenu(menu, contextMenu.Get(), extensions);
+    AddCustomizeMenu(menu, true);
 
-    AddCompactSeparator(menu);
-    HMENU customize = CreateCompactPopup();
-    AddCompactCommand(customize, IDC_SHOW_CLASSIC, L"Show classic menu",
-                      kGlyphMore, L"Shift+right-click");
-    AddCompactSeparator(customize);
-    AddCompactCommand(customize, IDC_QUICK_SHARE_BUTTON,
-                      L"Quick Share button", 0)
-        ->checked = g.menuQuickShare;
-    AddCompactCommand(customize, IDC_NANAZIP_ON_MENU, L"NanaZip on this menu",
-                      0)
-        ->checked = g.menuNanaZip;
-    AddCompactCommand(customize, IDC_ALWAYS_CLASSIC,
-                      L"Always use the classic menu", 0)
-        ->checked = g.classicMenu;
-    {
-        auto item = std::make_unique<CompactMenuItem>();
-        item->text = L"Customize menu";
-        item->glyph = kGlyphSettings;
-        AddCompactItem(menu, 0, std::move(item), customize);
-    }
-
-    g_compact.active = true;
-    g_compact.hook = SetWindowsHookExW(WH_MSGFILTER, CompactMenuFilter,
-                                       nullptr, GetCurrentThreadId());
-    UINT command = TrackPopupMenuEx(
-        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-        pt.x, pt.y, g.main, nullptr);
-    if (g_compact.hook) {
-        UnhookWindowsHookEx(g_compact.hook);
-    }
-    g_compact.active = false;
+    UINT command = TrackCompactMenu(menu, pt);
     int hot = g_compact.hot;
     bool rightClick = g_compact.rightClick;
-    DestroyMenu(menu);
-    for (auto& item : g_compact.items) {
-        if (item->icon) {
-            DestroyIcon(item->icon);
-        }
-    }
-    g_compact.items.clear();
 
     HWND owner = viewWindow ? viewWindow : source;
     if (HandleConvertCommand(command, pane, filePaths) ||
@@ -7173,19 +7412,8 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         info.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT |
                            OAIF_EXEC;
         SHOpenWithDialog(owner, &info);
-    } else if (command == IDC_SHOW_CLASSIC) {
-        g_classicMenuWindow = source;
-        g_classicMenuPoint = lParam;
-        PostMessageW(g.main, kShowClassicMenu, 0, 0);
-    } else if (command == IDC_QUICK_SHARE_BUTTON) {
-        g.menuQuickShare = !g.menuQuickShare;
-        SaveSettings();
-    } else if (command == IDC_NANAZIP_ON_MENU) {
-        g.menuNanaZip = !g.menuNanaZip;
-        SaveSettings();
-    } else if (command == IDC_ALWAYS_CLASSIC) {
-        g.classicMenu = !g.classicMenu;
-        SaveSettings();
+    } else {
+        HandleCustomizeCommand(command, source, lParam);
     }
 
     g_compact.buttons.clear();
@@ -13385,7 +13613,6 @@ bool HandleDuplicatesCommand(UINT command,
 
 constexpr UINT kSizesShow = 0x7700;
 constexpr WCHAR kGlyphFolder = 0xE8B7;
-constexpr WCHAR kGlyphChart = 0xE9D9;
 constexpr WCHAR kSizesClass[] = L"DualPaneSizes";
 
 enum : int {
@@ -14552,6 +14779,48 @@ UINT ShowMenuUnderButton(HMENU menu, HWND button) {
         rc.left, rc.bottom, g.main, &params);
 }
 
+SORTCOLUMN CurrentSort(IFolderView2* folderView) {
+    SORTCOLUMN current = {kSortFields[0].key, SORT_ASCENDING};
+    int sortCount = 0;
+    if (SUCCEEDED(folderView->GetSortColumnCount(&sortCount)) &&
+        sortCount > 0) {
+        folderView->GetSortColumns(&current, 1);
+    }
+    return current;
+}
+
+PROPERTYKEY CurrentGroup(IFolderView2* folderView) {
+    PROPERTYKEY key = {};
+    BOOL ascending = TRUE;
+    if (FAILED(folderView->GetGroupBy(&key, &ascending))) {
+        key = {};
+    }
+    return key;
+}
+
+void RunSortCommand(UINT command, IFolderView2* folderView) {
+    SORTCOLUMN current = CurrentSort(folderView);
+    if (command >= IDM_SORT_FIELD &&
+        command < IDM_SORT_FIELD + ARRAYSIZE(kSortFields)) {
+        SORTCOLUMN column = {kSortFields[command - IDM_SORT_FIELD].key,
+                             current.direction};
+        folderView->SetSortColumns(&column, 1);
+    } else if (command == IDM_SORT_ASCENDING ||
+               command == IDM_SORT_DESCENDING) {
+        SORTCOLUMN column = {current.propkey,
+                             command == IDM_SORT_ASCENDING ? SORT_ASCENDING
+                                                           : SORT_DESCENDING};
+        folderView->SetSortColumns(&column, 1);
+    } else if (command == IDM_GROUP_NONE) {
+        PROPERTYKEY noGroup = {GUID_NULL, 0};
+        folderView->SetGroupBy(noGroup, TRUE);
+    } else if (command >= IDM_GROUP_FIELD &&
+               command < IDM_GROUP_FIELD + ARRAYSIZE(kSortFields)) {
+        folderView->SetGroupBy(kSortFields[command - IDM_GROUP_FIELD].key,
+                               TRUE);
+    }
+}
+
 void ShowSortMenu(HWND button) {
     ComPtr<IFolderView2> folderView;
     if (!GetActiveFolderView(folderView)) {
@@ -14559,17 +14828,8 @@ void ShowSortMenu(HWND button) {
         return;
     }
 
-    SORTCOLUMN current = {kSortFields[0].key, SORT_ASCENDING};
-    int sortCount = 0;
-    if (SUCCEEDED(folderView->GetSortColumnCount(&sortCount)) &&
-        sortCount > 0) {
-        folderView->GetSortColumns(&current, 1);
-    }
-    PROPERTYKEY groupKey = {};
-    BOOL groupAscending = TRUE;
-    if (FAILED(folderView->GetGroupBy(&groupKey, &groupAscending))) {
-        groupKey = {};
-    }
+    SORTCOLUMN current = CurrentSort(folderView.Get());
+    PROPERTYKEY groupKey = CurrentGroup(folderView.Get());
 
     HMENU menu = CreatePopupMenu();
     HMENU moreMenu = CreatePopupMenu();
@@ -14604,25 +14864,7 @@ void ShowSortMenu(HWND button) {
     UINT command = ShowMenuUnderButton(menu, button);
     DestroyMenu(menu);  // Also destroys the submenus.
 
-    if (command >= IDM_SORT_FIELD &&
-        command < IDM_SORT_FIELD + ARRAYSIZE(kSortFields)) {
-        SORTCOLUMN column = {kSortFields[command - IDM_SORT_FIELD].key,
-                             current.direction};
-        folderView->SetSortColumns(&column, 1);
-    } else if (command == IDM_SORT_ASCENDING ||
-               command == IDM_SORT_DESCENDING) {
-        SORTCOLUMN column = {current.propkey,
-                             command == IDM_SORT_ASCENDING ? SORT_ASCENDING
-                                                           : SORT_DESCENDING};
-        folderView->SetSortColumns(&column, 1);
-    } else if (command == IDM_GROUP_NONE) {
-        PROPERTYKEY noGroup = {GUID_NULL, 0};
-        folderView->SetGroupBy(noGroup, TRUE);
-    } else if (command >= IDM_GROUP_FIELD &&
-               command < IDM_GROUP_FIELD + ARRAYSIZE(kSortFields)) {
-        folderView->SetGroupBy(kSortFields[command - IDM_GROUP_FIELD].key,
-                               TRUE);
-    }
+    RunSortCommand(command, folderView.Get());
 }
 
 void SetViewMode(int index) {
@@ -14709,6 +14951,23 @@ void ToggleShellSetting(UINT command) {
     }
 }
 
+void RunViewCommand(UINT command) {
+    if (command >= IDM_VIEW_MODE &&
+        command < IDM_VIEW_MODE + ARRAYSIZE(kViewModes)) {
+        SetViewMode(command - IDM_VIEW_MODE);
+    } else if (command == IDM_KEEP_BOTH_ALWAYS) {
+        g.keepBothOnConflict = !g.keepBothOnConflict;
+        SaveSettings();
+    } else if (command == IDM_NAVIGATION_PANE) {
+        ToggleNavigationPane();
+    } else if (command == IDM_FAVORITES_BAR) {
+        RunCommand(IDM_FAVORITES_BAR);
+    } else if (command == IDM_SHOW_EXTENSIONS || command == IDM_SHOW_HIDDEN ||
+               command == IDM_SHOW_CHECKBOXES) {
+        ToggleShellSetting(command);
+    }
+}
+
 void ShowViewMenu(HWND button) {
     ComPtr<IFolderView2> folderView;
     if (!GetActiveFolderView(folderView)) {
@@ -14750,20 +15009,87 @@ void ShowViewMenu(HWND button) {
     UINT command = ShowMenuUnderButton(menu, button);
     DestroyMenu(menu);
 
-    if (command >= IDM_VIEW_MODE &&
-        command < IDM_VIEW_MODE + ARRAYSIZE(kViewModes)) {
-        SetViewMode(command - IDM_VIEW_MODE);
-    } else if (command == IDM_KEEP_BOTH_ALWAYS) {
-        g.keepBothOnConflict = !g.keepBothOnConflict;
-        SaveSettings();
-    } else if (command == IDM_NAVIGATION_PANE) {
-        ToggleNavigationPane();
-    } else if (command == IDM_FAVORITES_BAR) {
-        RunCommand(IDM_FAVORITES_BAR);
-    } else if (command == IDM_SHOW_EXTENSIONS || command == IDM_SHOW_HIDDEN ||
-               command == IDM_SHOW_CHECKBOXES) {
-        ToggleShellSetting(command);
+    RunViewCommand(command);
+}
+
+// The same choices on the right-click menu for an empty spot. Their ids are
+// moved up, as the low ones are the classic menu's commands there.
+constexpr UINT kFolderViewFirst = 0x7800;  // + the id - IDM_SORT_FIELD
+constexpr UINT kFolderViewLast = 0x79FF;
+
+void AddFolderViewMenus(HMENU menu, IFolderView2* folderView) {
+    auto add = [](HMENU to, UINT id, std::wstring text, bool checked) {
+        std::wstring shortcut;
+        size_t tab = text.find(L'\t');
+        if (tab != std::wstring::npos) {
+            shortcut = text.substr(tab + 1);
+            text.resize(tab);
+        }
+        AddCompactCommand(to, kFolderViewFirst + id - IDM_SORT_FIELD, text, 0,
+                          shortcut)
+            ->checked = checked;
+    };
+    auto addMenu = [](HMENU to, PCWSTR text, WCHAR glyph, HMENU submenu) {
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = text;
+        item->glyph = glyph;
+        AddCompactItem(to, 0, std::move(item), submenu);
+    };
+
+    HMENU view = CreateCompactPopup();
+    int currentMode = CurrentViewModeIndex(folderView);
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kViewModes)); i++) {
+        add(view, IDM_VIEW_MODE + i, kViewModes[i].name, i == currentMode);
     }
+    AddCompactSeparator(view);
+    add(view, IDM_NAVIGATION_PANE, L"Navigation pane", g.showNavigationPane);
+    add(view, IDM_FAVORITES_BAR, L"Favorites bar", g.showFavoritesBar);
+    SHELLSTATEW state = {};
+    SHGetSetSettings(&state,
+                     SSF_SHOWEXTENSIONS | SSF_SHOWALLOBJECTS |
+                         SSF_AUTOCHECKSELECT,
+                     FALSE);
+    HMENU show = CreateCompactPopup();
+    add(show, IDM_SHOW_CHECKBOXES, L"Item check boxes", state.fAutoCheckSelect);
+    add(show, IDM_SHOW_EXTENSIONS, L"File name extensions",
+        state.fShowExtensions);
+    add(show, IDM_SHOW_HIDDEN, L"Hidden items", state.fShowAllObjects);
+    addMenu(view, L"Show", 0, show);
+    addMenu(menu, L"View", kGlyphView, view);
+
+    SORTCOLUMN current = CurrentSort(folderView);
+    PROPERTYKEY groupKey = CurrentGroup(folderView);
+    HMENU sort = CreateCompactPopup();
+    HMENU group = CreateCompactPopup();
+    add(group, IDM_GROUP_NONE, L"(None)",
+        IsEqualGUID(groupKey.fmtid, GUID_NULL));
+    AddCompactSeparator(group);
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kSortFields)); i++) {
+        add(sort, IDM_SORT_FIELD + i, kSortFields[i].name,
+            SameKey(kSortFields[i].key, current.propkey));
+        add(group, IDM_GROUP_FIELD + i, kSortFields[i].name,
+            SameKey(kSortFields[i].key, groupKey));
+    }
+    AddCompactSeparator(sort);
+    add(sort, IDM_SORT_ASCENDING, L"Ascending",
+        current.direction == SORT_ASCENDING);
+    add(sort, IDM_SORT_DESCENDING, L"Descending",
+        current.direction == SORT_DESCENDING);
+    addMenu(menu, L"Sort by", kGlyphSort, sort);
+    addMenu(menu, L"Group by", kGlyphGroup, group);
+}
+
+bool HandleFolderViewCommand(UINT command, IFolderView2* folderView) {
+    if (command < kFolderViewFirst || command > kFolderViewLast) {
+        return false;
+    }
+    UINT id = command - kFolderViewFirst + IDM_SORT_FIELD;
+    if (id < IDM_VIEW_MODE) {
+        RunSortCommand(id, folderView);
+    } else {
+        RunViewCommand(id);
+    }
+    return true;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
