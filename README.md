@@ -152,8 +152,8 @@ DualPane draws one that looks and works the same way:
 * Open, Open in other pane and [Open in Terminal](#terminal) (folders), Open
   with, [Convert to](#converting-files), [Checksum and
   compare](#checksums-and-comparing-files) (files), [What's using this
-  file?](#whats-using-this-file), [Find duplicates in
-  it](#finding-duplicate-files) (folders), Copy as path
+  file?](#whats-using-this-file), [Find
+  duplicates](#finding-duplicate-files), Copy as path
   (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
   (folders) and Properties.
 * **App extensions:** what other apps add to the menu, such as Quick Share,
@@ -320,8 +320,17 @@ what's using it.
 ## Finding duplicate files
 
 **⋯ > Find duplicate files** looks for identical files in the open folder and
-the folders inside it, or in both panes together. Right-clicking a folder has
-**Find duplicates in it** too. Files are compared by what's in them, not by
+the folders inside it, or in both panes together. It's on the right-click menu
+too:
+
+* **Find duplicates in it** (a folder) looks in that folder.
+* **Find duplicates in these** (several items, for example after Ctrl+A)
+  compares the selected files with each other, and with what's in the selected
+  folders.
+* **Find copies of this file** (one file) looks for copies of it in the open
+  folder and the folders inside it.
+
+Files are compared by what's in them, not by
 name: first their size, then both ends, and then the whole file (SHA-256).
 
 The list shows the files in groups, with the most wasted space first. Check the

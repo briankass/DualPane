@@ -6691,9 +6691,10 @@ bool HandleCheckCommand(UINT command,
 void AddTerminalMenu(HMENU menu);
 void AddLocksMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleLocksCommand(UINT command, const std::vector<std::wstring>& paths);
-void AddDuplicatesMenu(HMENU menu);
+void AddDuplicatesMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleDuplicatesCommand(UINT command,
-                             const std::vector<std::wstring>& folders);
+                             Pane* pane,
+                             const std::vector<std::wstring>& paths);
 
 // Shows DualPane's menu for the selected items. Returns false to let the
 // folder view show its own menu instead (with nothing selected, it shows the
@@ -6959,8 +6960,8 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     if (allPaths.size() == count) {
         AddLocksMenu(menu, allPaths);
     }
-    if (singleFolder && allPaths.size() == 1) {
-        AddDuplicatesMenu(menu);
+    if (allPaths.size() == count) {
+        AddDuplicatesMenu(menu, allPaths);
     }
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
@@ -7040,7 +7041,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     if (HandleConvertCommand(command, pane, filePaths) ||
         HandleCheckCommand(command, pane, filePaths) ||
         HandleLocksCommand(command, allPaths) ||
-        HandleDuplicatesCommand(command, allPaths) ||
+        HandleDuplicatesCommand(command, pane, allPaths) ||
         HandleTerminalCommand(command, firstPath)) {
         // Done
     } else if (command >= kClassicFirst && command <= kClassicLast) {
@@ -12416,6 +12417,8 @@ enum : int {
 
 struct DuplicateSearch {
     std::vector<std::wstring> folders;
+    std::vector<std::wstring> single;  // Files to compare besides those
+    std::wstring target;  // If set, only look for copies of this file
     std::vector<std::wstring> avoid;  // Windows' and programs' own folders
     duplicates::Result result;
     size_t files = 0;
@@ -12438,6 +12441,7 @@ struct DuplicatesDialog {
     std::wstring heading;
     std::wstring summary;
     const std::vector<std::wstring>* folders = nullptr;
+    std::wstring target;
     const std::vector<duplicates::Group>* groups = nullptr;
     std::vector<std::vector<bool>>* chosen = nullptr;
     std::vector<Row> rows;
@@ -12529,7 +12533,10 @@ void ShowDuplicatesSelectMenu(DuplicatesDialog& dialog) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"All but the newest of each");
     AppendMenuW(menu, MF_STRING, 2, L"All but the oldest of each");
-    if (dialog.folders->size() > 1) {
+    if (!dialog.target.empty()) {
+        AppendMenuW(menu, MF_STRING, 4, L"All but the file you right-clicked");
+    }
+    if (dialog.folders->size() > 1 && dialog.folders->size() <= 10) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         for (size_t i = 0; i < dialog.folders->size(); i++) {
             std::wstring label =
@@ -12565,6 +12572,10 @@ void ShowDuplicatesSelectMenu(DuplicatesDialog& dialog) {
         for (auto& chosen : *dialog.chosen) {
             chosen.assign(chosen.size(), false);
         }
+    } else if (command == 4) {
+        ChooseDuplicates(dialog, [&](const auto& a, const auto&) {
+            return a.path == dialog.target;
+        });
     } else if (command >= 10) {
         ChooseDuplicatesIn(dialog, (*dialog.folders)[command - 10]);
     }
@@ -12750,8 +12761,10 @@ LRESULT CALLBACK DuplicatesWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
 bool ShowDuplicatesList(const std::vector<std::wstring>& folders,
                         const std::vector<duplicates::Group>& groups,
                         std::vector<std::vector<bool>>& chosen,
-                        const std::wstring& leftOut) {
+                        const std::wstring& leftOut,
+                        const std::wstring& target) {
     DuplicatesDialog dialog;
+    dialog.target = target;
     dialog.folders = &folders;
     dialog.groups = &groups;
     dialog.chosen = &chosen;
@@ -13061,6 +13074,24 @@ std::vector<std::wstring> ProgramFolders() {
 std::vector<duplicates::Item> ListForDuplicates(const DuplicateSearch& search,
                                                 const std::atomic<bool>& cancel) {
     std::vector<duplicates::Item> items;
+    for (const std::wstring& path : search.single) {
+        WIN32_FILE_ATTRIBUTE_DATA data = {};
+        if (cancel ||
+            !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) ||
+            ((data.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) &&
+             path != search.target)) {
+            continue;
+        }
+        items.push_back(
+            {path,
+             (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
+                 data.nFileSizeLow,
+             FileTimeValue(data.ftLastWriteTime), data.dwFileAttributes});
+    }
+    std::set<std::wstring> known;  // Not to list one twice
+    for (const std::wstring& path : search.single) {
+        known.insert(LowerCase(path));
+    }
     std::deque<std::wstring> folders(search.folders.begin(),
                                      search.folders.end());
     while (!folders.empty() && !cancel) {
@@ -13078,6 +13109,9 @@ std::vector<duplicates::Item> ListForDuplicates(const DuplicateSearch& search,
             }
             std::wstring path = folder + entry.name;
             if (!entry.isFolder) {
+                if (!known.empty() && known.count(LowerCase(path))) {
+                    continue;
+                }
                 items.push_back(
                     {std::move(path), entry.size, entry.modified,
                      entry.attributes});
@@ -13092,11 +13126,22 @@ std::vector<duplicates::Item> ListForDuplicates(const DuplicateSearch& search,
     return items;
 }
 
-void FindDuplicatesIn(const std::vector<std::wstring>& folders) {
+// Compares the files in these folders and these single files with each other.
+// With a target, only finds the copies of that one.
+void FindDuplicatesIn(const std::vector<std::wstring>& folders,
+                      const std::vector<std::wstring>& files = {},
+                      const std::wstring& target = L"") {
     auto search = std::make_shared<DuplicateSearch>();
     search->folders = duplicates::SeparateFolders(folders);
+    search->single = files;
+    search->target = target;
     search->avoid = ProgramFolders();
-    for (const std::wstring& folder : search->folders) {
+    std::set<std::wstring> places(search->folders.begin(),
+                                  search->folders.end());
+    for (const std::wstring& file : files) {
+        places.insert(FolderOf(file));
+    }
+    for (const std::wstring& folder : places) {
         for (const std::wstring& avoid : search->avoid) {
             if (duplicates::IsWithin(folder, avoid)) {
                 ShowMessage(L"DualPane doesn't look for duplicates there",
@@ -13115,6 +13160,17 @@ void FindDuplicatesIn(const std::vector<std::wstring>& folders) {
             std::vector<duplicates::Item> items =
                 ListForDuplicates(*search, task.cancel);
             search->files = items.size();
+            if (!search->target.empty()) {
+                uint64_t size = 0;
+                for (const duplicates::Item& item : items) {
+                    if (item.path == search->target) {
+                        size = item.size;
+                    }
+                }
+                std::erase_if(items, [size](const duplicates::Item& item) {
+                    return item.size != size;
+                });
+            }
             search->result = duplicates::Find(
                 items, task.cancel,
                 {[&task](uint64_t total) { task.total = total; },
@@ -13138,12 +13194,29 @@ void FindDuplicatesIn(const std::vector<std::wstring>& folders) {
                    L" couldn't be read.";
     }
     std::vector<duplicates::Group> groups = std::move(search->result.groups);
+    if (!target.empty()) {
+        std::erase_if(groups, [&](const duplicates::Group& group) {
+            return std::none_of(
+                group.files.begin(), group.files.end(),
+                [&](const auto& file) { return file.path == target; });
+        });
+    }
     if (groups.empty()) {
         std::wstring body = L"DualPane looked at " +
                             CountText(static_cast<int>(search->files), L"file",
                                       L"files") +
                             L".";
-        ShowMessage(L"No duplicates found",
+        if (!target.empty()) {
+            body = L"DualPane looked in \"" +
+                   ShortName(folders.empty() ? FolderOf(target) : folders[0],
+                             60) +
+                   L"\" and the folders inside it. It compares what's in the "
+                   L"files, not their names.";
+        }
+        ShowMessage(target.empty() ? L"No duplicates found"
+                                   : L"No copies of \"" +
+                                         ShortName(FileNameOf(target), 50) +
+                                         L"\" found",
                     leftOut.empty() ? body : body + L" " + leftOut,
                     {{kGlyphCheck, L"Done"}});
         return;
@@ -13152,7 +13225,8 @@ void FindDuplicatesIn(const std::vector<std::wstring>& folders) {
     for (const duplicates::Group& group : groups) {
         chosen.push_back(std::vector<bool>(group.files.size(), false));
     }
-    while (ShowDuplicatesList(search->folders, groups, chosen, leftOut) &&
+    while (ShowDuplicatesList(search->folders, groups, chosen, leftOut,
+                              target) &&
            RemoveDuplicates(groups, chosen)) {
         leftOut.clear();
     }
@@ -13193,17 +13267,46 @@ void ShowFindDuplicates() {
     FocusView(pane);
 }
 
-void AddDuplicatesMenu(HMENU menu) {
-    AddCompactCommand(menu, kDuplicatesFind, L"Find duplicates in it",
+void AddDuplicatesMenu(HMENU menu, const std::vector<std::wstring>& paths) {
+    if (paths.empty()) {
+        return;
+    }
+    AddCompactCommand(menu, kDuplicatesFind,
+                      paths.size() > 1         ? L"Find duplicates in these"
+                      : IsFolderPath(paths[0]) ? L"Find duplicates in it"
+                                               : L"Find copies of this file",
                       kGlyphCopy);
 }
 
 bool HandleDuplicatesCommand(UINT command,
-                             const std::vector<std::wstring>& folders) {
-    if (command != kDuplicatesFind) {
+                             Pane* pane,
+                             const std::vector<std::wstring>& paths) {
+    if (command != kDuplicatesFind || paths.empty()) {
         return false;
     }
-    FindDuplicatesIn(folders);
+    std::vector<std::wstring> folders;
+    std::vector<std::wstring> files;
+    for (const std::wstring& path : paths) {
+        DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            files.push_back(path);
+        } else if (paths.size() == 1 || path.size() <= 3 ||
+                   (!(attributes & FILE_ATTRIBUTE_HIDDEN) &&
+                    FileNameOf(path) != L".git")) {
+            folders.push_back(path);
+        }
+    }
+    if (paths.size() == 1 && files.size() == 1) {
+        // Look for its copies in the open folder.
+        std::wstring open = TerminalFolder(pane);
+        FindDuplicatesIn({open.empty() ? FolderOf(files[0]) : open}, files,
+                         files[0]);
+    } else {
+        FindDuplicatesIn(folders, files);
+    }
     return true;
 }
 
