@@ -10706,7 +10706,8 @@ std::wstring TrimVideo(const ConvertJob& job, const std::wstring& output) {
                    L"cut.";
         }
         if (key < 0.05 && edit.end > info.seconds - 0.05 &&
-            (edit.sound || !info.sound)) {
+            (edit.sound || !info.sound) && !edit.ChangesPicture() &&
+            !edit.ChangesSound()) {
             return L"A quick cut can't start there: nothing would be cut off. "
                    L"Choose Exact cut.";
         }
@@ -10718,7 +10719,7 @@ std::wstring TrimVideo(const ConvertJob& job, const std::wstring& output) {
             edit.nudge = trim::Edit::kLargeNudge;
         }
     }
-    int64_t length = static_cast<int64_t>(edit.Seconds() * 1e6);
+    int64_t length = static_cast<int64_t>(edit.SavedSeconds() * 1e6);
     if (edit.mode != trim::Mode::Fit) {
         return RunFfmpeg(job.ffmpeg,
                          trim::Arguments(job.input, output, edit, info),
@@ -17112,10 +17113,11 @@ bool HandleSimilarCommand(UINT command,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Trimming videos and making them smaller (how is worked out in video_trim.h,
-// and the player is in video_player.h)
+// Trimming and editing videos and making them smaller (how is worked out in
+// video_trim.h, and the player is in video_player.h)
 //
-// Shows the video with a timeline to pick the part to keep. Always saves a new
+// Shows the video with a timeline to pick the part to keep, and a box to crop
+// it. Pictures are drawn here, as they're turned. Always saves a new
 // file, through the same work list as "Convert to".
 
 constexpr UINT kVideoTrim = 0x7C00;
@@ -17123,6 +17125,12 @@ constexpr WCHAR kGlyphPlay = 0xE768;
 constexpr WCHAR kGlyphPause = 0xE769;
 constexpr WCHAR kTrimClass[] = L"DualPaneTrim";
 constexpr WCHAR kTimelineClass[] = L"DualPaneTimeline";
+constexpr WCHAR kTrimViewClass[] = L"DualPaneTrimView";
+constexpr WCHAR kGlyphRotate = 0xE7AD;
+constexpr WCHAR kGlyphFlip = 0xE8AB;
+constexpr WCHAR kGlyphCrop = 0xE7A8;
+constexpr WCHAR kGlyphSpeed = 0xEC4A;
+constexpr WCHAR kGlyphVolume = 0xE767;
 
 // To the trim window
 constexpr UINT kTrimPlayer = WM_APP + 1;  // A player::Event
@@ -17132,6 +17140,7 @@ constexpr UINT kTrimKey = WM_APP + 4;     // Two times in ms: asked, and found
 constexpr UINT kTrimProxy = WM_APP + 5;   // Percent, 1000 if done, -1 if failed
 
 constexpr UINT_PTR kPlayTimer = 1;
+constexpr UINT_PTR kFrameTimer = 2;
 constexpr double kShortestTrim = 0.2;
 
 enum : int {
@@ -17143,17 +17152,85 @@ enum : int {
     ID_TRIM_PLACE,
     ID_TRIM_SAVE,
     ID_TRIM_CLOSE,
+    ID_TRIM_ROTATE,
+    ID_TRIM_FLIP,
+    ID_TRIM_CROP,
+    ID_TRIM_SPEED,
+    ID_TRIM_VOLUME,
 };
 
 struct TrimPicture {
     HBITMAP bitmap = nullptr;
     SIZE size = {};
+    uint32_t* pixels = nullptr;  // In rows from the top
     ~TrimPicture() {
         if (bitmap) {
             DeleteObject(bitmap);
         }
     }
 };
+
+std::unique_ptr<TrimPicture> NewTrimPicture(SIZE size) {
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size.cx;
+    info.bmiHeader.biHeight = -size.cy;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    auto picture = std::make_unique<TrimPicture>();
+    picture->size = size;
+    picture->bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits,
+                                       nullptr, 0);
+    picture->pixels = static_cast<uint32_t*>(bits);
+    return picture->bitmap ? std::move(picture) : nullptr;
+}
+
+std::unique_ptr<TrimPicture> TurnPicture(const TrimPicture& picture,
+                                         const trim::Turn& turn) {
+    int width = picture.size.cx;
+    int height = picture.size.cy;
+    auto result = NewTrimPicture(turn.Sideways() ? SIZE{height, width}
+                                                 : picture.size);
+    if (!result) {
+        return nullptr;
+    }
+    GdiFlush();
+    int stride = result->size.cx;
+    for (int y = 0; y < height; y++) {
+        const uint32_t* row = picture.pixels + static_cast<size_t>(y) * width;
+        // Where the row starts, and how far apart its pixels go
+        ptrdiff_t start = 0;
+        ptrdiff_t step = 0;
+        switch (turn.quarters) {
+            case 0:
+                start = static_cast<ptrdiff_t>(y) * stride;
+                step = 1;
+                break;
+            case 1:
+                start = height - 1 - y;
+                step = stride;
+                break;
+            case 2:
+                start = static_cast<ptrdiff_t>(height - y) * stride - 1;
+                step = -1;
+                break;
+            case 3:
+                start = static_cast<ptrdiff_t>(width - 1) * stride + y;
+                step = -stride;
+                break;
+        }
+        if (turn.mirrored) {
+            start += step * (width - 1);
+            step = -step;
+        }
+        uint32_t* to = result->pixels + start;
+        for (int x = 0; x < width; x++) {
+            to[x * step] = row[x];
+        }
+    }
+    return result;
+}
 
 // One frame, exactly this large: with black around it, or filling it.
 std::unique_ptr<TrimPicture> ReadFrame(ToolRun& tool,
@@ -17182,21 +17259,10 @@ std::unique_ptr<TrimPicture> ReadFrame(ToolRun& tool,
     if (!tool.Run(ffmpeg, arguments, false, data) || data.size() < wanted) {
         return nullptr;
     }
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = size.cx;
-    info.bmiHeader.biHeight = -size.cy;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    void* bits = nullptr;
-    auto picture = std::make_unique<TrimPicture>();
-    picture->size = size;
-    picture->bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits,
-                                       nullptr, 0);
-    if (!picture->bitmap) {
-        return nullptr;
+    auto picture = NewTrimPicture(size);
+    if (picture) {
+        memcpy(picture->pixels, data.data(), wanted);
     }
-    memcpy(bits, data.data(), wanted);
     return picture;
 }
 
@@ -17360,12 +17426,16 @@ struct TrimDialog {
     enum class Part { Start, End, Playhead };
 
     HWND window = nullptr;
-    HWND view = nullptr;    // Shows stills
-    HWND screen = nullptr;  // On top of it: the player's
+    HWND view = nullptr;
     HWND timeline = nullptr;
     HWND play = nullptr;
     HWND startHere = nullptr;
     HWND endHere = nullptr;
+    HWND rotate = nullptr;
+    HWND flip = nullptr;
+    HWND crop = nullptr;
+    HWND speed = nullptr;
+    HWND volume = nullptr;
     HWND size = nullptr;
     HWND sound = nullptr;
     HWND place = nullptr;
@@ -17391,6 +17461,8 @@ struct TrimDialog {
 
     player::Player player;
     Playing playing = Playing::Opening;
+    bool hardware = true;
+    std::wstring playerPath;
     std::wstring proxy;
     int proxyPercent = 0;
     bool isPlaying = false;
@@ -17398,7 +17470,17 @@ struct TrimDialog {
     bool seekAgain = false;
     double stopAt = 0;
 
-    std::unique_ptr<TrimPicture> still;
+    SIZE frameSize = {};
+    std::unique_ptr<TrimPicture> picture;  // As it is in the file
+    std::unique_ptr<TrimPicture> turned;   // As it's shown, if not the same
+    bool fromPlayer = false;               // Rather than from FFmpeg
+    bool frameWaiting = false;
+
+    int shape = 0;  // Of the crop box, from kCropShapes
+    int cropPart = 0;  // Being dragged
+    POINT cropFrom = {};
+    trim::Box cropBefore;
+
     std::vector<std::unique_ptr<TrimPicture>> strip;
     std::unique_ptr<TrimWorker> worker;
     bool done = false;
@@ -17408,6 +17490,51 @@ struct TrimDialog {
     bool Trimmed() const {
         return edit.start > 0.05 || edit.end < Length() - 0.05;
     }
+    // Some changes need the pictures to be saved again.
+    trim::Mode Mode() const {
+        return edit.mode == trim::Mode::Copy && !trim::CanCopy(path, edit)
+                   ? trim::Mode::Exact
+                   : edit.mode;
+    }
+    bool KeepsSound() const { return info.sound && edit.sound; }
+    bool Edited() const {
+        return edit.ChangesPicture() || (KeepsSound() && edit.ChangesSound());
+    }
+};
+
+struct CropShape {
+    double shape;  // Width / height, 0 for any
+    PCWSTR name;
+    PCWSTR note;
+};
+
+const CropShape kCropShapes[] = {
+    {0, L"Off", L"Whole picture"},
+    {0, L"Free", L"Any shape"},
+    {1, L"Square", L"1:1"},
+    {16.0 / 9, L"Wide", L"16:9"},
+    {9.0 / 16, L"Tall", L"9:16, for phones"},
+    {4.0 / 3, L"Photo", L"4:3"},
+};
+
+struct TrimChoice {
+    double value;
+    PCWSTR name;
+    PCWSTR note;
+};
+
+const TrimChoice kTrimSpeeds[] = {
+    {0.25, L"\u00BC\u00D7", L"Slow motion"}, {0.5, L"\u00BD\u00D7", L"Slow motion"},
+    {0.75, L"\u00BE\u00D7", L""},            {1, L"Normal", L""},
+    {1.25, L"1.25\u00D7", L""},              {1.5, L"1.5\u00D7", L""},
+    {2, L"2\u00D7", L"Fast forward"},        {4, L"4\u00D7", L"Fast forward"},
+};
+
+const TrimChoice kTrimVolumes[] = {
+    {0.25, L"25%", L""},      {0.5, L"50%", L"Softer"},
+    {0.75, L"75%", L""},      {1, L"100%", L"As it is"},
+    {1.5, L"150%", L""},      {2, L"200%", L"Louder"},
+    {3, L"300%", L"Loudest"},
 };
 
 struct TrimSize {
@@ -17433,9 +17560,10 @@ const TrimSize kTrimSizes[] = {
 bool OfferTrimSize(const TrimDialog& dialog, const TrimSize& size) {
     switch (size.mode) {
         case trim::Mode::Copy:
-            return trim::CanCopy(dialog.path);
+            return trim::CanCopy(dialog.path, dialog.edit);
         case trim::Mode::Side:
-            return size.side <= dialog.info.Side();
+            return size.side <=
+                   trim::EditedSize(dialog.info, dialog.edit).Side();
         case trim::Mode::Fit:
             return size.megabytes * 1000000ull < dialog.bytes;
         default:
@@ -17444,60 +17572,88 @@ bool OfferTrimSize(const TrimDialog& dialog, const TrimSize& size) {
 }
 
 bool IsTrimSize(const TrimDialog& dialog, const TrimSize& size) {
-    return size.mode == dialog.edit.mode && size.side == dialog.edit.side &&
+    return size.mode == dialog.Mode() && size.side == dialog.edit.side &&
            size.megabytes * 1000000ull == dialog.edit.bytes;
+}
+
+// "Exact cut" only means something next to "Same quality".
+std::pair<PCWSTR, PCWSTR> TrimSizeName(const TrimDialog& dialog,
+                                       const TrimSize& size) {
+    if (size.mode == trim::Mode::Exact &&
+        !trim::CanCopy(dialog.path, dialog.edit)) {
+        return {L"Original size", L"Best quality"};
+    }
+    return {size.name, size.note};
 }
 
 // The line at the bottom: what saving will do. Returns whether it can.
 bool DescribeTrim(TrimDialog& dialog) {
     const trim::Edit& edit = dialog.edit;
-    bool changed =
-        dialog.Trimmed() || (dialog.info.sound && !edit.sound);
-    double share = edit.Seconds() / dialog.Length();
-    if (edit.mode == trim::Mode::Copy || edit.mode == trim::Mode::Exact) {
-        if (!changed) {
-            dialog.note = L"Drag the ends of the timeline to pick the part to "
-                          L"keep, or choose a smaller size.";
-            return false;
-        }
-        if (edit.mode == trim::Mode::Exact) {
-            dialog.note = L"Starts exactly there. Saving takes longer.";
-        } else if (edit.start > 0.05 && dialog.keyTime >= 0 &&
-                   dialog.keyTime < 0.05 &&
-                   edit.end > dialog.Length() - 0.05 &&
-                   (edit.sound || !dialog.info.sound)) {
-            dialog.note = L"This video can't be cut there in the same quality. "
-                          L"Choose Exact cut under Size.";
-            return false;
-        } else if (edit.start > 0.05 && dialog.keyTime >= 0 &&
-                   edit.start - dialog.keyTime > 0.05) {
-            dialog.note = L"Will start at " + trim::ClockText(dialog.keyTime) +
-                          L", the closest point for a quick cut. For an exact "
-                          L"start, choose Exact cut.";
-        } else {
-            dialog.note = L"About " +
-                          FormatBytes(static_cast<ULONGLONG>(
-                              static_cast<double>(dialog.bytes) * share)) +
-                          L", saved in the same quality.";
-        }
-        return true;
-    }
-    if (edit.mode == trim::Mode::Side) {
-        dialog.note = L"Saves it at " + std::to_wstring(edit.side) +
-                      L"p. How large it gets depends on the video.";
-        return true;
-    }
-    trim::Plan plan = trim::PlanFit(
-        edit, dialog.info,
-        static_cast<double>(dialog.bytes) * 8 / dialog.Length());
-    std::wstring limit = std::to_wstring(edit.bytes / 1000000) + L" MB";
-    if (!plan.possible) {
-        dialog.note = L"This is too long to fit in " + limit +
-                      L". Pick a shorter part or a larger size.";
+    trim::Mode mode = dialog.Mode();
+    bool other = dialog.Edited() || (dialog.info.sound && !edit.sound);
+    trim::Size size = trim::EditedSize(dialog.info, edit);
+    std::wstring louder =
+        dialog.KeepsSound() && edit.volume > 1
+            ? L" You'll hear the louder sound in the saved copy."
+            : L"";
+    if ((mode == trim::Mode::Copy || mode == trim::Mode::Exact) && !other &&
+        !dialog.Trimmed()) {
+        dialog.note = L"Drag the ends of the timeline to pick the part to "
+                      L"keep, or choose what to change.";
         return false;
     }
-    dialog.note = L"At most " + limit + L", at " + std::to_wstring(plan.side) +
-                  L"p. A shorter part looks better.";
+    switch (mode) {
+        case trim::Mode::Exact:
+            dialog.note = L"Saves it at " + std::to_wstring(size.width) +
+                          L" \u00D7 " + std::to_wstring(size.height) +
+                          L". This takes longer than a quick cut.";
+            break;
+        case trim::Mode::Copy:
+            if (edit.start > 0.05 && dialog.keyTime >= 0 &&
+                dialog.keyTime < 0.05 && !other &&
+                edit.end > dialog.Length() - 0.05) {
+                dialog.note = L"This video can't be cut there in the same "
+                              L"quality. Choose Exact cut under Size.";
+                return false;
+            }
+            if (edit.start > 0.05 && dialog.keyTime >= 0 &&
+                edit.start - dialog.keyTime > 0.05) {
+                dialog.note = L"Will start at " +
+                              trim::ClockText(dialog.keyTime) +
+                              L", the closest point for a quick cut. For an "
+                              L"exact start, choose Exact cut.";
+            } else {
+                dialog.note =
+                    L"About " +
+                    FormatBytes(static_cast<ULONGLONG>(
+                        static_cast<double>(dialog.bytes) * edit.Seconds() /
+                        dialog.Length())) +
+                    L". The picture keeps its quality.";
+            }
+            break;
+        case trim::Mode::Side:
+            dialog.note = L"Saves it at " +
+                          std::to_wstring(std::min(edit.side, size.Side())) +
+                          L"p. How large it gets depends on the video.";
+            break;
+        case trim::Mode::Fit: {
+            trim::Plan plan = trim::PlanFit(
+                edit, dialog.info,
+                static_cast<double>(dialog.bytes) * 8 / dialog.Length());
+            std::wstring limit =
+                std::to_wstring(edit.bytes / 1000000) + L" MB";
+            if (!plan.possible) {
+                dialog.note = L"This is too long to fit in " + limit +
+                              L". Pick a shorter part or a larger size.";
+                return false;
+            }
+            dialog.note = L"At most " + limit + L", at " +
+                          std::to_wstring(plan.side) +
+                          L"p. A shorter part looks better.";
+            break;
+        }
+    }
+    dialog.note += louder;
     return true;
 }
 
@@ -17508,12 +17664,36 @@ void SetGlyph(HWND button, WCHAR glyph) {
 }
 
 void UpdateTrim(TrimDialog& dialog) {
+    HWND focus = GetFocus();
     EnableWindow(dialog.save, DescribeTrim(dialog));
     for (const TrimSize& size : kTrimSizes) {
         if (IsTrimSize(dialog, size)) {
             SetWindowTextW(dialog.size,
-                           (std::wstring(L"Size: ") + size.name).c_str());
+                           (std::wstring(L"Size: ") +
+                            TrimSizeName(dialog, size).first)
+                               .c_str());
         }
+    }
+    SetWindowTextW(dialog.crop, (std::wstring(L"Crop: ") +
+                                 kCropShapes[dialog.shape].name)
+                                    .c_str());
+    for (const TrimChoice& speed : kTrimSpeeds) {
+        if (speed.value == dialog.edit.speed) {
+            SetWindowTextW(dialog.speed,
+                           (std::wstring(L"Speed: ") + speed.name).c_str());
+        }
+    }
+    for (const TrimChoice& volume : kTrimVolumes) {
+        if (volume.value == dialog.edit.volume) {
+            SetWindowTextW(dialog.volume,
+                           (std::wstring(L"Volume: ") + volume.name +
+                            (dialog.edit.fade ? L", fades" : L""))
+                               .c_str());
+        }
+    }
+    EnableWindow(dialog.volume, dialog.KeepsSound());
+    for (HWND button : {dialog.crop, dialog.speed, dialog.volume}) {
+        InvalidateRect(button, nullptr, FALSE);
     }
     SetGlyph(dialog.sound, dialog.info.sound && dialog.edit.sound
                                ? kGlyphCheckboxChecked
@@ -17535,6 +17715,22 @@ void UpdateTrim(TrimDialog& dialog) {
     InvalidateRect(dialog.timeline, nullptr, FALSE);
     InvalidateRect(dialog.window, &dialog.timesRect, FALSE);
     InvalidateRect(dialog.window, &dialog.noteRect, FALSE);
+    // A button that's turned off can't have the keyboard.
+    if (focus && GetParent(focus) == dialog.window && !IsWindowEnabled(focus)) {
+        SetFocus(dialog.timeline);
+    }
+}
+
+// Sound for the preview, which can't be louder than it is.
+double TrimVolumeAt(const TrimDialog& dialog, double at) {
+    const trim::Edit& edit = dialog.edit;
+    double volume = std::min(1.0, edit.volume);
+    if (edit.fade) {
+        double length = std::min(1.0, edit.SavedSeconds() / 4);
+        double nearest = std::min(at - edit.start, edit.end - at) / edit.speed;
+        volume *= std::clamp(nearest / length, 0.0, 1.0);
+    }
+    return volume;
 }
 
 // Shows the picture at this time.
@@ -17584,6 +17780,8 @@ void PlayTrim(TrimDialog& dialog) {
         dialog.wantPlay = false;
         dialog.isPlaying = true;
         dialog.seekAgain = false;
+        dialog.player.SetSpeed(dialog.edit.speed);
+        dialog.player.SetVolume(TrimVolumeAt(dialog, dialog.playhead));
         dialog.player.Seek(dialog.playhead);
         dialog.player.Play();
         SetTimer(dialog.window, kPlayTimer, 30, nullptr);
@@ -17594,7 +17792,7 @@ void PlayTrim(TrimDialog& dialog) {
 // After the start changed: where would a quick cut start?
 void AskKeyTime(TrimDialog& dialog) {
     dialog.keyTime = dialog.edit.start > 0.05 ? -1 : 0;
-    if (dialog.keyTime < 0 && dialog.edit.mode == trim::Mode::Copy) {
+    if (dialog.keyTime < 0 && dialog.Mode() == trim::Mode::Copy) {
         dialog.worker->WantKey(dialog.edit.start);
     }
 }
@@ -17859,6 +18057,363 @@ LRESULT CALLBACK TimelineProc(HWND hWnd, UINT uMsg, WPARAM wParam,
     return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 }
 
+// Where the picture is in the view.
+RECT TrimPictureRect(const TrimDialog& dialog) {
+    RECT rc;
+    GetClientRect(dialog.view, &rc);
+    trim::Size size = trim::TurnedSize(dialog.info, dialog.edit.turn);
+    double scale = std::min(static_cast<double>(rc.right) / size.width,
+                            static_cast<double>(rc.bottom) / size.height);
+    int width = std::max(1, static_cast<int>(size.width * scale + 0.5));
+    int height = std::max(1, static_cast<int>(size.height * scale + 0.5));
+    int left = (rc.right - width) / 2;
+    int top = (rc.bottom - height) / 2;
+    return {left, top, left + width, top + height};
+}
+
+RECT TrimCropRect(const TrimDialog& dialog, const RECT& picture) {
+    trim::Size size = trim::TurnedSize(dialog.info, dialog.edit.turn);
+    double scale = static_cast<double>(picture.right - picture.left) /
+                   size.width;
+    const trim::Box& box = dialog.edit.crop;
+    return {picture.left + static_cast<int>(box.x * scale + 0.5),
+            picture.top + static_cast<int>(box.y * scale + 0.5),
+            picture.left + static_cast<int>((box.x + box.width) * scale + 0.5),
+            picture.top + static_cast<int>((box.y + box.height) * scale + 0.5)};
+}
+
+int TrimCropPartAt(const TrimDialog& dialog, POINT at) {
+    if (!dialog.edit.cropped) {
+        return 0;
+    }
+    RECT box = TrimCropRect(dialog, TrimPictureRect(dialog));
+    int near_ = S(9);
+    RECT around = box;
+    InflateRect(&around, near_, near_);
+    if (!PtInRect(&around, at)) {
+        return 0;
+    }
+    int part = 0;
+    if (at.x < box.left + near_) {
+        part |= trim::kLeft;
+    } else if (at.x > box.right - near_) {
+        part |= trim::kRight;
+    }
+    if (at.y < box.top + near_) {
+        part |= trim::kTop;
+    } else if (at.y > box.bottom - near_) {
+        part |= trim::kBottom;
+    }
+    return part ? part : trim::kAll;
+}
+
+void PaintTrimView(TrimDialog& dialog, HDC target) {
+    RECT rc;
+    GetClientRect(dialog.view, &rc);
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1L, rc.right),
+                                            std::max(1L, rc.bottom));
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+    FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    HDC memory = CreateCompatibleDC(dc);
+    RECT area = TrimPictureRect(dialog);
+    if (dialog.edit.turn.Any() && dialog.picture && !dialog.turned) {
+        dialog.turned = TurnPicture(*dialog.picture, dialog.edit.turn);
+    }
+    const TrimPicture* picture = dialog.edit.turn.Any() ? dialog.turned.get()
+                                                        : dialog.picture.get();
+    if (picture) {
+        HGDIOBJ old = SelectObject(memory, picture->bitmap);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        StretchBlt(dc, area.left, area.top, area.right - area.left,
+                   area.bottom - area.top, memory, 0, 0, picture->size.cx,
+                   picture->size.cy, SRCCOPY);
+        SelectObject(memory, old);
+    }
+    if (dialog.edit.cropped) {
+        RECT box = TrimCropRect(dialog, area);
+        HBITMAP shade = CreateCompatibleBitmap(dc, 1, 1);
+        HGDIOBJ old = SelectObject(memory, shade);
+        SetPixel(memory, 0, 0, RGB(0, 0, 0));
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 165, 0};
+        RECT outside[] = {
+            {area.left, area.top, area.right, box.top},
+            {area.left, box.bottom, area.right, area.bottom},
+            {area.left, box.top, box.left, box.bottom},
+            {box.right, box.top, area.right, box.bottom},
+        };
+        for (const RECT& part : outside) {
+            if (part.right > part.left && part.bottom > part.top) {
+                AlphaBlend(dc, part.left, part.top, part.right - part.left,
+                           part.bottom - part.top, memory, 0, 0, 1, 1, blend);
+            }
+        }
+        SelectObject(memory, old);
+        DeleteObject(shade);
+
+        HBRUSH accent = CreateSolidBrush(g.colors.accent);
+        HBRUSH white = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+        HBRUSH line = GetFocus() == dialog.view ? accent : white;
+        int thin = std::max(1, S(1));
+        RECT frame = box;
+        for (int i = 0; i < S(2); i++) {
+            FrameRect(dc, &frame, line);
+            InflateRect(&frame, -1, -1);
+        }
+        int length = std::min({S(18), static_cast<int>(box.right - box.left) / 3,
+                               static_cast<int>(box.bottom - box.top) / 3});
+        int thick = S(4) + thin;
+        for (int x : {0, 1}) {
+            for (int y : {0, 1}) {
+                RECT across = {x ? box.right - length : box.left,
+                               y ? box.bottom - thick : box.top,
+                               x ? box.right : box.left + length,
+                               y ? box.bottom : box.top + thick};
+                RECT down = {x ? box.right - thick : box.left,
+                             y ? box.bottom - length : box.top,
+                             x ? box.right : box.left + thick,
+                             y ? box.bottom : box.top + length};
+                FillRect(dc, &across, line);
+                FillRect(dc, &down, line);
+            }
+        }
+        DeleteObject(accent);
+    }
+    DeleteDC(memory);
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+// A smaller box than this isn't worth saving.
+double SmallestCrop(const trim::Size& size) {
+    return std::min(64.0, size.Side() / 2.0);
+}
+
+LRESULT CALLBACK TrimViewProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                              LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<TrimDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog || !dialog->view) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            PaintTrimView(*dialog, dc);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_GETDLGCODE:
+            return DLGC_WANTARROWS;
+        case WM_SETCURSOR: {
+            POINT at;
+            GetCursorPos(&at);
+            ScreenToClient(hWnd, &at);
+            int part = dialog->cropPart ? dialog->cropPart
+                                        : TrimCropPartAt(*dialog, at);
+            PCWSTR cursor = IDC_ARROW;
+            switch (part) {
+                case trim::kLeft | trim::kTop:
+                case trim::kRight | trim::kBottom: cursor = IDC_SIZENWSE; break;
+                case trim::kRight | trim::kTop:
+                case trim::kLeft | trim::kBottom: cursor = IDC_SIZENESW; break;
+                case trim::kLeft:
+                case trim::kRight: cursor = IDC_SIZEWE; break;
+                case trim::kTop:
+                case trim::kBottom: cursor = IDC_SIZENS; break;
+                case trim::kAll: cursor = IDC_SIZEALL; break;
+            }
+            SetCursor(LoadCursorW(nullptr, cursor));
+            return TRUE;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT at = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            dialog->cropPart = TrimCropPartAt(*dialog, at);
+            if (dialog->cropPart) {
+                SetFocus(hWnd);
+                SetCapture(hWnd);
+                dialog->cropFrom = at;
+                dialog->cropBefore = dialog->edit.crop;
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            if (dialog->cropPart) {
+                RECT area = TrimPictureRect(*dialog);
+                trim::Size size =
+                    trim::TurnedSize(dialog->info, dialog->edit.turn);
+                double scale = static_cast<double>(size.width) /
+                               (area.right - area.left);
+                dialog->edit.crop = trim::DragBox(
+                    dialog->cropBefore, dialog->cropPart,
+                    (GET_X_LPARAM(lParam) - dialog->cropFrom.x) * scale,
+                    (GET_Y_LPARAM(lParam) - dialog->cropFrom.y) * scale,
+                    kCropShapes[dialog->shape].shape, size, SmallestCrop(size));
+                InvalidateRect(hWnd, nullptr, FALSE);
+                UpdateTrim(*dialog);
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (dialog->cropPart) {
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            dialog->cropPart = 0;
+            return 0;
+        case WM_KEYDOWN: {
+            int x = (wParam == VK_RIGHT) - (wParam == VK_LEFT);
+            int y = (wParam == VK_DOWN) - (wParam == VK_UP);
+            if (dialog->edit.cropped && (x || y)) {
+                // Shift makes it larger or smaller instead of moving it.
+                trim::Size size =
+                    trim::TurnedSize(dialog->info, dialog->edit.turn);
+                double by = std::max(2.0, size.Side() / 100.0);
+                int part = !IsKeyDown(VK_SHIFT) ? trim::kAll
+                           : x                  ? trim::kRight
+                                                : trim::kBottom;
+                dialog->edit.crop = trim::DragBox(
+                    dialog->edit.crop, part, x * by, y * by,
+                    kCropShapes[dialog->shape].shape, size, SmallestCrop(size));
+                InvalidateRect(hWnd, nullptr, FALSE);
+                UpdateTrim(*dialog);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void ShowTrimPicture(TrimDialog& dialog) {
+    dialog.turned.reset();
+    InvalidateRect(dialog.view, nullptr, FALSE);
+}
+
+// "Rotate" and "Flip"
+void TurnTrim(TrimDialog& dialog, bool rotate) {
+    trim::Edit& edit = dialog.edit;
+    trim::Size before = trim::TurnedSize(dialog.info, edit.turn);
+    if (rotate) {
+        edit.turn.Right();
+    } else {
+        edit.turn.Mirror();
+    }
+    if (edit.cropped) {
+        double shape = kCropShapes[dialog.shape].shape;
+        edit.crop =
+            !rotate     ? trim::MirrorBox(edit.crop, before)
+            : shape > 0 ? trim::FitShape(
+                              shape, trim::TurnedSize(dialog.info, edit.turn))
+                        : trim::TurnBox(edit.crop, before);
+    }
+    AskKeyTime(dialog);
+    ShowTrimPicture(dialog);
+    UpdateTrim(dialog);
+}
+
+void ChooseTrimCrop(TrimDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kCropShapes)); i++) {
+        AppendMenuItem(menu, 1 + i,
+                       (std::wstring(kCropShapes[i].name) + L"\t" +
+                        kCropShapes[i].note)
+                           .c_str(),
+                       i == dialog.shape, true);
+        if (i == 0) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+    }
+    int command = ShowPhotosMenu(menu, dialog.crop, dialog.window);
+    if (!command) {
+        return;
+    }
+    trim::Edit& edit = dialog.edit;
+    trim::Size size = trim::TurnedSize(dialog.info, edit.turn);
+    bool was = edit.cropped;
+    dialog.shape = command - 1;
+    edit.cropped = dialog.shape > 0;
+    double shape = kCropShapes[dialog.shape].shape;
+    if (shape > 0) {
+        edit.crop = trim::FitShape(shape, size);
+    } else if (edit.cropped && !was) {
+        edit.crop = {size.width * 0.1, size.height * 0.1, size.width * 0.8,
+                     size.height * 0.8};
+    }
+    SetWindowLongPtrW(
+        dialog.view, GWL_STYLE,
+        (GetWindowLongPtrW(dialog.view, GWL_STYLE) & ~WS_TABSTOP) |
+            (edit.cropped ? WS_TABSTOP : 0));
+    AskKeyTime(dialog);
+    ShowTrimPicture(dialog);
+    UpdateTrim(dialog);
+}
+
+void ChooseTrimSpeed(TrimDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kTrimSpeeds)); i++) {
+        AppendMenuItem(menu, 1 + i,
+                       (std::wstring(kTrimSpeeds[i].name) + L"\t" +
+                        kTrimSpeeds[i].note)
+                           .c_str(),
+                       kTrimSpeeds[i].value == dialog.edit.speed, true);
+    }
+    if (int command = ShowPhotosMenu(menu, dialog.speed, dialog.window)) {
+        dialog.edit.speed = kTrimSpeeds[command - 1].value;
+        dialog.player.SetSpeed(dialog.edit.speed);
+        AskKeyTime(dialog);
+        UpdateTrim(dialog);
+    }
+}
+
+void ChooseTrimVolume(TrimDialog& dialog) {
+    constexpr int kFade = 100;
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kTrimVolumes)); i++) {
+        AppendMenuItem(menu, 1 + i,
+                       (std::wstring(kTrimVolumes[i].name) + L"\t" +
+                        kTrimVolumes[i].note)
+                           .c_str(),
+                       kTrimVolumes[i].value == dialog.edit.volume, true);
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(menu, kFade, L"Fade in and out", dialog.edit.fade, false);
+    if (int command = ShowPhotosMenu(menu, dialog.volume, dialog.window)) {
+        if (command == kFade) {
+            dialog.edit.fade = !dialog.edit.fade;
+        } else {
+            dialog.edit.volume = kTrimVolumes[command - 1].value;
+        }
+        dialog.player.SetVolume(TrimVolumeAt(
+            dialog, dialog.isPlaying ? dialog.player.Time() : dialog.playhead));
+        UpdateTrim(dialog);
+    }
+}
+
+void OpenTrimPlayer(TrimDialog& dialog, const std::wstring& path) {
+    dialog.playerPath = path;
+    dialog.playing = TrimDialog::Playing::Opening;
+    dialog.frameWaiting = false;
+    if (!dialog.player.Open(path, dialog.window, kTrimPlayer,
+                            dialog.hardware)) {
+        dialog.playing = TrimDialog::Playing::Never;
+    }
+}
+
 void ChooseTrimSize(TrimDialog& dialog) {
     HMENU menu = CreatePopupMenu();
     trim::Mode last = trim::Mode::Copy;
@@ -17872,7 +18427,9 @@ void ChooseTrimSize(TrimDialog& dialog) {
         }
         last = size.mode;
         AppendMenuItem(menu, 1 + i,
-                       (std::wstring(size.name) + L"\t" + size.note).c_str(),
+                       (std::wstring(TrimSizeName(dialog, size).first) + L"\t" +
+                        TrimSizeName(dialog, size).second)
+                           .c_str(),
                        IsTrimSize(dialog, size), true);
     }
     if (int command = ShowPhotosMenu(menu, dialog.size, dialog.window)) {
@@ -17885,7 +18442,7 @@ void ChooseTrimSize(TrimDialog& dialog) {
     }
 }
 
-void OnTrimPlayer(TrimDialog& dialog, DWORD event) {
+void OnTrimPlayer(TrimDialog& dialog, DWORD event, LPARAM code) {
     switch (event) {
         case player::kCanPlay:
             if (dialog.playing == TrimDialog::Playing::Opening) {
@@ -17900,7 +18457,6 @@ void OnTrimPlayer(TrimDialog& dialog, DWORD event) {
             }
             break;
         case player::kSeeked:
-            ShowWindow(dialog.screen, SW_SHOWNA);
             if (dialog.seekAgain) {
                 dialog.seekAgain = false;
                 dialog.player.Seek(dialog.active == TrimDialog::Part::End
@@ -17915,19 +18471,58 @@ void OnTrimPlayer(TrimDialog& dialog, DWORD event) {
                 UpdateTrim(dialog);
             }
             break;
-        case player::kError:
-            // Windows can't play this kind. A small copy will do, unless that
-            // is what it couldn't play.
+        case player::kError: {
+            bool play = dialog.wantPlay || dialog.isPlaying;
+            bool copied = dialog.playerPath == dialog.proxy;
+            constexpr LPARAM kNotSupported = 4;
             PauseTrim(dialog);
             dialog.player.Close();
-            ShowWindow(dialog.screen, SW_HIDE);
-            dialog.playing = dialog.proxy.empty()
-                                 ? TrimDialog::Playing::NeedsProxy
-                                 : TrimDialog::Playing::Never;
+            dialog.fromPlayer = false;
+            if (dialog.hardware && (copied || code != kNotSupported)) {
+                // It may be the graphics card.
+                dialog.hardware = false;
+                OpenTrimPlayer(dialog, dialog.playerPath);
+                dialog.wantPlay = play;
+                UpdateTrim(dialog);
+                break;
+            }
+            // Windows can't play this kind. A small copy will do, unless that
+            // is what it couldn't play.
+            dialog.playing = copied ? TrimDialog::Playing::Never
+                                    : TrimDialog::Playing::NeedsProxy;
+            if (play && !copied) {
+                PlayTrim(dialog);
+            }
+        }
             ShowTrimTime(dialog, dialog.playhead);
             UpdateTrim(dialog);
             break;
     }
+}
+
+// Shows the player's picture if there's a new one.
+void TakeTrimFrame(TrimDialog& dialog) {
+    if (dialog.playing != TrimDialog::Playing::Ready) {
+        return;
+    }
+    dialog.frameWaiting |= dialog.player.HasNewFrame();
+    // While it's on its way to another time, it may give a black one.
+    if (!dialog.frameWaiting || dialog.player.IsSeeking()) {
+        return;
+    }
+    dialog.frameWaiting = false;
+    if (!dialog.fromPlayer || !dialog.picture) {
+        dialog.picture = NewTrimPicture(dialog.frameSize);
+    }
+    GdiFlush();
+    if (!dialog.picture ||
+        !dialog.player.CopyFrame(dialog.frameSize, dialog.picture->pixels)) {
+        dialog.picture.reset();
+        OnTrimPlayer(dialog, player::kError, 0);
+        return;
+    }
+    dialog.fromPlayer = true;
+    ShowTrimPicture(dialog);
 }
 
 LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
@@ -17968,9 +18563,15 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 trim::ClockText(dialog->playhead) + L"     Keep " +
                 trim::ClockText(dialog->edit.start) + L" to " +
                 trim::ClockText(dialog->edit.end) + L"  (" +
-                trim::ClockText(dialog->edit.Seconds()) + L")";
+                trim::ClockText(dialog->edit.Seconds()) +
+                (dialog->edit.speed != 1
+                     ? L", saved as " +
+                           trim::ClockText(dialog->edit.SavedSeconds())
+                     : L"") +
+                L")";
             DrawTextW(dc, times.c_str(), -1, &dialog->timesRect,
-                      DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                      DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
+                          DT_END_ELLIPSIS);
             SetTextColor(dc, g.colors.subtle);
             DrawTextW(dc, dialog->hint.c_str(), -1, &dialog->hintRect, line);
             DrawTextW(dc, dialog->note.c_str(), -1, &dialog->noteRect,
@@ -17984,27 +18585,13 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             return 0;
         }
         case WM_DRAWITEM: {
-            auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-            if (item->hwndItem != dialog->view) {
-                DrawButton(item);
-                return TRUE;
-            }
-            RECT rc = item->rcItem;
-            if (dialog->still) {
-                HDC memory = CreateCompatibleDC(item->hDC);
-                HGDIOBJ old = SelectObject(memory, dialog->still->bitmap);
-                BitBlt(item->hDC, 0, 0, rc.right, rc.bottom, memory, 0, 0,
-                       SRCCOPY);
-                SelectObject(memory, old);
-                DeleteDC(memory);
-            } else {
-                FillRect(item->hDC, &rc,
-                         static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-            }
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
         }
         case WM_TIMER:
-            if (wParam == kPlayTimer && dialog->isPlaying) {
+            if (wParam == kFrameTimer) {
+                TakeTrimFrame(*dialog);
+            } else if (wParam == kPlayTimer && dialog->isPlaying) {
                 if (dialog->player.IsSeeking()) {
                     return 0;
                 }
@@ -18015,17 +18602,26 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                     UpdateTrim(*dialog);
                     return 0;
                 }
+                if (dialog->edit.fade) {
+                    dialog->player.SetVolume(
+                        TrimVolumeAt(*dialog, dialog->playhead));
+                }
                 InvalidateRect(dialog->timeline, nullptr, FALSE);
                 InvalidateRect(hWnd, &dialog->timesRect, FALSE);
             }
             return 0;
         case kTrimPlayer:
-            OnTrimPlayer(*dialog, static_cast<DWORD>(wParam));
+            OnTrimPlayer(*dialog, static_cast<DWORD>(wParam), lParam);
             return 0;
-        case kTrimStill:
-            dialog->still.reset(reinterpret_cast<TrimPicture*>(lParam));
-            InvalidateRect(dialog->view, nullptr, FALSE);
+        case kTrimStill: {
+            std::unique_ptr<TrimPicture> still(
+                reinterpret_cast<TrimPicture*>(lParam));
+            if (!dialog->fromPlayer) {
+                dialog->picture = std::move(still);
+                ShowTrimPicture(*dialog);
+            }
             return 0;
+        }
         case kTrimStrip:
             dialog->strip[wParam].reset(reinterpret_cast<TrimPicture*>(lParam));
             InvalidateRect(dialog->timeline, nullptr, FALSE);
@@ -18040,11 +18636,7 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         case kTrimProxy: {
             int percent = static_cast<int>(wParam);
             if (percent == 1000) {
-                dialog->playing = TrimDialog::Playing::Opening;
-                if (!dialog->player.Open(dialog->proxy, dialog->screen, hWnd,
-                                         kTrimPlayer)) {
-                    dialog->playing = TrimDialog::Playing::Never;
-                }
+                OpenTrimPlayer(*dialog, dialog->proxy);
             } else if (percent < 0) {
                 dialog->playing = TrimDialog::Playing::Never;
             } else {
@@ -18067,6 +18659,19 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                     case ID_TRIM_START:
                     case ID_TRIM_END:
                         SetTrimHere(*dialog, LOWORD(wParam) == ID_TRIM_START);
+                        break;
+                    case ID_TRIM_ROTATE:
+                    case ID_TRIM_FLIP:
+                        TurnTrim(*dialog, LOWORD(wParam) == ID_TRIM_ROTATE);
+                        break;
+                    case ID_TRIM_CROP:
+                        ChooseTrimCrop(*dialog);
+                        break;
+                    case ID_TRIM_SPEED:
+                        ChooseTrimSpeed(*dialog);
+                        break;
+                    case ID_TRIM_VOLUME:
+                        ChooseTrimVolume(*dialog);
                         break;
                     case ID_TRIM_SIZE:
                         ChooseTrimSize(*dialog);
@@ -18123,12 +18728,14 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     y += S(30);
     int viewTop = y;
     int viewHeight = std::clamp(
-        static_cast<int>(owner.bottom - owner.top) - S(380), S(220), S(540));
+        static_cast<int>(owner.bottom - owner.top) - S(422), S(220), S(540));
     y += viewHeight + S(10);
     int timelineTop = y;
     int timelineHeight = S(62);
     y += timelineHeight + S(8);
     int controlsTop = y;
+    y += buttonHeight + S(8);
+    int editsTop = y;
     y += buttonHeight + S(8);
     int optionsTop = y;
     y += buttonHeight + S(14);
@@ -18144,7 +18751,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
     dialog.window = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kTrimClass,
-        L"Trim or shrink video",
+        L"Trim or edit video",
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x,
         std::max(static_cast<int>(owner.top), top), frameWidth, frameHeight,
         g.main, nullptr, g.instance, &dialog);
@@ -18155,13 +18762,17 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     StyleDialogWindow(dialog.window, false);
 
     dialog.view = CreateWindowExW(
-        0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW |
-                               WS_CLIPCHILDREN,
-        margin, viewTop, inner, viewHeight, dialog.window, nullptr, g.instance,
-        nullptr);
-    dialog.screen = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_BLACKRECT,
-                                    0, 0, inner, viewHeight, dialog.view,
-                                    nullptr, g.instance, nullptr);
+        0, kTrimViewClass, L"Picture", WS_CHILD | WS_VISIBLE, margin, viewTop,
+        inner, viewHeight, dialog.window, nullptr, g.instance, &dialog);
+    // Large enough for how it's shown both upright and turned
+    double scale = std::max(
+        std::min(static_cast<double>(inner) / dialog.info.width,
+                 static_cast<double>(viewHeight) / dialog.info.height),
+        std::min(static_cast<double>(inner) / dialog.info.height,
+                 static_cast<double>(viewHeight) / dialog.info.width));
+    dialog.frameSize = {
+        std::max(2, static_cast<int>(dialog.info.width * scale + 0.5)),
+        std::max(2, static_cast<int>(dialog.info.height * scale + 0.5))};
     dialog.timeline = CreateWindowExW(
         0, kTimelineClass, L"Timeline", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         margin, timelineTop, inner, timelineHeight, dialog.window, nullptr,
@@ -18174,6 +18785,12 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     dialog.play = button(ID_TRIM_PLAY, kGlyphPlay, L"Getting ready 99%");
     dialog.startHere = button(ID_TRIM_START, 0, L"Start here");
     dialog.endHere = button(ID_TRIM_END, 0, L"End here");
+    dialog.rotate = button(ID_TRIM_ROTATE, kGlyphRotate, L"Rotate");
+    dialog.flip = button(ID_TRIM_FLIP, kGlyphFlip, L"Flip");
+    dialog.crop = button(ID_TRIM_CROP, kGlyphCrop, L"Crop: Square");
+    dialog.speed = button(ID_TRIM_SPEED, kGlyphSpeed, L"Speed: Normal");
+    dialog.volume =
+        button(ID_TRIM_VOLUME, kGlyphVolume, L"Volume: 300%, fades");
     dialog.size = button(ID_TRIM_SIZE, kGlyphVideo, L"Size: Fit in 100 MB");
     dialog.sound = button(ID_TRIM_SOUND, kGlyphCheckbox, L"Keep the sound");
     dialog.place =
@@ -18196,6 +18813,9 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     placeRow({dialog.play, dialog.startHere, dialog.endHere}, controlsTop);
     dialog.timesRect = {right, controlsTop, width - margin,
                         controlsTop + buttonHeight};
+    placeRow({dialog.rotate, dialog.flip, dialog.crop, dialog.speed,
+              dialog.volume},
+             editsTop);
     placeRow({dialog.size, dialog.sound, dialog.place}, optionsTop);
     int saveWidth = LabelButtonWidth(dialog.save) + S(4);
     int closeWidth = std::max(LabelButtonWidth(dialog.close), S(90));
@@ -18206,8 +18826,9 @@ bool ShowTrimWindow(TrimDialog& dialog) {
                  buttonsTop, closeWidth, buttonHeight, SWP_NOACTIVATE);
     dialog.noteRect = {margin, buttonsTop - S(2), saveLeft - S(16),
                        buttonsTop + buttonHeight + S(8)};
-    for (HWND one : {dialog.play, dialog.startHere, dialog.endHere, dialog.size,
-                     dialog.sound, dialog.place, dialog.save, dialog.close}) {
+    for (HWND one : {dialog.play, dialog.startHere, dialog.endHere,
+                     dialog.rotate, dialog.flip, dialog.crop, dialog.speed,
+                     dialog.volume, dialog.size, dialog.sound, dialog.place, dialog.save, dialog.close}) {
         SetWindowLongPtrW(one, GWL_STYLE,
                           GetWindowLongPtrW(one, GWL_STYLE) | WS_TABSTOP);
     }
@@ -18224,7 +18845,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     dialog.strip.resize(count);
     dialog.worker = std::make_unique<TrimWorker>(
         dialog.window, dialog.ffmpeg, dialog.path, dialog.Length(),
-        SIZE{inner, viewHeight},
+        dialog.frameSize,
         SIZE{(track.right - track.left) / count, stripHeight}, count);
     dialog.worker->WantStill(0);
     UpdateTrim(dialog);
@@ -18232,11 +18853,9 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     EnableWindow(g.main, FALSE);
     ShowWindow(dialog.window, SW_SHOW);
     SetFocus(dialog.timeline);
-    if (!dialog.player.Open(dialog.path, dialog.screen, dialog.window,
-                            kTrimPlayer)) {
-        dialog.playing = TrimDialog::Playing::Never;
-        UpdateTrim(dialog);
-    }
+    OpenTrimPlayer(dialog, dialog.path);
+    SetTimer(dialog.window, kFrameTimer, 15, nullptr);
+    UpdateTrim(dialog);
 
     MSG msg = {};
     bool quit = false;
@@ -18251,7 +18870,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
             GetParent(msg.hwnd) == dialog.window &&
-            msg.hwnd != dialog.timeline) {
+            msg.hwnd != dialog.timeline && msg.hwnd != dialog.view) {
             SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
             continue;
         }
@@ -18334,8 +18953,6 @@ void TrimOneVideo(Pane* pane, const std::wstring& path) {
         return;
     }
     dialog.edit.end = dialog.info.seconds;
-    dialog.edit.mode =
-        trim::CanCopy(path) ? trim::Mode::Copy : trim::Mode::Exact;
     dialog.keyTime = 0;
     dialog.hint = std::to_wstring(dialog.info.width) + L" \u00D7 " +
                   std::to_wstring(dialog.info.height) + L"  \u00B7  " +
@@ -18346,6 +18963,7 @@ void TrimOneVideo(Pane* pane, const std::wstring& path) {
         FocusView(pane);
         return;
     }
+    dialog.edit.mode = dialog.Mode();
     ConvertJob job;
     job.kind = ConvertKind::Video;
     job.input = path;
@@ -18358,7 +18976,8 @@ void TrimOneVideo(Pane* pane, const std::wstring& path) {
         }
     }
     job.ffmpeg = dialog.ffmpeg;
-    job.suffix = dialog.Trimmed() ? L" (trimmed)"
+    job.suffix = dialog.Edited()    ? L" (edited)"
+                 : dialog.Trimmed() ? L" (trimmed)"
                  : dialog.edit.mode == trim::Mode::Copy ||
                          dialog.edit.mode == trim::Mode::Exact
                      ? L" (no sound)"
@@ -18374,7 +18993,7 @@ void TrimOneVideo(Pane* pane, const std::wstring& path) {
 
 void AddTrimMenu(HMENU menu, const std::vector<std::wstring>& files) {
     if (files.size() == 1 && ConvertKindOf(files[0]) == ConvertKind::Video) {
-        AddCompactCommand(menu, kVideoTrim, L"Trim or shrink video",
+        AddCompactCommand(menu, kVideoTrim, L"Trim or edit video",
                           kGlyphTrim);
     }
 }
@@ -19943,6 +20562,11 @@ bool RegisterClasses() {
     }
     trimming.lpfnWndProc = TimelineProc;
     trimming.lpszClassName = kTimelineClass;
+    if (!RegisterClassExW(&trimming)) {
+        return false;
+    }
+    trimming.lpfnWndProc = TrimViewProc;
+    trimming.lpszClassName = kTrimViewClass;
     if (!RegisterClassExW(&trimming)) {
         return false;
     }

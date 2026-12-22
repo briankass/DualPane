@@ -1,5 +1,5 @@
-// Works out how FFmpeg should trim a video or make it smaller, and reads what
-// it says about one. Nothing here needs Windows, so it can be tested anywhere;
+// Works out how FFmpeg should trim, edit or shrink a video, and reads what it
+// says about one. Nothing here needs Windows, so it can be tested anywhere;
 // running FFmpeg and the window are in main.cpp.
 #pragma once
 
@@ -19,6 +19,9 @@ struct Info {
     int height = 0;
     bool video = false;
     bool sound = false;
+    bool mono = false;    // One channel
+    double rate = 0;      // Pictures per second, 0 if not known
+    double rotation = 0;  // How it's turned when shown, counterclockwise
 
     int Side() const { return std::min(width, height); }  // 1080 for "1080p"
 };
@@ -28,6 +31,30 @@ enum class Mode {
     Exact,  // Saved again at the same size
     Side,   // At most so many pixels on the shorter side
     Fit,    // At most so many bytes
+};
+
+// Part of a picture, in pixels
+struct Box {
+    double x = 0;
+    double y = 0;
+    double width = 0;
+    double height = 0;
+};
+
+// How the picture is turned: mirrored left to right first, if it is, and then
+// turned right by so many quarters.
+struct Turn {
+    int quarters = 0;
+    bool mirrored = false;
+
+    bool Any() const { return quarters != 0 || mirrored; }
+    bool Sideways() const { return quarters % 2 == 1; }
+    void Right() { quarters = (quarters + 1) % 4; }
+    // Mirrors what's shown now.
+    void Mirror() {
+        quarters = (4 - quarters) % 4;
+        mirrored = !mirrored;
+    }
 };
 
 struct Edit {
@@ -44,8 +71,135 @@ struct Edit {
     static constexpr double kNudge = 0.0005;
     static constexpr double kLargeNudge = 0.14;
 
+    Turn turn;
+    bool cropped = false;
+    Box crop;  // Of the picture after turning it
+    double speed = 1;
+    double volume = 1;
+    bool fade = false;  // The sound, in and out
+
     double Seconds() const { return end - start; }
+    double SavedSeconds() const { return Seconds() / speed; }
+    // Whether the pictures or their times change
+    bool ChangesPicture() const {
+        return turn.Any() || cropped || speed != 1;
+    }
+    bool ChangesSound() const {
+        return speed != 1 || volume != 1 || fade;
+    }
 };
+
+struct Size {
+    int width = 0;
+    int height = 0;
+
+    int Side() const { return std::min(width, height); }
+};
+
+// The whole picture after turning it
+inline Size TurnedSize(const Info& info, const Turn& turn) {
+    return turn.Sideways() ? Size{info.height, info.width}
+                           : Size{info.width, info.height};
+}
+
+inline int Even(double value) {
+    return static_cast<int>(value / 2 + 0.5) * 2;
+}
+
+// The crop as the encoder needs it: in even pixels, and inside the picture.
+inline Box CropPixels(const Info& info, const Edit& edit) {
+    Size whole = TurnedSize(info, edit.turn);
+    Box box;
+    box.width = std::clamp(Even(edit.crop.width), 16,
+                           std::max(16, whole.width / 2 * 2));
+    box.height = std::clamp(Even(edit.crop.height), 16,
+                            std::max(16, whole.height / 2 * 2));
+    box.x = std::clamp(Even(edit.crop.x), 0,
+                       std::max(0, whole.width - static_cast<int>(box.width)));
+    box.y = std::clamp(Even(edit.crop.y), 0,
+                       std::max(0, whole.height - static_cast<int>(box.height)));
+    return box;
+}
+
+// How large the saved picture is, before making it smaller
+inline Size EditedSize(const Info& info, const Edit& edit) {
+    if (edit.cropped) {
+        Box box = CropPixels(info, edit);
+        return {static_cast<int>(box.width), static_cast<int>(box.height)};
+    }
+    return TurnedSize(info, edit.turn);
+}
+
+// The largest box of this shape (width / height), in the middle.
+inline Box FitShape(double shape, const Size& picture) {
+    Box box;
+    box.width = std::min<double>(picture.width, picture.height * shape);
+    box.height = std::min<double>(picture.height, box.width / shape);
+    box.width = box.height * shape;
+    box.x = (picture.width - box.width) / 2;
+    box.y = (picture.height - box.height) / 2;
+    return box;
+}
+
+// What part of a crop box is being dragged. Corners are two sides.
+enum Side : int { kLeft = 1, kTop = 2, kRight = 4, kBottom = 8, kAll = 16 };
+
+// The box after dragging part of it by dx, dy. `shape` is what it has to keep,
+// or 0. It stays in the picture and doesn't get smaller than `least`.
+inline Box DragBox(const Box& box, int part, double dx, double dy, double shape,
+                   const Size& picture, double least) {
+    Box result = box;
+    if (part == kAll) {
+        result.x = std::clamp(box.x + dx, 0.0,
+                              std::max(0.0, picture.width - box.width));
+        result.y = std::clamp(box.y + dy, 0.0,
+                              std::max(0.0, picture.height - box.height));
+        return result;
+    }
+    double right = box.x + box.width;
+    double bottom = box.y + box.height;
+    // As far as it can go from the side that stays
+    double widest = part & kLeft ? right : picture.width - box.x;
+    double tallest = part & kTop ? bottom : picture.height - box.y;
+    double width = part & kLeft    ? box.width - dx
+                   : part & kRight ? box.width + dx
+                                   : box.width;
+    double height = part & kTop      ? box.height - dy
+                    : part & kBottom ? box.height + dy
+                                     : box.height;
+    if (shape > 0) {
+        bool wide = part & (kLeft | kRight);
+        bool tall = part & (kTop | kBottom);
+        width = wide && tall ? std::max(width, height * shape)
+                : tall       ? height * shape
+                             : width;
+        widest = std::min(widest, tallest * shape);
+        double smallest = std::max(least, least * shape);
+        width = std::clamp(width, std::min(smallest, widest), widest);
+        height = width / shape;
+    } else {
+        width = std::clamp(width, std::min(least, widest), widest);
+        height = std::clamp(height, std::min(least, tallest), tallest);
+    }
+    result.width = width;
+    result.height = height;
+    if (part & kLeft) {
+        result.x = right - width;
+    }
+    if (part & kTop) {
+        result.y = bottom - height;
+    }
+    return result;
+}
+
+// Where a box is after turning the picture (of this size) right.
+inline Box TurnBox(const Box& box, const Size& picture) {
+    return {picture.height - box.y - box.height, box.x, box.height, box.width};
+}
+
+inline Box MirrorBox(const Box& box, const Size& picture) {
+    return {picture.width - box.x - box.width, box.y, box.width, box.height};
+}
 
 // "0:03.2" or "1:02:03.4"
 inline std::wstring ClockText(double seconds) {
@@ -93,6 +247,9 @@ inline Info ReadInfo(const std::string& text) {
         if (line.find("Stream #") != std::string::npos) {
             ours = false;
             if (line.find(" Audio: ") != std::string::npos) {
+                if (!info.sound) {
+                    info.mono = line.find(", mono") != std::string::npos;
+                }
                 info.sound = true;
             } else if ((found = line.find(" Video: ")) != std::string::npos &&
                        !info.video &&
@@ -107,6 +264,11 @@ inline Info ReadInfo(const std::string& text) {
                         info.width = width;
                         info.height = height;
                         info.video = ours = true;
+                        size_t fps = line.find(" fps", found);
+                        if (fps != std::string::npos) {
+                            size_t before = line.rfind(' ', fps - 1);
+                            info.rate = std::atof(line.c_str() + before);
+                        }
                         break;
                     }
                 }
@@ -115,6 +277,7 @@ inline Info ReadInfo(const std::string& text) {
         if (ours &&
             (found = line.find("rotation of ")) != std::string::npos) {
             double degrees = std::atof(line.c_str() + found + 12);
+            info.rotation = degrees;
             turned = std::lround(std::fabs(degrees) / 90) % 2 == 1;
         }
     }
@@ -187,6 +350,18 @@ inline bool CanCopy(const std::wstring& path) {
     return false;
 }
 
+// Whether this can be done without saving the pictures again. Turning can in
+// some kinds of files: they say how to show the pictures.
+inline bool CanCopy(const std::wstring& path, const Edit& edit) {
+    if (!CanCopy(path) || edit.cropped || edit.speed != 1 ||
+        edit.turn.mirrored) {
+        return false;
+    }
+    std::wstring extension = Extension(path);
+    return edit.turn.quarters == 0 ||
+           (extension != L"mkv" && extension != L"webm");
+}
+
 inline std::wstring NewExtension(const std::wstring& path, Mode mode) {
     return mode == Mode::Copy ? Extension(path) : L"mp4";
 }
@@ -204,14 +379,15 @@ struct Plan {
 inline Plan PlanFit(const Edit& edit, const Info& info, double fileRate,
                     double smaller = 1) {
     Plan plan;
-    double seconds = edit.Seconds();
+    double seconds = edit.SavedSeconds();
     if (seconds <= 0) {
         return plan;
     }
     // Some room for what's around the picture and sound
     double rate = static_cast<double>(edit.bytes) * 8 * 0.97 / seconds - 4000;
     if (fileRate > 0) {
-        rate = std::min(rate, fileRate);
+        // Playing it faster needs more for each second.
+        rate = std::min(rate, fileRate * std::max(1.0, edit.speed));
     }
     rate = std::min(rate * smaller, 40e6);
     if (edit.sound && info.sound) {
@@ -228,7 +404,8 @@ inline Plan PlanFit(const Edit& edit, const Info& info, double fileRate,
                : plan.videoRate > 500000  ? 480
                : plan.videoRate > 220000  ? 360
                                           : 240;
-    plan.side = info.Side() > 0 ? std::min(side, info.Side()) : side;
+    int whole = EditedSize(info, edit).Side();
+    plan.side = whole > 0 ? std::min(side, whole) : side;
     return plan;
 }
 
@@ -240,6 +417,66 @@ inline std::wstring ScaleFilter(int side) {
     std::wstring s = std::to_wstring(side);
     return L"scale='if(gt(iw,ih),-2,trunc(min(" + s +
            L",iw)/2)*2)':'if(gt(iw,ih),trunc(min(" + s + L",ih)/2)*2,-2)'";
+}
+
+// The picture's changes, in the order they were made, ending in the size.
+inline std::wstring PictureFilter(const Edit& edit, const Info& info,
+                                  int side) {
+    std::wstring filter;
+    if (edit.turn.mirrored) {
+        filter += L"hflip,";
+    }
+    static const wchar_t* const kTurns[] = {L"", L"transpose=clock,",
+                                            L"hflip,vflip,",
+                                            L"transpose=cclock,"};
+    filter += kTurns[edit.turn.quarters % 4];
+    if (edit.cropped) {
+        Box box = CropPixels(info, edit);
+        for (double value : {box.width, box.height, box.x, box.y}) {
+            filter += (filter.empty() || filter.back() == L',' ? L"crop="
+                                                               : L":") +
+                      std::to_wstring(static_cast<int>(value));
+        }
+        filter += L",";
+    }
+    if (edit.speed != 1) {
+        filter += L"setpts=PTS/" + Seconds(edit.speed) + L",";
+        if (edit.speed > 1) {
+            // Otherwise it would get that many more pictures a second.
+            double rate = info.rate > 0 ? std::min(info.rate, 60.0) : 30;
+            filter += L"fps=" + Seconds(rate) + L",";
+        }
+    }
+    return filter + ScaleFilter(side);
+}
+
+// The sound's changes, or empty.
+inline std::wstring SoundFilter(const Edit& edit) {
+    std::wstring filter;
+    auto add = [&](const std::wstring& more) {
+        filter += (filter.empty() ? L"" : L",") + more;
+    };
+    if (edit.speed != 1) {
+        double speed = edit.speed;
+        for (; speed < 0.5; speed *= 2) {
+            add(L"atempo=0.5");
+        }
+        add(L"atempo=" + Seconds(speed));
+    }
+    if (edit.volume != 1) {
+        add(L"volume=" + Seconds(edit.volume));
+        if (edit.volume > 1) {
+            add(L"alimiter=limit=0.95:level=false");  // No crackling
+        }
+    }
+    if (edit.fade) {
+        double seconds = edit.SavedSeconds();
+        double fade = std::min(1.0, seconds / 4);
+        add(L"afade=t=in:d=" + Seconds(fade));
+        add(L"afade=t=out:st=" + Seconds(seconds - fade) + L":d=" +
+            Seconds(fade));
+    }
+    return filter;
 }
 
 // FFmpeg's instructions. Fitting takes two passes (1, then 2) that share
@@ -259,20 +496,29 @@ inline std::vector<std::wstring> Arguments(const std::wstring& input,
     if (edit.start > 0) {
         add({L"-ss", Seconds(edit.start + nudge)});
     }
-    add({L"-i", input, L"-t", Seconds(edit.Seconds() - nudge), L"-map",
+    bool copy = edit.mode == Mode::Copy;
+    if (copy && edit.turn.quarters) {
+        // Instead of how it's turned now
+        add({L"-display_rotation:v:0",
+             Seconds(std::fmod(info.rotation + 720 - 90 * edit.turn.quarters,
+                               360))});
+    }
+    add({L"-i", input, L"-t", Seconds(edit.SavedSeconds() - nudge), L"-map",
          L"0:v:0"});
     bool sound = edit.sound && info.sound && pass != 1;
     if (sound) {
-        add({L"-map", edit.mode == Mode::Copy ? L"0:a?" : L"0:a:0?"});
+        add({L"-map",
+             copy && !edit.ChangesSound() ? L"0:a?" : L"0:a:0?"});
     }
     add({L"-map_metadata", L"0", L"-map_chapters", L"-1"});
-    if (edit.mode == Mode::Copy) {
+    std::wstring extension = Extension(output);
+    bool fit = edit.mode == Mode::Fit;
+    if (copy) {
         add({L"-c", L"copy"});
     } else {
-        bool fit = edit.mode == Mode::Fit;
         int side = fit ? plan.side : edit.mode == Mode::Side ? edit.side : 0;
-        add({L"-vf", ScaleFilter(side), L"-c:v", L"libx264", L"-preset",
-             L"medium", L"-pix_fmt", L"yuv420p"});
+        add({L"-vf", PictureFilter(edit, info, side), L"-c:v", L"libx264",
+             L"-preset", L"medium", L"-pix_fmt", L"yuv420p"});
         if (fit) {
             add({L"-b:v", std::to_wstring(plan.videoRate), L"-pass",
                  std::to_wstring(pass), L"-passlogfile", log});
@@ -282,17 +528,20 @@ inline std::vector<std::wstring> Arguments(const std::wstring& input,
         } else {
             add({L"-crf", edit.mode == Mode::Exact ? L"18" : L"23"});
         }
-        if (sound) {
-            add({L"-c:a", L"aac", L"-b:a",
-                 std::to_wstring(fit ? plan.soundRate : 192000), L"-ac",
-                 L"2"});
+    }
+    if (sound && (!copy || edit.ChangesSound())) {
+        std::wstring filter = SoundFilter(edit);
+        if (!filter.empty()) {
+            add({L"-af", filter});
         }
+        add({L"-c:a", extension == L"webm" ? L"libopus" : L"aac", L"-b:a",
+             std::to_wstring(fit ? plan.soundRate : 192000), L"-ac",
+             info.mono ? L"1" : L"2"});
     }
     if (pass == 1) {
         add({L"-f", L"null", L"-progress", L"pipe:1", L"-nostats", L"-"});
         return a;
     }
-    std::wstring extension = Extension(output);
     if (extension == L"mp4" || extension == L"m4v" || extension == L"mov") {
         add({L"-movflags", L"+faststart"});
     }

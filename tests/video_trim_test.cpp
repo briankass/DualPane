@@ -88,6 +88,108 @@ int main() {
     Check(!Has(Arguments(L"a.mp4", L"b.mp4", edit, phone), L"-ss"),
           "from the beginning");
 
+    // Turning and mirroring: four turns or two mirrors change nothing, and the
+    // box stays on the same part.
+    Turn turn;
+    Size size = {1920, 1080};
+    Box box = {100, 200, 300, 400};
+    Box moved = box;
+    for (int i = 0; i < 4; i++) {
+        moved = TurnBox(moved, size);
+        std::swap(size.width, size.height);
+        turn.Right();
+    }
+    moved = MirrorBox(MirrorBox(moved, size), size);
+    turn.Mirror();
+    turn.Mirror();
+    Check(!turn.Any() && moved.x == 100 && moved.y == 200 &&
+              moved.width == 300 && moved.height == 400,
+          "turning around");
+    moved = TurnBox({0, 0, 10, 20}, {1920, 1080});
+    Check(moved.x == 1060 && moved.y == 0 && moved.width == 20 &&
+              moved.height == 10,
+          "the top left goes to the top right");
+    turn.Right();
+    turn.Mirror();
+    Check(turn.quarters == 3 && turn.mirrored, "turned, then mirrored");
+
+    box = FitShape(9.0 / 16, {1920, 1080});
+    Check(box.width == 607.5 && box.height == 1080 && box.x == 656.25,
+          "a tall box in a wide picture");
+    bool inside = true;
+    for (double shape : {0.0, 1.0, 16.0 / 9, 9.0 / 16}) {
+        for (int part : {1, 2, 4, 8, 3, 6, 12, 9, 16}) {
+            for (double dx : {-5000.0, -300.0, -7.0, 0.0, 12.0, 5000.0}) {
+                for (double dy : {-5000.0, -20.0, 0.0, 400.0, 5000.0}) {
+                    Box from = shape > 0 ? FitShape(shape, {800, 600})
+                                         : Box{50, 60, 200, 300};
+                    Box to = DragBox(from, part, dx, dy, shape, {1920, 1080}, 32);
+                    inside = inside && to.x >= -0.001 && to.y >= -0.001 &&
+                             to.width >= 31.9 && to.height >= 31.9 &&
+                             to.x + to.width <= 1920.001 &&
+                             to.y + to.height <= 1080.001 &&
+                             (shape == 0 ||
+                              std::fabs(to.width / to.height - shape) < 0.001);
+                }
+            }
+        }
+    }
+    Check(inside, "dragging the box");
+    box = DragBox({100, 100, 200, 200}, kLeft | kTop, 50, 20, 0, {1920, 1080},
+                  32);
+    Check(box.x == 150 && box.y == 120 && box.width == 150 && box.height == 180,
+          "dragging a corner");
+
+    Edit art;
+    art.end = 10;
+    art.mode = Mode::Exact;
+    art.turn.Right();
+    art.cropped = true;
+    art.crop = {11, 21, 501, 301};
+    Info wide;
+    wide.width = 1920;
+    wide.height = 1080;
+    wide.rate = 60;
+    Check(EditedSize(wide, art).width == 502 &&
+              EditedSize(wide, art).height == 302,
+          "the size after cropping");
+    Check(PictureFilter(art, wide, 0) ==
+              L"transpose=clock,crop=502:302:12:22,"
+              L"scale=trunc(iw/2)*2:trunc(ih/2)*2",
+          "turned and cropped");
+    art = {};
+    art.end = 8;
+    art.speed = 4;
+    Check(PictureFilter(art, wide, 0).find(
+              L"setpts=PTS/4.0000,fps=60.0000,") == 0 &&
+              art.SavedSeconds() == 2 && SoundFilter(art) == L"atempo=4.0000",
+          "faster");
+    art.speed = 0.25;
+    art.volume = 2;
+    art.fade = true;
+    Check(SoundFilter(art) ==
+              L"atempo=0.5,atempo=0.5000,volume=2.0000,"
+              L"alimiter=limit=0.95:level=false,afade=t=in:d=1.0000,"
+              L"afade=t=out:st=31.0000:d=1.0000",
+          "slower, louder and faded");
+    art = {};
+    Check(SoundFilter(art).empty() && CanCopy(L"a.mkv", art), "no changes");
+    art.turn.Right();
+    Check(CanCopy(L"a.mp4", art) && !CanCopy(L"a.mkv", art), "turning a copy");
+    art.end = 5;
+    list = Arguments(L"a.mp4", L"b.mp4", art, phone);
+    Check(phone.rotation == -90 && phone.rate == 29.97 &&
+              Has(list, L"-display_rotation:v:0", L"180.0000"),
+          "turning a phone's video");
+    art.turn = {};
+    art.volume = 0.5;
+    list = Arguments(L"a.webm", L"b.webm", art, phone);
+    Check(CanCopy(L"a.webm", art) && Has(list, L"-c", L"copy") &&
+              Has(list, L"-c:a", L"libopus") && Has(list, L"-af"),
+          "only the sound");
+    art.turn.Mirror();
+    Check(!CanCopy(L"a.mp4", art), "mirroring");
+
     // Fitting: never more than asked, nor than the original has.
     bool within = true;
     for (uint64_t megabytes : {10, 20, 50, 100}) {
