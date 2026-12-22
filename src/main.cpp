@@ -42,6 +42,7 @@
 #include "photo_dates.h"
 #include "similar_photos.h"
 #include "video_player.h"
+#include "video_join.h"
 #include "video_trim.h"
 #include "update_check.h"
 
@@ -10072,6 +10073,7 @@ struct ConvertJob {
     ConvertOptions options;
     std::wstring suffix;                   // Added to the name
     std::shared_ptr<const TrimWork> trim;  // Set to trim a video or shrink it
+    std::shared_ptr<const join::Plan> join;  // Set to join videos
 };
 
 struct ConvertState {
@@ -10763,6 +10765,111 @@ std::wstring TrimVideo(const ConvertJob& job, const std::wstring& output) {
                             L"part or a larger size.";
 }
 
+std::wstring FileNameOf(const std::wstring& path);
+uint64_t FileSizeOf(const std::wstring& path);
+
+// Puts several videos one after another in a new file.
+std::wstring JoinClips(const ConvertJob& job, const std::wstring& output) {
+    const join::Plan& plan = *job.join;
+    WCHAR folder[MAX_PATH] = {};
+    GetTempPathW(ARRAYSIZE(folder), folder);
+    std::wstring base = std::wstring(folder) + L"DualPane-" +
+                        std::to_wstring(GetCurrentProcessId()) + L"-join";
+    std::wstring list = base + L".txt";
+    std::wstring log = base + L"-passes";
+    std::vector<std::wstring> parts;
+    if (plan.mode == trim::Mode::Copy) {
+        for (const join::Clip& clip : plan.clips) {
+            parts.push_back(clip.path);
+        }
+    } else {
+        for (size_t i = 0; i < plan.clips.size(); i++) {
+            parts.push_back(base + std::to_wstring(i + 1) + L".mov");
+        }
+    }
+    double total = std::max(0.001, plan.Seconds());
+    int64_t length = static_cast<int64_t>(total * 1e6);
+    // Saving the clips again takes nearly all of the time.
+    double kParts = plan.mode == trim::Mode::Copy ? 0 : 0.97;
+    auto writeList = [&] {
+        std::string text = Narrow(join::ListText(parts));
+        HANDLE file = CreateFileW(list.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY,
+                                  nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        DWORD written = 0;
+        bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()),
+                            &written, nullptr) &&
+                  written == text.size();
+        CloseHandle(file);
+        return ok;
+    };
+    auto attempt = [&](const trim::Plan& fit) -> std::wstring {
+        double before = 0;
+        for (size_t i = 0; kParts > 0 && i < plan.clips.size(); i++) {
+            double from = before / total * kParts;
+            double seconds = plan.clips[i].info.seconds;
+            before += seconds;
+            std::wstring error;
+            if (plan.mode == trim::Mode::Fit) {
+                error = RunFfmpeg(
+                    job.ffmpeg,
+                    join::PartArguments(plan, i, parts[i], 1, fit, log), length,
+                    true, nullptr, nullptr, from, 0.4 * kParts);
+                from += 0.4 * seconds / total * kParts;
+            }
+            if (error.empty()) {
+                bool fits = plan.mode == trim::Mode::Fit;
+                error = RunFfmpeg(
+                    job.ffmpeg,
+                    join::PartArguments(plan, i, parts[i], fits ? 2 : 0, fit,
+                                        log),
+                    length, true, nullptr, nullptr, from,
+                    fits ? 0.6 * kParts : kParts);
+            }
+            if (!error.empty()) {
+                return FileNameOf(plan.clips[i].path) + L": " + error;
+            }
+        }
+        return RunFfmpeg(job.ffmpeg,
+                         join::JoinArguments(plan, list, output, fit), length,
+                         true, nullptr, nullptr, kParts, 1 - kParts);
+    };
+
+    std::wstring error;
+    if (!writeList()) {
+        error = L"There's no room for temporary files.";
+    } else if (plan.mode != trim::Mode::Fit) {
+        error = attempt({});
+    } else {
+        bool fits = false;
+        for (double smaller : {1.0, 0.88, 0.7}) {
+            error = attempt(join::PlanFit(plan, smaller));
+            fits = error.empty() && FileSizeOf(output) <= plan.bytes;
+            if (fits || !error.empty()) {
+                break;
+            }
+        }
+        if (error.empty() && !fits) {
+            error = L"They couldn't be made small enough. Leave some out or "
+                    L"pick a larger size.";
+        }
+    }
+    if (kParts > 0) {  // Never the clips themselves
+        for (const std::wstring& part : parts) {
+            DeleteFileW(part.c_str());
+        }
+    }
+    DeleteFileW(list.c_str());
+    for (PCWSTR end : {L"-0.log", L"-0.log.mbtree", L"-0.log.temp",
+                       L"-0.log.mbtree.temp"}) {
+        DeleteFileW((log + end).c_str());
+    }
+    return error;
+}
+
 // FFmpeg's instructions for a sound or video file.
 std::vector<std::wstring> MediaArguments(const ConvertJob& job,
                                          const std::wstring& output) {
@@ -11271,7 +11378,7 @@ void ConvertThread() {
             g_convert.percent = -1;
             g_convert.position = -1;
             g_convert.duration = -1;
-            g_convert.saving = job.trim != nullptr;
+            g_convert.saving = job.trim || job.join;
         }
         PostConvertChanged();
 
@@ -11280,6 +11387,8 @@ void ConvertThread() {
         std::wstring error;
         if (job.trim) {
             error = TrimVideo(job, output);
+        } else if (job.join) {
+            error = JoinClips(job, output);
         } else if (job.kind == ConvertKind::Picture) {
             error = ConvertPicture(job, output);
         } else if (job.kind == ConvertKind::Video ||
@@ -18898,6 +19007,35 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     return dialog.apply;
 }
 
+// Asks FFmpeg about a video, and finds out how long it is.
+trim::Info ReadVideoInfo(ToolRun& tool,
+                         const std::wstring& ffmpeg,
+                         const std::wstring& path,
+                         FileTask& task) {
+    std::string text;
+    tool.Run(ffmpeg, {L"-hide_banner", L"-nostdin", L"-i", path}, true, text);
+    trim::Info info = trim::ReadInfo(text);
+    if (!info.video || info.seconds > 0 || task.cancel) {
+        return info;
+    }
+    // It doesn't say how long it is: read through it.
+    text.clear();
+    tool.Run(ffmpeg,
+             {L"-hide_banner", L"-nostdin", L"-v", L"error", L"-i", path,
+              L"-map", L"0:v:0", L"-c", L"copy", L"-f", L"null", L"-progress",
+              L"pipe:1", L"-nostats", L"-"},
+             false, text, [&](const std::string&) {
+                 if (task.cancel) {
+                     tool.Stop();
+                 }
+             });
+    size_t at = text.rfind("out_time_us=");
+    if (at != std::string::npos) {
+        info.seconds = atof(text.c_str() + at + 12) / 1e6;
+    }
+    return info;
+}
+
 void TrimOneVideo(Pane* pane, const std::wstring& path) {
     TrimDialog dialog;
     dialog.path = path;
@@ -18916,29 +19054,7 @@ void TrimOneVideo(Pane* pane, const std::wstring& path) {
     bool finished = RunFileTask(
         L"Opening the video", 0,
         [state, ffmpeg, path](FileTask& task) {
-            std::string text;
-            state->tool.Run(ffmpeg, {L"-hide_banner", L"-nostdin", L"-i", path},
-                            true, text);
-            state->info = trim::ReadInfo(text);
-            if (!state->info.video || state->info.seconds > 0 || task.cancel) {
-                return;
-            }
-            // It doesn't say how long it is: read through it.
-            text.clear();
-            state->tool.Run(
-                ffmpeg,
-                {L"-hide_banner", L"-nostdin", L"-v", L"error", L"-i", path,
-                 L"-map", L"0:v:0", L"-c", L"copy", L"-f", L"null", L"-progress",
-                 L"pipe:1", L"-nostats", L"-"},
-                false, text, [&](const std::string&) {
-                    if (task.cancel) {
-                        state->tool.Stop();
-                    }
-                });
-            size_t at = text.rfind("out_time_us=");
-            if (at != std::string::npos) {
-                state->info.seconds = atof(text.c_str() + at + 12) / 1e6;
-            }
+            state->info = ReadVideoInfo(state->tool, ffmpeg, path, task);
         },
         L"Reading how long it is...");
     if (!finished) {
@@ -18991,16 +19107,899 @@ void TrimOneVideo(Pane* pane, const std::wstring& path) {
     FocusView(pane);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Joining videos (how is worked out in video_join.h)
+//
+// Shows the clips in a list, to put them in order. Saves one new file through
+// the same work list as "Convert to".
+
+constexpr UINT kVideoJoin = 0x7C01;
+constexpr WCHAR kGlyphJoin = 0xEA3C;
+constexpr WCHAR kGlyphDown = 0xE74B;
+constexpr WCHAR kGlyphGrip = 0xE76F;
+constexpr WCHAR kJoinClass[] = L"DualPaneJoin";
+constexpr WCHAR kJoinListClass[] = L"DualPaneJoinList";
+constexpr UINT kJoinPicture = WM_APP + 1;  // A clip's id, and a TrimPicture
+
+enum : int {
+    ID_JOIN_UP = 4701,
+    ID_JOIN_DOWN,
+    ID_JOIN_REMOVE,
+    ID_JOIN_ORDER,
+    ID_JOIN_SIZE,
+    ID_JOIN_SOUND,
+    ID_JOIN_PLACE,
+    ID_JOIN_SAVE,
+    ID_JOIN_CLOSE,
+};
+
+struct JoinDialog {
+    HWND window = nullptr;
+    HWND list = nullptr;
+    HWND up = nullptr;
+    HWND down = nullptr;
+    HWND remove = nullptr;
+    HWND order = nullptr;
+    HWND size = nullptr;
+    HWND sound = nullptr;
+    HWND place = nullptr;
+    HWND save = nullptr;
+    HWND close = nullptr;
+    HFONT headingFont = nullptr;
+    RECT headingRect = {};
+    RECT hintRect = {};
+    RECT noteRect = {};
+    std::wstring heading;
+    std::wstring note;
+
+    std::wstring ffmpeg;
+    join::Plan plan;       // With the clips in order
+    std::vector<int> ids;  // Which picture each of them has
+    std::vector<std::unique_ptr<TrimPicture>> pictures;
+    int focus = 0;
+    int scroll = 0;
+    int wheel = 0;
+    bool pressed = false;
+    bool dragging = false;
+    POINT pressedAt = {};
+    bool done = false;
+    bool apply = false;
+
+    // The clips may have to be saved again.
+    trim::Mode Mode() const {
+        return plan.mode == trim::Mode::Copy && !join::CanCopy(plan.clips)
+                   ? trim::Mode::Exact
+                   : plan.mode;
+    }
+    int Count() const { return static_cast<int>(plan.clips.size()); }
+};
+
+int JoinRowHeight() { return S(66); }
+SIZE JoinPictureSize() { return {S(92), S(52)}; }
+
+bool OfferJoinSize(const JoinDialog& dialog, const TrimSize& size) {
+    bool copy = join::CanCopy(dialog.plan.clips);
+    switch (size.mode) {
+        case trim::Mode::Copy:
+            return copy;
+        case trim::Mode::Exact:
+            return !copy;
+        case trim::Mode::Side:
+            return size.side <= join::FrameSize(dialog.plan.clips, 0).Side();
+        case trim::Mode::Fit:
+            return size.megabytes * 1000000ull < dialog.plan.Bytes();
+    }
+    return false;
+}
+
+bool IsJoinSize(const JoinDialog& dialog, const TrimSize& size) {
+    return size.mode == dialog.Mode() && size.side == dialog.plan.side &&
+           size.megabytes * 1000000ull == dialog.plan.bytes;
+}
+
+std::pair<PCWSTR, PCWSTR> JoinSizeName(const TrimSize& size) {
+    if (size.mode == trim::Mode::Exact) {
+        return {L"Original size", L"Best quality"};
+    }
+    return {size.name, size.note};
+}
+
+// The line at the bottom: what saving will do. Returns whether it can.
+bool DescribeJoin(JoinDialog& dialog) {
+    const join::Plan& plan = dialog.plan;
+    if (dialog.Count() < 2) {
+        dialog.note = L"There have to be at least two videos to join.";
+        return false;
+    }
+    trim::Mode mode = dialog.Mode();
+    if (mode == trim::Mode::Copy) {
+        dialog.note = L"About " + FormatBytes(plan.Bytes()) +
+                      L". Joins them quickly, without losing quality.";
+        return true;
+    }
+    std::wstring bars = join::ShapesDiffer(plan.clips)
+                            ? L" Clips of another shape than the first get "
+                              L"black bars."
+                            : L"";
+    if (mode == trim::Mode::Fit) {
+        trim::Plan fit = join::PlanFit(plan);
+        std::wstring limit = std::to_wstring(plan.bytes / 1000000) + L" MB";
+        if (!fit.possible) {
+            dialog.note = L"Together they're too long to fit in " + limit +
+                          L". Remove some or pick a larger size.";
+            return false;
+        }
+        dialog.note = L"At most " + limit + L", at " +
+                      std::to_wstring(fit.side) + L"p." + bars;
+        return true;
+    }
+    trim::Size size = join::FrameSize(
+        plan.clips, mode == trim::Mode::Side ? plan.side : 0);
+    dialog.note = (mode == trim::Mode::Exact
+                       ? L"They weren't all saved the same way, so this takes "
+                         L"longer. Saves them at "
+                       : std::wstring(L"Saves them at ")) +
+                  std::to_wstring(size.width) + L" \u00D7 " +
+                  std::to_wstring(size.height) + L"." + bars;
+    return true;
+}
+
+void UpdateJoin(JoinDialog& dialog) {
+    HWND focus = GetFocus();
+    bool can = DescribeJoin(dialog);
+    EnableWindow(dialog.save, can);
+    EnableWindow(dialog.up, dialog.focus > 0);
+    EnableWindow(dialog.down, dialog.focus + 1 < dialog.Count());
+    EnableWindow(dialog.remove, dialog.Count() > 0);
+    EnableWindow(dialog.order, dialog.Count() > 1);
+    EnableWindow(dialog.size, dialog.Count() > 1);
+    EnableWindow(dialog.sound, dialog.plan.HasSound());
+    dialog.heading = std::to_wstring(dialog.Count()) +
+                     (dialog.Count() == 1 ? L" video, " : L" videos, ") +
+                     trim::ClockText(dialog.plan.Seconds()) + L" together";
+    for (const TrimSize& size : kTrimSizes) {
+        if (IsJoinSize(dialog, size)) {
+            SetWindowTextW(dialog.size, (std::wstring(L"Size: ") +
+                                         JoinSizeName(size).first)
+                                            .c_str());
+        }
+    }
+    SetGlyph(dialog.sound, dialog.plan.KeepsSound() ? kGlyphCheckboxChecked
+                                                    : kGlyphCheckbox);
+    SetGlyph(dialog.place, g_convertOptions.toOtherPane ? kGlyphCheckboxChecked
+                                                        : kGlyphCheckbox);
+    InvalidateRect(dialog.size, nullptr, FALSE);
+    InvalidateRect(dialog.save, nullptr, FALSE);
+    InvalidateRect(dialog.list, nullptr, FALSE);
+    InvalidateRect(dialog.window, &dialog.headingRect, FALSE);
+    InvalidateRect(dialog.window, &dialog.noteRect, FALSE);
+    // A button that's turned off can't have the keyboard.
+    if (focus && GetParent(focus) == dialog.window && !IsWindowEnabled(focus)) {
+        SetFocus(dialog.list);
+    }
+}
+
+void ScrollJoin(JoinDialog& dialog, int to) {
+    RECT rc;
+    GetClientRect(dialog.list, &rc);
+    int height = dialog.Count() * JoinRowHeight();
+    dialog.scroll =
+        std::clamp(to, 0, std::max(0, height - static_cast<int>(rc.bottom)));
+    SCROLLINFO info = {sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS |
+                                         SIF_DISABLENOSCROLL};
+    info.nMax = std::max(0, height - 1);
+    info.nPage = rc.bottom;
+    info.nPos = dialog.scroll;
+    SetScrollInfo(dialog.list, SB_VERT, &info, TRUE);
+    InvalidateRect(dialog.list, nullptr, FALSE);
+}
+
+void FocusJoin(JoinDialog& dialog, int row) {
+    dialog.focus = std::clamp(row, 0, std::max(0, dialog.Count() - 1));
+    RECT rc;
+    GetClientRect(dialog.list, &rc);
+    int top = dialog.focus * JoinRowHeight();
+    int bottom = top + JoinRowHeight();
+    ScrollJoin(dialog, top < dialog.scroll ? top
+                       : bottom > dialog.scroll + rc.bottom
+                           ? bottom - static_cast<int>(rc.bottom)
+                           : dialog.scroll);
+    UpdateJoin(dialog);
+}
+
+// Moves the focused clip to another place.
+void MoveJoin(JoinDialog& dialog, int to) {
+    to = std::clamp(to, 0, std::max(0, dialog.Count() - 1));
+    int from = dialog.focus;
+    if (from == to || dialog.Count() == 0) {
+        return;
+    }
+    auto move = [&](auto& items) {
+        auto one = items.begin() + from;
+        if (from < to) {
+            std::rotate(one, one + 1, items.begin() + to + 1);
+        } else {
+            std::rotate(items.begin() + to, one, one + 1);
+        }
+    };
+    move(dialog.plan.clips);
+    move(dialog.ids);
+    FocusJoin(dialog, to);
+}
+
+void RemoveJoin(JoinDialog& dialog) {
+    if (dialog.Count() == 0) {
+        return;
+    }
+    dialog.plan.clips.erase(dialog.plan.clips.begin() + dialog.focus);
+    dialog.ids.erase(dialog.ids.begin() + dialog.focus);
+    FocusJoin(dialog, dialog.focus);
+}
+
+void PaintJoinList(JoinDialog& dialog, HDC target) {
+    RECT rc;
+    GetClientRect(dialog.list, &rc);
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1L, rc.right),
+                                            std::max(1L, rc.bottom));
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+    FillRect(dc, &rc, g.editBrush);
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    HDC memory = CreateCompatibleDC(dc);
+    HBRUSH hover = CreateSolidBrush(g.colors.hover);
+    HBRUSH accent = CreateSolidBrush(g.colors.accent);
+    int height = JoinRowHeight();
+    SIZE size = JoinPictureSize();
+    UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                DT_NOPREFIX;
+    for (int i = 0; i < dialog.Count(); i++) {
+        RECT row = {0, i * height - dialog.scroll, rc.right,
+                    (i + 1) * height - dialog.scroll};
+        if (row.bottom <= 0 || row.top >= rc.bottom) {
+            continue;
+        }
+        const join::Clip& clip = dialog.plan.clips[i];
+        if (i == dialog.focus) {
+            FillRect(dc, &row, hover);
+            RECT edge = {0, row.top, S(3), row.bottom};
+            FillRect(dc, &edge, accent);
+            if (GetFocus() == dialog.list) {
+                FrameRect(dc, &row, accent);
+            }
+        }
+        RECT number = {S(8), row.top, S(40), row.bottom};
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, std::to_wstring(i + 1).c_str(), -1, &number,
+                  DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        RECT place = {S(46), row.top + (height - size.cy) / 2, S(46) + size.cx,
+                      row.top + (height - size.cy) / 2 + size.cy};
+        if (const TrimPicture* picture = dialog.pictures[dialog.ids[i]].get()) {
+            HGDIOBJ old = SelectObject(memory, picture->bitmap);
+            BitBlt(dc, place.left, place.top, size.cx, size.cy, memory, 0, 0,
+                   SRCCOPY);
+            SelectObject(memory, old);
+        } else {
+            FillRect(dc, &place, g.barBrush);
+        }
+        RECT grip = {rc.right - S(40), row.top, rc.right - S(8), row.bottom};
+        DrawGlyph(dc, kGlyphGrip, g.iconFont, grip, g.colors.subtle);
+        RECT name = {place.right + S(14), row.top + S(10), grip.left - S(8),
+                     row.top + height / 2 + S(1)};
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, FileNameOf(clip.path).c_str(), -1, &name, line);
+        RECT about = {name.left, name.bottom, name.right, row.bottom - S(9)};
+        SetTextColor(dc, g.colors.subtle);
+        std::wstring text = trim::ClockText(clip.info.seconds) +
+                            L"  \u00B7  " + std::to_wstring(clip.info.width) +
+                            L" \u00D7 " + std::to_wstring(clip.info.height) +
+                            L"  \u00B7  " + FormatBytes(clip.bytes) +
+                            (clip.info.sound ? L"" : L"  \u00B7  No sound");
+        DrawTextW(dc, text.c_str(), -1, &about, line);
+    }
+    DeleteObject(hover);
+    DeleteObject(accent);
+    DeleteDC(memory);
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldFont);
+    SelectObject(dc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+// Puts the dragged clip where the mouse is, scrolling at the edges.
+void DragJoin(JoinDialog& dialog) {
+    POINT at;
+    GetCursorPos(&at);
+    ScreenToClient(dialog.list, &at);
+    RECT rc;
+    GetClientRect(dialog.list, &rc);
+    if (at.y < 0) {
+        ScrollJoin(dialog, dialog.scroll - S(14));
+    } else if (at.y > rc.bottom) {
+        ScrollJoin(dialog, dialog.scroll + S(14));
+    }
+    int y = std::clamp(static_cast<int>(at.y), 0,
+                       std::max(0, static_cast<int>(rc.bottom) - 1));
+    MoveJoin(dialog, (y + dialog.scroll) / JoinRowHeight());
+}
+
+LRESULT CALLBACK JoinListProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                              LPARAM lParam) {
+    constexpr UINT_PTR kDragTimer = 1;
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<JoinDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog || !dialog->list) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    auto rowAt = [&] {
+        int row = (GET_Y_LPARAM(lParam) + dialog->scroll) / JoinRowHeight();
+        return row < dialog->Count() ? row : -1;
+    };
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            PaintJoinList(*dialog, dc);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_GETDLGCODE:
+            return DLGC_WANTARROWS;
+        case WM_LBUTTONDOWN: {
+            SetFocus(hWnd);
+            int row = rowAt();
+            if (row >= 0) {
+                FocusJoin(*dialog, row);
+                dialog->pressed = true;
+                dialog->pressedAt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                SetCapture(hWnd);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            int row = rowAt();
+            if (row >= 0) {
+                ShellExecuteW(dialog->window, nullptr,
+                              dialog->plan.clips[row].path.c_str(), nullptr,
+                              nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            if (dialog->pressed && !dialog->dragging &&
+                std::abs(GET_Y_LPARAM(lParam) - dialog->pressedAt.y) > S(5)) {
+                dialog->dragging = true;
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+                SetTimer(hWnd, kDragTimer, 40, nullptr);
+            }
+            if (dialog->dragging) {
+                DragJoin(*dialog);
+            }
+            return 0;
+        case WM_TIMER:
+            if (dialog->dragging) {
+                DragJoin(*dialog);
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (dialog->pressed) {
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            dialog->pressed = dialog->dragging = false;
+            KillTimer(hWnd, kDragTimer);
+            return 0;
+        case WM_MOUSEWHEEL: {
+            dialog->wheel -= GET_WHEEL_DELTA_WPARAM(wParam) * JoinRowHeight();
+            int by = dialog->wheel / WHEEL_DELTA;
+            dialog->wheel -= by * WHEEL_DELTA;
+            ScrollJoin(*dialog, dialog->scroll + by);
+            return 0;
+        }
+        case WM_VSCROLL: {
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            SCROLLINFO info = {sizeof(info), SIF_TRACKPOS};
+            GetScrollInfo(hWnd, SB_VERT, &info);
+            int to = dialog->scroll;
+            switch (LOWORD(wParam)) {
+                case SB_LINEUP: to -= S(30); break;
+                case SB_LINEDOWN: to += S(30); break;
+                case SB_PAGEUP: to -= rc.bottom; break;
+                case SB_PAGEDOWN: to += rc.bottom; break;
+                case SB_THUMBTRACK:
+                case SB_THUMBPOSITION: to = info.nTrackPos; break;
+                case SB_TOP: to = 0; break;
+                case SB_BOTTOM: to = dialog->Count() * JoinRowHeight(); break;
+            }
+            ScrollJoin(*dialog, to);
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            bool move = IsKeyDown(VK_CONTROL);
+            int to = dialog->focus;
+            switch (wParam) {
+                case VK_UP: to--; break;
+                case VK_DOWN: to++; break;
+                case VK_HOME: to = 0; break;
+                case VK_END: to = dialog->Count() - 1; break;
+                case VK_DELETE: RemoveJoin(*dialog); return 0;
+                default: return 0;
+            }
+            if (move) {
+                MoveJoin(*dialog, to);
+            } else {
+                FocusJoin(*dialog, to);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void ChooseJoinOrder(JoinDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuItem(menu, 1, L"By name", false, false);
+    AppendMenuItem(menu, 2, L"Oldest first", false, false);
+    AppendMenuItem(menu, 3, L"Reverse order", false, false);
+    int command = ShowPhotosMenu(menu, dialog.order, dialog.window);
+    if (!command) {
+        return;
+    }
+    // When it was filmed if they all say, or else when the files were saved.
+    const auto& clips = dialog.plan.clips;
+    bool filmed = std::all_of(clips.begin(), clips.end(), [](const auto& clip) {
+        return !clip.info.created.empty();
+    });
+    std::vector<uint64_t> saved(clips.size());
+    std::vector<int> places(clips.size());
+    for (size_t i = 0; i < clips.size(); i++) {
+        places[i] = static_cast<int>(i);
+        WIN32_FILE_ATTRIBUTE_DATA data = {};
+        GetFileAttributesExW(clips[i].path.c_str(), GetFileExInfoStandard,
+                             &data);
+        saved[i] = static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime)
+                       << 32 |
+                   data.ftLastWriteTime.dwLowDateTime;
+    }
+    if (command == 3) {
+        std::reverse(places.begin(), places.end());
+    } else {
+        std::stable_sort(places.begin(), places.end(), [&](int a, int b) {
+            if (command == 1) {
+                return StrCmpLogicalW(FileNameOf(clips[a].path).c_str(),
+                                      FileNameOf(clips[b].path).c_str()) < 0;
+            }
+            return filmed ? clips[a].info.created < clips[b].info.created
+                          : saved[a] < saved[b];
+        });
+    }
+    std::vector<join::Clip> ordered;
+    std::vector<int> ids;
+    for (int place : places) {
+        ordered.push_back(clips[place]);
+        ids.push_back(dialog.ids[place]);
+    }
+    dialog.plan.clips = std::move(ordered);
+    dialog.ids = std::move(ids);
+    FocusJoin(dialog, 0);
+}
+
+void ChooseJoinSize(JoinDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    trim::Mode last = trim::Mode::Copy;
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kTrimSizes)); i++) {
+        const TrimSize& size = kTrimSizes[i];
+        if (!OfferJoinSize(dialog, size)) {
+            continue;
+        }
+        if (size.mode != last && size.mode != trim::Mode::Exact) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+        last = size.mode;
+        AppendMenuItem(menu, 1 + i,
+                       (std::wstring(JoinSizeName(size).first) + L"\t" +
+                        JoinSizeName(size).second)
+                           .c_str(),
+                       IsJoinSize(dialog, size), true);
+    }
+    if (int command = ShowPhotosMenu(menu, dialog.size, dialog.window)) {
+        const TrimSize& size = kTrimSizes[command - 1];
+        // The best there is, whether or not that's possible without saving
+        // them again after more changes.
+        dialog.plan.mode = size.mode == trim::Mode::Exact ? trim::Mode::Copy
+                                                          : size.mode;
+        dialog.plan.side = size.side;
+        dialog.plan.bytes = size.megabytes * 1000000ull;
+        UpdateJoin(dialog);
+    }
+}
+
+LRESULT CALLBACK JoinWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                             LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<JoinDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            FillRect(dc, &ps.rcPaint, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                        DT_END_ELLIPSIS | DT_NOPREFIX;
+            SetTextColor(dc, g.colors.text);
+            HGDIOBJ oldFont = SelectObject(dc, dialog->headingFont);
+            DrawTextW(dc, dialog->heading.c_str(), -1, &dialog->headingRect,
+                      line);
+            SelectObject(dc, g.textFont);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc,
+                      L"Drag them into the order you want. The originals stay "
+                      L"as they are.",
+                      -1, &dialog->hintRect, line);
+            DrawTextW(dc, dialog->note.c_str(), -1, &dialog->noteRect,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case kJoinPicture:
+            dialog->pictures[wParam].reset(
+                reinterpret_cast<TrimPicture*>(lParam));
+            InvalidateRect(dialog->list, nullptr, FALSE);
+            return 0;
+        case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                switch (LOWORD(wParam)) {
+                    case ID_JOIN_UP:
+                        MoveJoin(*dialog, dialog->focus - 1);
+                        break;
+                    case ID_JOIN_DOWN:
+                        MoveJoin(*dialog, dialog->focus + 1);
+                        break;
+                    case ID_JOIN_REMOVE:
+                        RemoveJoin(*dialog);
+                        break;
+                    case ID_JOIN_ORDER:
+                        ChooseJoinOrder(*dialog);
+                        break;
+                    case ID_JOIN_SIZE:
+                        ChooseJoinSize(*dialog);
+                        break;
+                    case ID_JOIN_SOUND:
+                        dialog->plan.sound = !dialog->plan.sound;
+                        UpdateJoin(*dialog);
+                        break;
+                    case ID_JOIN_PLACE:
+                        g_convertOptions.toOtherPane =
+                            !g_convertOptions.toOtherPane;
+                        SaveConvertOptions();
+                        UpdateJoin(*dialog);
+                        break;
+                    case ID_JOIN_SAVE:
+                        dialog->apply = true;
+                        dialog->done = true;
+                        break;
+                    case ID_JOIN_CLOSE:
+                        dialog->done = true;
+                        break;
+                }
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Returns true to join them.
+bool ShowJoinWindow(JoinDialog& dialog) {
+    LOGFONTW headingFont = {};
+    GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
+    headingFont.lfHeight = headingFont.lfHeight * 4 / 3;
+    headingFont.lfWeight = FW_SEMIBOLD;
+    dialog.headingFont = CreateFontIndirectW(&headingFont);
+
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int margin = S(24);
+    int buttonHeight = S(34);
+    int width = S(720);
+    int inner = width - 2 * margin;
+    int y = S(16);
+    dialog.headingRect = {margin, y, width - margin, y + S(30)};
+    y += S(30);
+    dialog.hintRect = {margin, y, width - margin, y + S(22)};
+    y += S(32);
+    int listTop = y;
+    int most = std::max(3 * JoinRowHeight(),
+                        static_cast<int>(owner.bottom - owner.top) - S(310));
+    int listHeight = std::clamp(dialog.Count(), 3,
+                                std::max(3, most / JoinRowHeight())) *
+                     JoinRowHeight();
+    y += listHeight + S(10);
+    int movesTop = y;
+    y += buttonHeight + S(8);
+    int optionsTop = y;
+    y += buttonHeight + S(14);
+    int buttonsTop = y;
+    y += buttonHeight + S(20);
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kJoinClass, L"Join videos",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x,
+        std::max(static_cast<int>(owner.top), top), frameWidth, frameHeight,
+        g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.headingFont);
+        return false;
+    }
+    StyleDialogWindow(dialog.window, false);
+    dialog.list = CreateWindowExW(
+        0, kJoinListClass, L"Videos",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL, margin, listTop, inner,
+        listHeight, dialog.window, nullptr, g.instance, &dialog);
+    SetWindowTheme(dialog.list, g.dark ? L"DarkMode_Explorer" : L"Explorer",
+                   nullptr);
+
+    auto button = [&](int id, WCHAR glyph, PCWSTR widest) {
+        return CreateButton(dialog.window, id, glyph, widest, nullptr);
+    };
+    dialog.up = button(ID_JOIN_UP, kGlyphUp, L"Move up");
+    dialog.down = button(ID_JOIN_DOWN, kGlyphDown, L"Move down");
+    dialog.remove = button(ID_JOIN_REMOVE, kGlyphClose, L"Leave out");
+    dialog.order = button(ID_JOIN_ORDER, kGlyphSort, L"Order");
+    dialog.size = button(ID_JOIN_SIZE, kGlyphVideo, L"Size: Fit in 100 MB");
+    dialog.sound = button(ID_JOIN_SOUND, kGlyphCheckbox, L"Keep the sound");
+    dialog.place =
+        button(ID_JOIN_PLACE, kGlyphCheckbox, L"Put it in the other pane");
+    dialog.save = button(ID_JOIN_SAVE, kGlyphCheck, L"Join");
+    dialog.close = button(ID_JOIN_CLOSE, kGlyphClose, L"Close");
+    SetPropW(dialog.save, L"primary", reinterpret_cast<HANDLE>(1));
+    HWND after = dialog.list;
+    auto placeRow = [&](std::initializer_list<HWND> buttons, int rowTop) {
+        int left = margin;
+        for (HWND one : buttons) {
+            int buttonWidth = std::max(LabelButtonWidth(one) + S(4), S(90));
+            SetWindowPos(one, after, left, rowTop, buttonWidth, buttonHeight,
+                         SWP_NOACTIVATE);
+            left += buttonWidth + S(8);
+            after = one;
+        }
+    };
+    placeRow({dialog.up, dialog.down, dialog.remove, dialog.order}, movesTop);
+    placeRow({dialog.size, dialog.sound, dialog.place}, optionsTop);
+    int saveWidth = std::max(LabelButtonWidth(dialog.save) + S(4), S(90));
+    int closeWidth = std::max(LabelButtonWidth(dialog.close), S(90));
+    int saveLeft = width - margin - closeWidth - S(8) - saveWidth;
+    SetWindowPos(dialog.save, after, saveLeft, buttonsTop, saveWidth,
+                 buttonHeight, SWP_NOACTIVATE);
+    SetWindowPos(dialog.close, dialog.save, width - margin - closeWidth,
+                 buttonsTop, closeWidth, buttonHeight, SWP_NOACTIVATE);
+    dialog.noteRect = {margin, buttonsTop - S(2), saveLeft - S(16),
+                       buttonsTop + buttonHeight + S(8)};
+    for (HWND one : {dialog.up, dialog.down, dialog.remove, dialog.order,
+                     dialog.size, dialog.sound, dialog.place, dialog.save,
+                     dialog.close}) {
+        SetWindowLongPtrW(one, GWL_STYLE,
+                          GetWindowLongPtrW(one, GWL_STYLE) | WS_TABSTOP);
+    }
+    EnableWindow(dialog.place, !TerminalFolder(OtherPane()).empty());
+    FocusJoin(dialog, 0);
+
+    // Pictures of the clips, in the background
+    ToolRun tool;
+    std::atomic<bool> stop{false};
+    HWND window = dialog.window;
+    std::thread pictures([&tool, &stop, window, ffmpeg = dialog.ffmpeg,
+                          clips = dialog.plan.clips, ids = dialog.ids] {
+        for (size_t i = 0; i < clips.size() && !stop; i++) {
+            auto picture =
+                ReadFrame(tool, ffmpeg, clips[i].path,
+                          std::min(1.0, clips[i].info.seconds / 2),
+                          JoinPictureSize(), true);
+            if (picture && PostMessageW(window, kJoinPicture, ids[i],
+                                        reinterpret_cast<LPARAM>(
+                                            picture.get()))) {
+                picture.release();
+            }
+        }
+    });
+
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    SetFocus(dialog.list);
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            GetParent(msg.hwnd) == dialog.window && msg.hwnd != dialog.list) {
+            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            continue;
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    stop = true;
+    tool.Stop();
+    pictures.join();
+    MSG left;
+    while (PeekMessageW(&left, dialog.window, kJoinPicture, kJoinPicture,
+                        PM_REMOVE)) {
+        delete reinterpret_cast<TrimPicture*>(left.lParam);
+    }
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.headingFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return false;
+    }
+    return dialog.apply;
+}
+
+void JoinVideos(Pane* pane, const std::vector<std::wstring>& files) {
+    JoinDialog dialog;
+    dialog.ffmpeg = GetFfmpeg();
+    if (dialog.ffmpeg.empty()) {
+        return;
+    }
+    LoadConvertOptions();
+    struct State {
+        ToolRun tool;
+        std::vector<join::Clip> clips;
+        std::vector<std::wstring> broken;
+    };
+    auto state = std::make_shared<State>();
+    std::vector<std::wstring> paths = files;
+    std::stable_sort(paths.begin(), paths.end(),
+                     [](const std::wstring& a, const std::wstring& b) {
+                         return StrCmpLogicalW(FileNameOf(a).c_str(),
+                                               FileNameOf(b).c_str()) < 0;
+                     });
+    std::wstring ffmpeg = dialog.ffmpeg;
+    bool finished = RunFileTask(
+        L"Opening the videos", paths.size(),
+        [state, ffmpeg, paths](FileTask& task) {
+            for (const std::wstring& path : paths) {
+                if (task.cancel) {
+                    return;
+                }
+                join::Clip clip;
+                clip.path = path;
+                clip.bytes = FileSizeOf(path);
+                clip.info = ReadVideoInfo(state->tool, ffmpeg, path, task);
+                std::string text;
+                if (clip.info.video && clip.info.seconds > 0) {
+                    state->tool.Run(ffmpeg, join::KindArguments(path), false,
+                                    text);
+                    clip.kind = join::Kind(text);
+                    state->clips.push_back(clip);
+                } else {
+                    state->broken.push_back(FileNameOf(path));
+                }
+                task.Add(1);
+            }
+        },
+        L"Reading how they were saved...");
+    if (!finished) {
+        return;
+    }
+    if (!state->broken.empty()) {
+        std::wstring names;
+        for (size_t i = 0; i < state->broken.size() && i < 6; i++) {
+            names += L"\n" + ShortName(state->broken[i], 60);
+        }
+        ShowMessage(state->broken.size() == 1 ? L"One video can't be opened"
+                                              : L"Some videos can't be opened",
+                    L"FFmpeg couldn't find a video in:" + names,
+                    {{kGlyphClose, state->clips.size() < 2
+                                       ? L"Close"
+                                       : L"Go on without"}});
+    }
+    if (state->clips.size() < 2) {
+        return;
+    }
+    dialog.plan.clips = state->clips;
+    for (int i = 0; i < dialog.Count(); i++) {
+        dialog.ids.push_back(i);
+    }
+    dialog.pictures.resize(dialog.plan.clips.size());
+    if (!ShowJoinWindow(dialog)) {
+        FocusView(pane);
+        return;
+    }
+    dialog.plan.mode = dialog.Mode();
+    const std::wstring& first = dialog.plan.clips[0].path;
+    ConvertJob job;
+    job.kind = ConvertKind::Video;
+    job.input = first;
+    job.extension = trim::NewExtension(first, dialog.plan.mode);
+    job.folder = FolderOf(first);
+    if (g_convertOptions.toOtherPane) {
+        std::wstring other = TerminalFolder(g.panes[1 - pane->index]);
+        if (!other.empty()) {
+            job.folder = other;
+        }
+    }
+    job.ffmpeg = dialog.ffmpeg;
+    job.suffix = L" (joined)";
+    job.join = std::make_shared<join::Plan>(dialog.plan);
+    QueueConversions({job});
+    FocusView(pane);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The menu items for videos
+
 void AddTrimMenu(HMENU menu, const std::vector<std::wstring>& files) {
     if (files.size() == 1 && ConvertKindOf(files[0]) == ConvertKind::Video) {
         AddCompactCommand(menu, kVideoTrim, L"Trim or edit video",
                           kGlyphTrim);
+    }
+    if (files.size() > 1 &&
+        std::all_of(files.begin(), files.end(), [](const std::wstring& file) {
+            return ConvertKindOf(file) == ConvertKind::Video;
+        })) {
+        AddCompactCommand(menu, kVideoJoin, L"Join videos", kGlyphJoin);
     }
 }
 
 bool HandleTrimCommand(UINT command,
                        Pane* pane,
                        const std::vector<std::wstring>& files) {
+    if (command == kVideoJoin && files.size() > 1) {
+        JoinVideos(pane, files);
+        return true;
+    }
     if (command != kVideoTrim || files.size() != 1) {
         return false;
     }
@@ -20560,6 +21559,18 @@ bool RegisterClasses() {
     if (!RegisterClassExW(&trimming)) {
         return false;
     }
+    trimming.lpfnWndProc = JoinWndProc;
+    trimming.lpszClassName = kJoinClass;
+    if (!RegisterClassExW(&trimming)) {
+        return false;
+    }
+    trimming.style = CS_DBLCLKS;
+    trimming.lpfnWndProc = JoinListProc;
+    trimming.lpszClassName = kJoinListClass;
+    if (!RegisterClassExW(&trimming)) {
+        return false;
+    }
+    trimming.style = 0;
     trimming.lpfnWndProc = TimelineProc;
     trimming.lpszClassName = kTimelineClass;
     if (!RegisterClassExW(&trimming)) {

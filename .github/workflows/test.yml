@@ -14,6 +14,7 @@ on:
       - "src/folder_sizes.h"
       - "src/photo_dates.h"
       - "src/similar_photos.h"
+      - "src/video_join.h"
       - "src/video_trim.h"
       - "tests/**"
       - ".github/workflows/test.yml"
@@ -38,7 +39,7 @@ jobs:
       - name: Build the photo and video tests
         shell: bash
         run: |
-          for name in photo_dates similar_photos video_trim; do
+          for name in photo_dates similar_photos video_trim video_join; do
             g++ -std=c++20 -O1 -Wall tests/${name}_test.cpp -o ${name}_test.exe -static
           done
       - name: Dates of photos
@@ -53,6 +54,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: ./video_trim_test.exe
+      - name: Joining videos
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ./video_join_test.exe
       - name: Finding and closing programs
         if: ${{ !cancelled() }}
         shell: bash

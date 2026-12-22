@@ -22,6 +22,7 @@ struct Info {
     bool mono = false;    // One channel
     double rate = 0;      // Pictures per second, 0 if not known
     double rotation = 0;  // How it's turned when shown, counterclockwise
+    std::string created;  // "2024-05-01T12:30:00.000000Z", if it says
 
     int Side() const { return std::min(width, height); }  // 1080 for "1080p"
 };
@@ -243,6 +244,11 @@ inline Info ReadInfo(const std::string& text) {
         if (info.seconds == 0 &&
             (found = line.find("Duration: ")) != std::string::npos) {
             info.seconds = ReadClock(line.substr(found + 10));
+        }
+        if (info.created.empty() &&
+            line.find(" creation_time ") != std::string::npos &&
+            (found = line.find(": ")) != std::string::npos) {
+            info.created = line.substr(found + 2);
         }
         if (line.find("Stream #") != std::string::npos) {
             ours = false;

@@ -151,7 +151,8 @@ DualPane draws one that looks and works the same way:
   the other pane.
 * Open, Open in other pane and [Open in Terminal](#terminal) (folders), Open
   with, [Convert to](#converting-files), [Trim or edit
-  video](#trimming-and-editing-videos) (a video), [Checksum and
+  video](#trimming-and-editing-videos) (a video), [Join
+  videos](#joining-videos) (several), [Checksum and
   compare](#checksums-and-comparing-files) (files), [What's using this
   file?](#whats-using-this-file), [Find
   duplicates](#finding-duplicate-files), [Folder size](#folder-sizes),
@@ -332,6 +333,26 @@ send. The original always stays as it is: DualPane saves a copy, named like
 Videos that Windows can't play, such as some HEVC and WebM files, take a moment
 to get ready the first time you click Play. This uses
 [FFmpeg](#converting-files), like converting does.
+
+## Joining videos
+
+Select two or more videos, right-click them and choose **Join videos** to put
+them one after another in a single new video, named after the first one, like
+`clip (joined).mp4`. The originals stay as they are.
+
+* **Put them in order** by dragging them, or with **Move up** and **Move down**.
+  **Order** sorts them by name or with the oldest first, or turns the order
+  around. With the keyboard, Ctrl+Up and Ctrl+Down move a video and Delete
+  leaves it out. Double-click one to play it.
+* **Same quality** is quick and loses nothing. It's there when the videos were
+  all saved the same way, like clips from one camera with the same settings.
+* **Original size** is used for other videos. It takes longer, as they're all
+  saved again. The first video decides the shape: videos of another shape get
+  black bars.
+* **1080p**, **720p**, **480p** and **Fit in 100, 50, 20 or 10 MB** make it
+  smaller.
+* **Keep the sound** and **Put it in the other pane** work as in trimming.
+  Videos without sound are silent in the joined one.
 
 ## Checksums and comparing files
 
