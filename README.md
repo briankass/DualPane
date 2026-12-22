@@ -150,7 +150,8 @@ DualPane draws one that looks and works the same way:
   right-click it to copy them to the other pane instead. Move moves them to
   the other pane.
 * Open, Open in other pane and [Open in Terminal](#terminal) (folders), Open
-  with, [Convert to](#converting-files), [Checksum and
+  with, [Convert to](#converting-files), [Trim or shrink
+  video](#trimming-and-shrinking-videos) (a video), [Checksum and
   compare](#checksums-and-comparing-files) (files), [What's using this
   file?](#whats-using-this-file), [Find
   duplicates](#finding-duplicate-files), [Folder size](#folder-sizes),
@@ -289,6 +290,33 @@ Balanced or Smaller files). DualPane remembers them.
 
 FFmpeg is licensed under the GPL version 3; `FFmpeg-NOTICE.txt` and
 `FFmpeg-LICENSE.txt` in the zip say where its source code is.
+
+## Trimming and shrinking videos
+
+Right-click a video and choose **Trim or shrink video** to cut off its start or
+end, or to make it small enough to send. The original always stays as it is:
+DualPane saves a copy, named like `clip (trimmed).mp4`.
+
+* **Pick the part to keep** by dragging the two ends of the timeline. Or play
+  the video and click **Start here** and **End here** at the right moments.
+  With the keyboard, Left and Right move by a tenth of a second (with Shift, a
+  whole second) and Space plays.
+* **Size** says how to save it:
+  * **Same quality** is quick and loses nothing. These cuts can only start at
+    certain points of a video, often a second or two apart, so it may start a
+    little earlier than you picked. DualPane shows where it will start.
+    (MP4, M4V, MOV, 3GP, MKV and WebM.)
+  * **Exact cut** starts right where you picked, and takes longer to save.
+  * **1080p**, **720p** and **480p** make it smaller.
+  * **Fit in 100, 50, 20 or 10 MB** makes sure it isn't larger than that. 20 MB
+    is small enough for most email. Longer videos get blurrier, and DualPane
+    says so if one is too long to fit.
+* **Keep the sound** can be turned off, and **Put it in the other pane** saves
+  the copy there instead of next to the original.
+
+Videos that Windows can't play, such as some HEVC and WebM files, take a moment
+to get ready the first time you click Play. This uses
+[FFmpeg](#converting-files), like converting does.
 
 ## Checksums and comparing files
 
