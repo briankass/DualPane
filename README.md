@@ -154,7 +154,8 @@ DualPane draws one that looks and works the same way:
   compare](#checksums-and-comparing-files) (files), [What's using this
   file?](#whats-using-this-file), [Find
   duplicates](#finding-duplicate-files), [Folder size](#folder-sizes),
-  [Sort photos by date](#sorting-photos-by-date), Copy as path
+  [Find similar photos](#finding-similar-photos), [Sort photos by
+  date](#sorting-photos-by-date), Copy as path
   (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
   (folders) and Properties.
 * **App extensions:** what other apps add to the menu, such as Quick Share,
@@ -171,7 +172,8 @@ folder:
 * **View**, **Sort by** and **Group by**, with the same choices as the toolbar.
 * **New:** Windows' own list, such as a text document or a Word file.
 * [Open in Terminal](#terminal), [Folder sizes](#folder-sizes), [Find
-  duplicates](#finding-duplicate-files), [Sort photos by
+  duplicates](#finding-duplicate-files), [Find similar
+  photos](#finding-similar-photos), [Sort photos by
   date](#sorting-photos-by-date), Copy folder path, Add to Favorites and
   Properties, all for the open folder.
 * **App extensions** and **Customize menu**, as above.
@@ -380,6 +382,33 @@ place where the selected item is.
 * Links to other folders aren't followed. A file with several names on the disk
   (a hard link, common in the Windows folder) counts once for each name, as in
   File Explorer.
+
+## Finding similar photos
+
+**Find similar photos** shows photos that look alike next to each other, such
+as several shots of the same scene, so you can keep the best one. It also finds
+smaller, edited or converted copies of a picture, which the duplicate finder
+doesn't: that one only finds identical files.
+
+Choose it on the ⋯ menu or by right-clicking an empty spot to look in the open
+folder or in both panes, with the folders inside them. Right-click some photos
+or a folder to look only there, or a single photo to find others like it in the
+open folder.
+
+Click the photos you don't need, or **Keep only the best** above a group.
+Double-click a photo to see it at full size. **Move to Recycle Bin** removes
+those you picked, and Ctrl+Z puts them back. Nothing is picked until you do, and
+at least one photo of each group always stays.
+
+* **Best** marks the sharpest of the largest photos. DualPane can't tell who is
+  smiling or has their eyes closed, so have a look yourself.
+* **Match** sets how alike photos have to be: the same picture, similar shots,
+  or loosely alike. Photos taken within a minute of each other may differ a
+  little more.
+* **Select** picks all but the best, the newest or the oldest of each group.
+* Videos, cameras' raw files and pictures that are only online (OneDrive) are
+  left out.
+* Everything happens on your PC.
 
 ## Sorting photos by date
 

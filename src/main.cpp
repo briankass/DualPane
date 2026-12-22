@@ -24,6 +24,7 @@
 #include <cmath>
 #include <atomic>
 #include <functional>
+#include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -39,6 +40,7 @@
 #include "file_locks.h"
 #include "folder_sizes.h"
 #include "photo_dates.h"
+#include "similar_photos.h"
 #include "update_check.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -127,6 +129,7 @@ enum : UINT {
     IDM_SHOW_INBOX,
     IDM_RECENT,
     IDM_DUPLICATES,
+    IDM_SIMILAR,
     IDM_SIZES,
     IDM_SORT_PHOTOS,
 };
@@ -435,6 +438,7 @@ void SetInboxButtonShown(bool show);
 bool ShowBatchRename(Pane* pane);
 void AppendTerminalMenu(HMENU menu, Pane* pane);
 void ShowFindDuplicates();
+void ShowFindSimilar();
 void ShowOpenFolderSizes();
 void SortOpenFolderPhotos();
 void TidyAfterUndo();
@@ -5946,6 +5950,7 @@ void ShowMoreMenu() {
                    g.showInbox, false);
     AppendTerminalMenu(menu, ActivePane());
     AppendMenuW(menu, MF_STRING, IDM_DUPLICATES, L"Find duplicate files...");
+    AppendMenuW(menu, MF_STRING, IDM_SIMILAR, L"Find similar photos...");
     AppendMenuW(menu, MF_STRING, IDM_SIZES, L"Folder sizes");
     AppendMenuW(menu, MF_STRING, IDM_SORT_PHOTOS, L"Sort photos by date...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -5991,6 +5996,9 @@ void ShowMoreMenu() {
             break;
         case IDM_DUPLICATES:
             ShowFindDuplicates();
+            break;
+        case IDM_SIMILAR:
+            ShowFindSimilar();
             break;
         case IDM_SIZES:
             ShowOpenFolderSizes();
@@ -6042,6 +6050,7 @@ enum : UINT {
     IDC_FIND_DUPLICATES,
     IDC_FOLDER_SIZES,
     IDC_SORT_PHOTOS,
+    IDC_FIND_SIMILAR,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -6061,6 +6070,7 @@ constexpr WCHAR kGlyphMore = 0xE712;
 constexpr WCHAR kGlyphAdmin = 0xE7EF;
 constexpr WCHAR kGlyphChart = 0xE9D9;
 constexpr WCHAR kGlyphAdd = 0xE710;
+constexpr WCHAR kGlyphPicture = 0xEB9F;
 constexpr WCHAR kGlyphCalendar = 0xE787;
 constexpr WCHAR kGlyphNewFolder = 0xE8F4;
 constexpr WCHAR kGlyphPaste = 0xE77F;
@@ -6806,6 +6816,10 @@ void AddSizesMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleSizesCommand(UINT command,
                         Pane* pane,
                         const std::vector<std::wstring>& paths);
+void AddSimilarMenu(HMENU menu, const std::vector<std::wstring>& paths);
+bool HandleSimilarCommand(UINT command,
+                          Pane* pane,
+                          const std::vector<std::wstring>& paths);
 void AddPhotosMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandlePhotosCommand(UINT command,
                          Pane* pane,
@@ -7025,6 +7039,8 @@ bool ShowFolderMenu(Pane* pane,
         AddCompactCommand(menu, IDC_FOLDER_SIZES, L"Folder sizes", kGlyphChart);
         AddCompactCommand(menu, IDC_FIND_DUPLICATES, L"Find duplicates",
                           kGlyphCopy);
+        AddCompactCommand(menu, IDC_FIND_SIMILAR, L"Find similar photos",
+                          kGlyphPicture);
         AddCompactCommand(menu, IDC_SORT_PHOTOS, L"Sort photos by date",
                           kGlyphCalendar);
         AddCompactCommand(menu, IDC_COPY_PATH, L"Copy folder path", kGlyphPath);
@@ -7074,6 +7090,8 @@ bool ShowFolderMenu(Pane* pane,
         ToggleFavorite(pane);
     } else if (command == IDC_FOLDER_SIZES) {
         ShowOpenFolderSizes();
+    } else if (command == IDC_FIND_SIMILAR) {
+        ShowFindSimilar();
     } else if (command == IDC_SORT_PHOTOS) {
         SortOpenFolderPhotos();
     } else if (command == IDC_FIND_DUPLICATES) {
@@ -7362,6 +7380,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     if (allPaths.size() == count) {
         AddDuplicatesMenu(menu, allPaths);
         AddSizesMenu(menu, allPaths);
+        AddSimilarMenu(menu, allPaths);
         AddPhotosMenu(menu, allPaths);
     }
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
@@ -7393,6 +7412,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         HandleLocksCommand(command, allPaths) ||
         HandleDuplicatesCommand(command, pane, allPaths) ||
         HandleSizesCommand(command, pane, allPaths) ||
+        HandleSimilarCommand(command, pane, allPaths) ||
         HandlePhotosCommand(command, pane, allPaths) ||
         HandleTerminalCommand(command, firstPath)) {
         // Done
@@ -9729,7 +9749,6 @@ const ConvertTarget kConvertTargets[] = {
 };
 
 constexpr WCHAR kGlyphConvert = 0xE8AB;
-constexpr WCHAR kGlyphPicture = 0xEB9F;
 constexpr WCHAR kGlyphVideo = 0xE714;
 constexpr WCHAR kGlyphSound = 0xE8D6;
 constexpr WCHAR kGlyphDocument = 0xE8A5;
@@ -10102,6 +10121,55 @@ const GUID* PictureContainer(const std::wstring& extension) {
 
 enum class PictureResult { Done, CantRead, Failed };
 
+// Which way is up, as noted in the picture: 1 if it's as it should be.
+int PictureOrientation(IWICBitmapFrameDecode* frame) {
+    int orientation = 1;
+    ComPtr<IWICMetadataQueryReader> metadata;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(metadata.Put()))) {
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        if (SUCCEEDED(metadata->GetMetadataByName(L"System.Photo.Orientation",
+                                                  &value)) &&
+            value.vt == VT_UI2) {
+            orientation = value.uiVal;
+        }
+        PropVariantClear(&value);
+    }
+    return orientation;
+}
+
+// Turns a picture with this orientation the right way up.
+void TurnUpright(IWICImagingFactory* factory,
+                 int orientation,
+                 ComPtr<IWICBitmap>& bitmap) {
+    WICBitmapTransformOptions transform = WICBitmapTransformRotate0;
+    switch (orientation) {
+        case 2: transform = WICBitmapTransformFlipHorizontal; break;
+        case 3: transform = WICBitmapTransformRotate180; break;
+        case 4: transform = WICBitmapTransformFlipVertical; break;
+        case 5:
+            transform = static_cast<WICBitmapTransformOptions>(
+                WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+            break;
+        case 6: transform = WICBitmapTransformRotate90; break;
+        case 7:
+            transform = static_cast<WICBitmapTransformOptions>(
+                WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
+            break;
+        case 8: transform = WICBitmapTransformRotate270; break;
+    }
+    if (transform != WICBitmapTransformRotate0) {
+        ComPtr<IWICBitmapFlipRotator> rotator;
+        ComPtr<IWICBitmap> turned;
+        if (SUCCEEDED(factory->CreateBitmapFlipRotator(rotator.Put())) &&
+            SUCCEEDED(rotator->Initialize(bitmap.Get(), transform)) &&
+            SUCCEEDED(factory->CreateBitmapFromSource(
+                rotator.Get(), WICBitmapCacheOnLoad, turned.Put()))) {
+            bitmap = std::move(turned);
+        }
+    }
+}
+
 // Reads the first frame, turned the right way up (phones save pictures
 // sideways with a note saying which way is up) and made smaller if asked.
 // Pixels are 32-bit BGRA.
@@ -10117,18 +10185,7 @@ PictureResult ReadPicture(IWICImagingFactory* factory,
         FAILED(decoder->GetFrame(0, frame.Put()))) {
         return PictureResult::CantRead;
     }
-    int orientation = 1;
-    ComPtr<IWICMetadataQueryReader> metadata;
-    if (SUCCEEDED(frame->GetMetadataQueryReader(metadata.Put()))) {
-        PROPVARIANT value;
-        PropVariantInit(&value);
-        if (SUCCEEDED(metadata->GetMetadataByName(L"System.Photo.Orientation",
-                                                  &value)) &&
-            value.vt == VT_UI2) {
-            orientation = value.uiVal;
-        }
-        PropVariantClear(&value);
-    }
+    int orientation = PictureOrientation(frame.Get());
 
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(factory->CreateFormatConverter(converter.Put())) ||
@@ -10165,32 +10222,7 @@ PictureResult ReadPicture(IWICImagingFactory* factory,
                                                bitmap.Put()))) {
         return PictureResult::Failed;
     }
-    WICBitmapTransformOptions transform = WICBitmapTransformRotate0;
-    switch (orientation) {
-        case 2: transform = WICBitmapTransformFlipHorizontal; break;
-        case 3: transform = WICBitmapTransformRotate180; break;
-        case 4: transform = WICBitmapTransformFlipVertical; break;
-        case 5:
-            transform = static_cast<WICBitmapTransformOptions>(
-                WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
-            break;
-        case 6: transform = WICBitmapTransformRotate90; break;
-        case 7:
-            transform = static_cast<WICBitmapTransformOptions>(
-                WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
-            break;
-        case 8: transform = WICBitmapTransformRotate270; break;
-    }
-    if (transform != WICBitmapTransformRotate0) {
-        ComPtr<IWICBitmapFlipRotator> rotator;
-        ComPtr<IWICBitmap> turned;
-        if (SUCCEEDED(factory->CreateBitmapFlipRotator(rotator.Put())) &&
-            SUCCEEDED(rotator->Initialize(bitmap.Get(), transform)) &&
-            SUCCEEDED(factory->CreateBitmapFromSource(
-                rotator.Get(), WICBitmapCacheOnLoad, turned.Put()))) {
-            bitmap = std::move(turned);
-        }
-    }
+    TurnUpright(factory, orientation, bitmap);
     result = std::move(bitmap);
     return PictureResult::Done;
 }
@@ -13398,9 +13430,11 @@ bool ShowDuplicatesList(const std::vector<std::wstring>& folders,
 }
 
 // Moves the ticked files to the Recycle Bin. Takes what is gone out of the
-// groups. Returns false to stop there.
+// groups. Returns false to stop there. With `photos`, the files are photos that
+// look alike rather than copies.
 bool RemoveDuplicates(std::vector<duplicates::Group>& groups,
-                      std::vector<std::vector<bool>>& chosen) {
+                      std::vector<std::vector<bool>>& chosen,
+                      bool photos = false) {
     std::vector<std::wstring> recycle;
     std::vector<std::wstring> forGood;
     size_t picked = 0;
@@ -13435,7 +13469,9 @@ bool RemoveDuplicates(std::vector<duplicates::Group>& groups,
                     std::wstring(forGood.size() == 1 ? L"it" : L"them") +
                     L", you can't get " +
                     (forGood.size() == 1 ? L"it" : L"them") +
-                    L" back. One copy of each file stays.\n\n\u2022 " +
+                    (photos ? L" back. One photo of each group stays."
+                            : L" back. One copy of each file stays.") +
+                    L"\n\n\u2022 " +
                     ShortName(forGood[0], 70) +
                     (forGood.size() > 1
                          ? L"\n\u2022 " + std::to_wstring(forGood.size() - 1) +
@@ -13473,7 +13509,7 @@ bool RemoveDuplicates(std::vector<duplicates::Group>& groups,
                 rest.files.push_back(std::move(file));
             } else if (tried.count(file.path)) {
                 gone++;
-                freed += group.size;
+                freed += file.size;
             }
         }
         if (rest.files.size() > 1) {
@@ -13491,21 +13527,24 @@ bool RemoveDuplicates(std::vector<duplicates::Group>& groups,
     if (gone == 0) {
         heading = L"No files were removed";
     } else if (forGood.empty()) {
-        heading = CountText(gone, L"copy is", L"copies are") +
+        heading = CountText(gone, photos ? L"photo is" : L"copy is",
+                            photos ? L"photos are" : L"copies are") +
                   L" in the Recycle Bin";
         body = L"Empty the Recycle Bin to free " + FormatBytes(freed) +
                L". Until then you can restore " +
                (gone == 1 ? L"it" : L"them") + L" from there.";
     } else {
-        heading = CountText(gone, L"copy was", L"copies were") + L" removed";
+        heading = CountText(gone, photos ? L"photo was" : L"copy was",
+                            photos ? L"photos were" : L"copies were") +
+                  L" removed";
         body = FormatBytes(freed) + L" in all.";
     }
     if (picked > safeCount) {
         body += (body.empty() ? L"" : L"\n\n") +
                 CountText(static_cast<int>(picked - safeCount), L"file",
                           L"files") +
-                L" stayed, because a file changed since the search or the copy "
-                L"to keep is in use.";
+                L" stayed, because a file changed since the search or the " +
+                (photos ? L"photo" : L"copy") + L" to keep is in use.";
     }
     if (groups.empty()) {
         ShowMessage(heading, body, {{kGlyphCheck, L"Done"}});
@@ -13513,9 +13552,10 @@ bool RemoveDuplicates(std::vector<duplicates::Group>& groups,
     }
     body += (body.empty() ? L"" : L"\n\n") +
             CountText(static_cast<int>(groups.size()), L"group", L"groups") +
-            L" of duplicates left.";
+            (photos ? L" of similar photos left." : L" of duplicates left.");
     return ShowMessage(heading, body,
-                       {{kGlyphBack, L"Back to the list"},
+                       {{kGlyphBack, photos ? L"Back to the photos"
+                                            : L"Back to the list"},
                         {kGlyphCheck, L"Done"}},
                        1) == 0;
 }
@@ -13591,6 +13631,29 @@ std::vector<duplicates::Item> ListForDuplicates(const DuplicateSearch& search,
     return items;
 }
 
+// Says so if a place to look in belongs to Windows or programs.
+bool RefuseProgramFolders(const DuplicateSearch& search,
+                          const std::wstring& heading) {
+    std::set<std::wstring> places(search.folders.begin(), search.folders.end());
+    for (const std::wstring& file : search.single) {
+        places.insert(FolderOf(file));
+    }
+    for (const std::wstring& folder : places) {
+        for (const std::wstring& avoid : search.avoid) {
+            if (duplicates::IsWithin(folder, avoid)) {
+                ShowMessage(heading,
+                            L"\"" + ShortName(folder, 70) +
+                                L"\" belongs to Windows or your programs. They "
+                                L"need their files, even if there are several "
+                                L"copies.",
+                            {{0, L"OK"}});
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Compares the files in these folders and these single files with each other.
 // With a target, only finds the copies of that one.
 void FindDuplicatesIn(const std::vector<std::wstring>& folders,
@@ -13601,23 +13664,9 @@ void FindDuplicatesIn(const std::vector<std::wstring>& folders,
     search->single = files;
     search->target = target;
     search->avoid = ProgramFolders();
-    std::set<std::wstring> places(search->folders.begin(),
-                                  search->folders.end());
-    for (const std::wstring& file : files) {
-        places.insert(FolderOf(file));
-    }
-    for (const std::wstring& folder : places) {
-        for (const std::wstring& avoid : search->avoid) {
-            if (duplicates::IsWithin(folder, avoid)) {
-                ShowMessage(L"DualPane doesn't look for duplicates there",
-                            L"\"" + ShortName(folder, 70) +
-                                L"\" belongs to Windows or your programs. They "
-                                L"need their files, even if there are several "
-                                L"copies.",
-                            {{0, L"OK"}});
-                return;
-            }
-        }
+    if (RefuseProgramFolders(*search,
+                             L"DualPane doesn't look for duplicates there")) {
+        return;
     }
     bool finished = RunFileTask(
         L"Looking for duplicates", 0,
@@ -13697,20 +13746,22 @@ void FindDuplicatesIn(const std::vector<std::wstring>& folders,
     }
 }
 
-// From the ... menu: asks where to look.
-void ShowFindDuplicates() {
-    Pane* pane = ActivePane();
-    std::wstring here = TerminalFolder(pane);
+// Asks whether to look in the open folder or in both panes'. `what` is what's
+// looked for. Returns false if the user doesn't want to after all.
+bool AskWhereToLook(const std::wstring& heading,
+                    const std::wstring& what,
+                    std::vector<std::wstring>& folders) {
+    std::wstring here = TerminalFolder(ActivePane());
     std::wstring there = TerminalFolder(OtherPane());
     if (here.empty()) {
         here.swap(there);
     }
     if (here.empty()) {
         ShowMessage(L"Open a folder first",
-                    L"DualPane looks for duplicates in the folder that is open "
-                    L"in a pane.",
+                    L"DualPane looks for " + what +
+                        L" in the folder that is open in a pane.",
                     {{0, L"OK"}});
-        return;
+        return false;
     }
     bool both = !there.empty() &&
                 duplicates::SeparateFolders({here, there}).size() > 1;
@@ -13721,13 +13772,23 @@ void ShowFindDuplicates() {
         buttons.push_back({kGlyphSwap, L"Both panes"});
     }
     body += L"\n\nDualPane also looks in the folders inside. You choose what to "
-            L"remove afterwards, and one copy of each file always stays.";
+            L"remove afterwards, and one of each always stays.";
     buttons.push_back({kGlyphClose, L"Cancel"});
-    int answer = ShowMessage(L"Find duplicate files", body, buttons, 0);
+    int answer = ShowMessage(heading, body, buttons, 0);
     if (answer == 0) {
-        FindDuplicatesIn({here});
+        folders = {here};
     } else if (both && answer == 1) {
-        FindDuplicatesIn({here, there});
+        folders = {here, there};
+    }
+    return !folders.empty();
+}
+
+// From the ... menu: asks where to look.
+void ShowFindDuplicates() {
+    Pane* pane = ActivePane();
+    std::vector<std::wstring> folders;
+    if (AskWhereToLook(L"Find duplicate files", L"duplicates", folders)) {
+        FindDuplicatesIn(folders);
     }
     FocusView(pane);
 }
@@ -13743,14 +13804,10 @@ void AddDuplicatesMenu(HMENU menu, const std::vector<std::wstring>& paths) {
                       kGlyphCopy);
 }
 
-bool HandleDuplicatesCommand(UINT command,
-                             Pane* pane,
-                             const std::vector<std::wstring>& paths) {
-    if (command != kDuplicatesFind || paths.empty()) {
-        return false;
-    }
-    std::vector<std::wstring> folders;
-    std::vector<std::wstring> files;
+// Hidden folders in a larger selection are left out.
+void SplitSelection(const std::vector<std::wstring>& paths,
+                    std::vector<std::wstring>& folders,
+                    std::vector<std::wstring>& files) {
     for (const std::wstring& path : paths) {
         DWORD attributes = GetFileAttributesW(path.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
@@ -13764,6 +13821,17 @@ bool HandleDuplicatesCommand(UINT command,
             folders.push_back(path);
         }
     }
+}
+
+bool HandleDuplicatesCommand(UINT command,
+                             Pane* pane,
+                             const std::vector<std::wstring>& paths) {
+    if (command != kDuplicatesFind || paths.empty()) {
+        return false;
+    }
+    std::vector<std::wstring> folders;
+    std::vector<std::wstring> files;
+    SplitSelection(paths, folders, files);
     if (paths.size() == 1 && files.size() == 1) {
         // Look for its copies in the open folder.
         std::wstring open = TerminalFolder(pane);
@@ -15373,6 +15441,1454 @@ bool HandlePhotosCommand(UINT command,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Finding similar photos (comparing them is in similar_photos.h)
+//
+// Shows photos that look alike next to each other, and moves those the user
+// picks to the Recycle Bin. At least one photo of each group always stays, and
+// nothing is picked until the user does.
+
+constexpr UINT kSimilarFind = 0x7B00;
+constexpr WCHAR kSimilarClass[] = L"DualPaneSimilar";
+constexpr WCHAR kSimilarGridClass[] = L"DualPaneSimilarGrid";
+constexpr UINT kThumbReady = WM_APP + 1;  // To the grid
+constexpr int kLookSide = 512;            // Pictures are compared at this size
+
+enum : int {
+    ID_SIMILAR_MATCH = 4501,
+    ID_SIMILAR_SELECT,
+    ID_SIMILAR_DELETE,
+    ID_SIMILAR_CLOSE,
+};
+
+struct SimilarPhoto {
+    duplicates::Item file;
+    UINT width = 0;
+    UINT height = 0;
+    photodates::Date date;
+};
+
+using PhotoGroups = std::vector<std::vector<size_t>>;
+
+struct SimilarSearch {
+    DuplicateSearch places;
+    std::vector<SimilarPhoto> photos;
+    std::vector<similar::Photo> looks;  // Of the same photos
+    PhotoGroups groups[static_cast<int>(similar::Match::Count)];
+    size_t looked = 0;
+    size_t unreadable = 0;
+    size_t onlineOnly = 0;
+};
+
+// Reads a picture the right way up, at most `maxSide` pixels wide and high, on
+// white. Pixels are blue, green, red and one unused byte. `width` and `height`
+// are the picture's own.
+bool ReadSmallPicture(IWICImagingFactory* factory,
+                      const std::wstring& path,
+                      int maxSide,
+                      std::vector<BYTE>& pixels,
+                      SIZE& size,
+                      UINT& width,
+                      UINT& height) {
+    // Opened here so that others can still move or delete the file meanwhile.
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::unique_ptr<void, decltype(&CloseHandle)> closer(file, CloseHandle);
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(factory->CreateDecoderFromFileHandle(
+            reinterpret_cast<ULONG_PTR>(file), nullptr,
+            WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
+        FAILED(decoder->GetFrame(0, frame.Put())) ||
+        FAILED(frame->GetSize(&width, &height)) || !width || !height) {
+        return false;
+    }
+    double scale = std::min(
+        1.0, static_cast<double>(maxSide) / std::max(width, height));
+    UINT newWidth = std::max(1u, static_cast<UINT>(width * scale + 0.5));
+    UINT newHeight = std::max(1u, static_cast<UINT>(height * scale + 0.5));
+
+    ComPtr<IWICBitmapSource> source;
+    frame->QueryInterface(IID_PPV_ARGS(source.Put()));
+    auto convert = [&] {
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(factory->CreateFormatConverter(converter.Put())) ||
+            FAILED(converter->Initialize(
+                source.Get(), GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0,
+                WICBitmapPaletteTypeCustom))) {
+            return false;
+        }
+        source.Reset();
+        return SUCCEEDED(converter->QueryInterface(IID_PPV_ARGS(source.Put())));
+    };
+    auto shrink = [&] {
+        if (scale >= 1) {
+            return true;
+        }
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(scaler.Put())) ||
+            FAILED(scaler->Initialize(source.Get(), newWidth, newHeight,
+                                      WICBitmapInterpolationModeFant))) {
+            return false;
+        }
+        source.Reset();
+        return SUCCEEDED(scaler->QueryInterface(IID_PPV_ARGS(source.Put())));
+    };
+    // JPEGs can be read at a smaller size, which is much faster, but only if
+    // they're made smaller first. Pictures with a palette need it after.
+    WICPixelFormatGUID format = {};
+    frame->GetPixelFormat(&format);
+    bool plain = IsEqualGUID(format, GUID_WICPixelFormat24bppBGR);
+    if (plain ? !shrink() || !convert() : !convert() || !shrink()) {
+        return false;
+    }
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(factory->CreateBitmapFromSource(
+            source.Get(), WICBitmapCacheOnLoad, bitmap.Put()))) {
+        return false;
+    }
+    TurnUpright(factory, PictureOrientation(frame.Get()), bitmap);
+    UINT finalWidth = 0;
+    UINT finalHeight = 0;
+    bitmap->GetSize(&finalWidth, &finalHeight);
+    pixels.resize(static_cast<size_t>(finalWidth) * finalHeight * 4);
+    if (!finalWidth || !finalHeight ||
+        FAILED(bitmap->CopyPixels(nullptr, finalWidth * 4,
+                                  static_cast<UINT>(pixels.size()),
+                                  pixels.data()))) {
+        return false;
+    }
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        int behind = 255 - pixels[i + 3];
+        if (behind) {
+            for (int c = 0; c < 3; c++) {
+                pixels[i + c] = static_cast<BYTE>(
+                    std::min(255, pixels[i + c] + behind));
+            }
+        }
+        pixels[i + 3] = 255;
+    }
+    size = {static_cast<LONG>(finalWidth), static_cast<LONG>(finalHeight)};
+    if ((finalWidth > finalHeight) != (newWidth > newHeight)) {
+        std::swap(width, height);
+    }
+    return true;
+}
+
+// Whether two pictures can be compared by how they look. Cameras' raw files
+// aren't: they usually have a JPEG beside them that the user wants to keep.
+bool IsComparablePhoto(const std::wstring& path) {
+    std::wstring extension = LowerText(PathFindExtensionW(path.c_str()));
+    for (PCWSTR raw : {L".dng", L".cr2", L".cr3", L".nef", L".arw", L".orf",
+                       L".rw2", L".raf"}) {
+        if (extension == raw) {
+            return false;
+        }
+    }
+    return photodates::KindOf(extension) == photodates::Kind::Picture;
+}
+
+// Runs in the background.
+void LookAtPhotos(SimilarSearch& search, FileTask& task) {
+    using Identity = duplicates::detail::Identity;
+    struct Found {
+        SimilarPhoto photo;
+        similar::Photo look;
+        Identity identity = {};
+        bool hasIdentity = false;
+        bool ok = false;
+    };
+    std::vector<Found> found;
+    for (duplicates::Item& item :
+         ListForDuplicates(search.places, task.cancel)) {
+        if (!IsComparablePhoto(item.path) || item.size == 0) {
+            continue;
+        }
+        if (item.attributes & filecheck::kOnlineOnlyAttributes) {
+            search.onlineOnly++;  // Looking would download it
+            continue;
+        }
+        Found entry;
+        entry.photo.file = std::move(item);
+        found.push_back(std::move(entry));
+    }
+    search.looked = found.size();
+    task.total = found.size();
+
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        {
+            ComPtr<IWICImagingFactory> factory;
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()));
+            std::vector<BYTE> pixels;
+            for (size_t i; !task.cancel && (i = next++) < found.size();) {
+                Found& entry = found[i];
+                const duplicates::Item& file = entry.photo.file;
+                SIZE size = {};
+                if (factory &&
+                    ReadSmallPicture(factory.Get(), file.path, kLookSide,
+                                     pixels, size, entry.photo.width,
+                                     entry.photo.height)) {
+                    entry.look.look =
+                        similar::LookAt(pixels.data(), size.cx, size.cy,
+                                        static_cast<size_t>(size.cx) * 4);
+                    entry.look.pixels =
+                        static_cast<uint64_t>(entry.photo.width) *
+                        entry.photo.height;
+                    entry.look.size = file.size;
+                    PhotoFile dated;
+                    dated.path = file.path;
+                    ReadPhotoDate(dated);
+                    entry.ok = !dated.path.empty();
+                    entry.photo.date = dated.date;
+                    // Copying files can give them all the same file date, and
+                    // some names only have the day.
+                    const photodates::Date& date = dated.date;
+                    if (dated.source != DateSource::File &&
+                        (date.hour || date.minute || date.second)) {
+                        entry.look.taken =
+                            photodates::DaysFromDate(date.year, date.month,
+                                                     date.day) *
+                                86400 +
+                            date.hour * 3600 + date.minute * 60 + date.second;
+                    }
+                    filecheck::File opened(file.path);
+                    BY_HANDLE_FILE_INFORMATION info = {};
+                    if (opened.Ok() &&
+                        GetFileInformationByHandle(opened.Get(), &info)) {
+                        entry.identity = {info.dwVolumeSerialNumber,
+                                          info.nFileIndexHigh,
+                                          info.nFileIndexLow};
+                        entry.hasIdentity =
+                            info.nFileIndexHigh || info.nFileIndexLow;
+                    }
+                }
+                task.Add(1);
+            }
+        }
+        if (SUCCEEDED(com)) {
+            CoUninitialize();
+        }
+    };
+    std::vector<std::thread> threads;
+    unsigned count = std::clamp(std::thread::hardware_concurrency(), 2u, 6u);
+    for (unsigned i = 1; i < count && i < found.size(); i++) {
+        threads.emplace_back(work);
+    }
+    work();
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    if (task.cancel) {
+        return;
+    }
+
+    // Newest first
+    std::stable_sort(found.begin(), found.end(),
+                     [](const Found& a, const Found& b) {
+                         auto key = [](const photodates::Date& d) {
+                             return std::make_tuple(d.year, d.month, d.day,
+                                                    d.hour, d.minute, d.second);
+                         };
+                         return key(a.photo.date) > key(b.photo.date);
+                     });
+    std::set<Identity> seen;
+    size_t target = SIZE_MAX;
+    // The target first, so another name for it isn't what stays in the list.
+    for (const Found& entry : found) {
+        if (entry.ok && entry.hasIdentity &&
+            entry.photo.file.path == search.places.target) {
+            seen.insert(entry.identity);
+        }
+    }
+    for (Found& entry : found) {
+        bool isTarget = !search.places.target.empty() &&
+                        entry.photo.file.path == search.places.target;
+        if (!entry.ok) {
+            search.unreadable++;
+            continue;
+        }
+        if (entry.hasIdentity && !isTarget &&
+            !seen.insert(entry.identity).second) {
+            continue;  // Another name for a file that is already there
+        }
+        if (isTarget) {
+            target = search.photos.size();
+        }
+        search.photos.push_back(std::move(entry.photo));
+        search.looks.push_back(entry.look);
+    }
+    for (int i = 0; i < static_cast<int>(similar::Match::Count); i++) {
+        auto match = static_cast<similar::Match>(i);
+        if (search.places.target.empty()) {
+            search.groups[i] = similar::Group(
+                search.looks, match, [&] { return task.cancel.load(); });
+        } else if (target != SIZE_MAX) {
+            auto like = similar::Like(search.looks, target, match);
+            if (like.size() > 1) {
+                search.groups[i] = {std::move(like)};
+            }
+        }
+    }
+}
+
+// Reads the pictures that are in view, in the background.
+class ThumbLoader {
+   public:
+    struct Thumb {
+        HBITMAP bitmap = nullptr;  // None if it can't be read
+        SIZE size = {};
+        ~Thumb() {
+            if (bitmap) {
+                DeleteObject(bitmap);
+            }
+        }
+    };
+
+    ThumbLoader(HWND window, const std::vector<SimilarPhoto>& photos, int side)
+        : window_(window), photos_(photos), side_(side) {
+        for (int i = 0; i < 3; i++) {
+            threads_.emplace_back([this] { Work(); });
+        }
+    }
+    ~ThumbLoader() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        for (std::thread& thread : threads_) {
+            thread.join();
+        }
+        MSG msg;
+        while (PeekMessageW(&msg, window_, kThumbReady, kThumbReady,
+                            PM_REMOVE)) {
+            delete reinterpret_cast<Thumb*>(msg.lParam);
+        }
+    }
+    ThumbLoader(const ThumbLoader&) = delete;
+    ThumbLoader& operator=(const ThumbLoader&) = delete;
+
+    // Forgets what was wanted before: it may be out of view by now.
+    void Want(std::vector<size_t> photos) {
+        {
+            std::lock_guard lock(mutex_);
+            std::erase_if(photos, [&](size_t i) { return busy_.count(i); });
+            wanted_.assign(photos.begin(), photos.end());
+        }
+        wake_.notify_all();
+    }
+    // The window has what was sent.
+    void Received(size_t photo) {
+        std::lock_guard lock(mutex_);
+        busy_.erase(photo);
+    }
+
+   private:
+    void Work() {
+        HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            ComPtr<IWICImagingFactory> factory;
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()));
+            std::vector<BYTE> pixels;
+            for (;;) {
+                size_t photo;
+                {
+                    std::unique_lock lock(mutex_);
+                    wake_.wait(lock,
+                               [this] { return stop_ || !wanted_.empty(); });
+                    if (stop_) {
+                        break;
+                    }
+                    photo = wanted_.front();
+                    wanted_.pop_front();
+                    busy_.insert(photo);
+                }
+                auto thumb = std::make_unique<Thumb>();
+                UINT width, height;
+                if (factory &&
+                    ReadSmallPicture(factory.Get(), photos_[photo].file.path,
+                                     side_, pixels, thumb->size, width,
+                                     height)) {
+                    BITMAPINFO info = {};
+                    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+                    info.bmiHeader.biWidth = thumb->size.cx;
+                    info.bmiHeader.biHeight = -thumb->size.cy;
+                    info.bmiHeader.biPlanes = 1;
+                    info.bmiHeader.biBitCount = 32;
+                    void* bits = nullptr;
+                    thumb->bitmap = CreateDIBSection(
+                        nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+                    if (thumb->bitmap) {
+                        memcpy(bits, pixels.data(), pixels.size());
+                    }
+                }
+                if (PostMessageW(window_, kThumbReady, photo,
+                                 reinterpret_cast<LPARAM>(thumb.get()))) {
+                    thumb.release();
+                }
+            }
+        }
+        if (SUCCEEDED(com)) {
+            CoUninitialize();
+        }
+    }
+
+    HWND window_;
+    const std::vector<SimilarPhoto>& photos_;
+    int side_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<size_t> wanted_;
+    std::set<size_t> busy_;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
+};
+
+struct SimilarDialog {
+    struct Tile {
+        RECT rc;  // In the whole list, before scrolling
+        size_t photo;
+        size_t group;
+    };
+    struct Title {
+        RECT rc;
+        RECT link;
+        std::wstring text;
+        size_t group;
+    };
+    HWND window = nullptr;
+    HWND grid = nullptr;
+    HWND matchButton = nullptr;
+    HWND select = nullptr;
+    HWND remove = nullptr;
+    HWND close = nullptr;
+    HFONT headingFont = nullptr;
+    RECT headingRect = {};
+    RECT hintRect = {};
+    RECT summaryRect = {};
+    std::wstring heading;
+    std::wstring summary;
+    std::wstring leftOut;
+    SimilarSearch* search = nullptr;
+    similar::Match match = similar::Match::Normal;
+    std::vector<bool> chosen;  // By photo
+    std::vector<size_t> best;  // By group
+    std::vector<Tile> tiles;
+    std::vector<Title> titles;
+    std::map<size_t, std::unique_ptr<ThumbLoader::Thumb>> thumbs;
+    std::unique_ptr<ThumbLoader> loader;
+    int contentHeight = 0;
+    int scroll = 0;
+    int wheel = 0;
+    int focus = 0;       // A tile
+    int hotTitle = -1;   // The one whose link the mouse is on
+    bool clickChanged = false;
+    bool done = false;
+    bool apply = false;
+
+    const PhotoGroups& Groups() const {
+        return search->groups[static_cast<int>(match)];
+    }
+};
+
+PCWSTR kMatchNames[] = {L"Same picture", L"Similar shots", L"Loosely alike"};
+
+int SimilarPictureHeight() { return S(140); }
+
+void ScrollSimilar(SimilarDialog& dialog, int to) {
+    RECT rc;
+    GetClientRect(dialog.grid, &rc);
+    int most = std::max(0, dialog.contentHeight - static_cast<int>(rc.bottom));
+    dialog.scroll = std::clamp(to, 0, most);
+    SCROLLINFO info = {sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS |
+                                         SIF_DISABLENOSCROLL};
+    info.nMax = std::max(0, dialog.contentHeight - 1);
+    info.nPage = rc.bottom;
+    info.nPos = dialog.scroll;
+    SetScrollInfo(dialog.grid, SB_VERT, &info, TRUE);
+    InvalidateRect(dialog.grid, nullptr, FALSE);
+}
+
+// Places the groups below each other, and each one's photos in rows.
+void LayoutSimilar(SimilarDialog& dialog) {
+    RECT rc;
+    GetClientRect(dialog.grid, &rc);
+    dialog.tiles.clear();
+    dialog.titles.clear();
+    int pad = S(12);
+    int gap = S(10);
+    int width = std::max(static_cast<int>(rc.right), S(300)) - 2 * pad;
+    int columns = std::max(1, (width + gap) / (S(180) + gap));
+    int tileWidth = (width + gap) / columns - gap;
+    int tileHeight = SimilarPictureHeight() + S(68);
+    int y = pad;
+    const PhotoGroups& groups = dialog.Groups();
+    for (size_t i = 0; i < groups.size(); i++) {
+        const auto& photos = dialog.search->photos;
+        auto dated = [&](size_t photo) {
+            return PhotoDateText(photos[photo].date);
+        };
+        std::wstring first = dated(groups[i].front());
+        std::wstring last = dated(groups[i].back());
+        SimilarDialog::Title title = {};
+        title.group = i;
+        title.rc = {pad, y, pad + width, y + S(30)};
+        title.link = {pad + width - S(150), y, pad + width, y + S(30)};
+        title.text = CountLarge(groups[i].size(), L"photo", L"photos") +
+                     L"  \u00B7  " + first;
+        if (first != last && dialog.search->places.target.empty()) {
+            title.text += L" and " + last;
+            if (groups[i].size() > 2) {
+                title.text = CountLarge(groups[i].size(), L"photo", L"photos") +
+                             L"  \u00B7  " + last + L" to " + first;
+            }
+        }
+        dialog.titles.push_back(std::move(title));
+        y += S(34);
+        for (size_t j = 0; j < groups[i].size(); j++) {
+            int column = static_cast<int>(j % columns);
+            if (j && column == 0) {
+                y += tileHeight + gap;
+            }
+            int x = pad + column * (tileWidth + gap);
+            dialog.tiles.push_back(
+                {{x, y, x + tileWidth, y + tileHeight}, groups[i][j], i});
+        }
+        y += tileHeight + S(20);
+    }
+    dialog.contentHeight = y;
+    dialog.focus = std::clamp(dialog.focus, 0,
+                              std::max(0, static_cast<int>(dialog.tiles.size()) - 1));
+}
+
+void UpdateSimilar(SimilarDialog& dialog, bool lastOne = false) {
+    int count = 0;
+    ULONGLONG bytes = 0;
+    for (size_t i = 0; i < dialog.chosen.size(); i++) {
+        if (dialog.chosen[i]) {
+            count++;
+            bytes += dialog.search->photos[i].file.size;
+        }
+    }
+    if (count == 0) {
+        dialog.summary = dialog.leftOut.empty()
+                             ? L"Nothing is selected yet."
+                             : L"Nothing is selected yet. " + dialog.leftOut;
+    } else {
+        dialog.summary = CountText(count, L"photo", L"photos") +
+                         L" selected, " + FormatBytes(bytes) + L".";
+    }
+    if (lastOne) {
+        dialog.summary = L"One photo of each group always stays. " +
+                         (count ? dialog.summary : L"");
+        MessageBeep(MB_ICONINFORMATION);
+    }
+    EnableWindow(dialog.remove, count > 0);
+    InvalidateRect(dialog.grid, nullptr, FALSE);
+    InvalidateRect(dialog.window, &dialog.summaryRect, FALSE);
+}
+
+// For the groups at the current match.
+void RefreshSimilar(SimilarDialog& dialog) {
+    const PhotoGroups& groups = dialog.Groups();
+    size_t count = 0;
+    dialog.best.clear();
+    for (const auto& group : groups) {
+        count += group.size();
+        dialog.best.push_back(similar::Best(dialog.search->looks, group));
+    }
+    const std::wstring& target = dialog.search->places.target;
+    if (groups.empty()) {
+        dialog.heading = L"No photos are this much alike";
+    } else if (!target.empty()) {
+        dialog.heading =
+            CountLarge(count - 1, L"photo looks", L"photos look") +
+            L" like \"" + ShortName(FileNameOf(target), 40) + L"\"";
+    } else {
+        dialog.heading = CountLarge(count, L"photo", L"photos") + L" in " +
+                         CountLarge(groups.size(), L"group", L"groups") +
+                         L" look alike";
+    }
+    dialog.chosen.assign(dialog.search->photos.size(), false);
+    SetWindowTextW(dialog.matchButton,
+                   (std::wstring(L"Match: ") +
+                    kMatchNames[static_cast<int>(dialog.match)])
+                       .c_str());
+    EnableWindow(dialog.select, !groups.empty());
+    dialog.focus = 0;
+    dialog.hotTitle = -1;
+    LayoutSimilar(dialog);
+    ScrollSimilar(dialog, 0);
+    InvalidateRect(dialog.window, nullptr, FALSE);
+    InvalidateRect(dialog.matchButton, nullptr, FALSE);
+    InvalidateRect(dialog.select, nullptr, FALSE);
+    UpdateSimilar(dialog);
+}
+
+// What screen readers read out for the photo that has the focus.
+void DescribeSimilar(SimilarDialog& dialog) {
+    std::wstring text = L"No photos";
+    if (dialog.focus < static_cast<int>(dialog.tiles.size())) {
+        const auto& tile = dialog.tiles[dialog.focus];
+        text = FileNameOf(dialog.search->photos[tile.photo].file.path) +
+               (dialog.chosen[tile.photo] ? L", selected" : L", not selected") +
+               (dialog.best[tile.group] == tile.photo ? L", best" : L"") +
+               L", group " + std::to_wstring(tile.group + 1);
+    }
+    SetWindowTextW(dialog.grid, text.c_str());
+}
+
+bool ToggleSimilar(SimilarDialog& dialog, int index) {
+    if (index < 0 || index >= static_cast<int>(dialog.tiles.size())) {
+        return false;
+    }
+    const auto& tile = dialog.tiles[index];
+    const std::vector<size_t>& group = dialog.Groups()[tile.group];
+    dialog.chosen[tile.photo] = !dialog.chosen[tile.photo];
+    bool all = std::all_of(group.begin(), group.end(),
+                           [&](size_t photo) { return dialog.chosen[photo]; });
+    if (all) {
+        dialog.chosen[tile.photo] = false;
+    }
+    UpdateSimilar(dialog, all);
+    return !all;
+}
+
+void KeepOnly(SimilarDialog& dialog, size_t group, size_t keep) {
+    for (size_t photo : dialog.Groups()[group]) {
+        dialog.chosen[photo] = photo != keep;
+    }
+}
+
+bool OnlyBestIsKept(const SimilarDialog& dialog, size_t group) {
+    const auto& photos = dialog.Groups()[group];
+    return std::all_of(photos.begin(), photos.end(), [&](size_t photo) {
+        return dialog.chosen[photo] == (photo != dialog.best[group]);
+    });
+}
+
+// The link above a group
+void ToggleKeepBest(SimilarDialog& dialog, size_t group) {
+    if (OnlyBestIsKept(dialog, group)) {
+        for (size_t photo : dialog.Groups()[group]) {
+            dialog.chosen[photo] = false;
+        }
+    } else {
+        KeepOnly(dialog, group, dialog.best[group]);
+    }
+    UpdateSimilar(dialog);
+}
+
+void OpenSimilar(SimilarDialog& dialog, int index) {
+    if (index >= 0 && index < static_cast<int>(dialog.tiles.size())) {
+        ShellExecuteW(
+            dialog.window, nullptr,
+            dialog.search->photos[dialog.tiles[index].photo].file.path.c_str(),
+            nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+// Asks for the pictures in view and just below, and lets go of others when
+// there are many.
+void LoadSimilarThumbs(SimilarDialog& dialog) {
+    RECT rc;
+    GetClientRect(dialog.grid, &rc);
+    std::vector<size_t> wanted;
+    std::set<size_t> near_;
+    for (const auto& tile : dialog.tiles) {
+        int top = tile.rc.top - dialog.scroll;
+        int bottom = tile.rc.bottom - dialog.scroll;
+        if (bottom > -2 * rc.bottom && top < 3 * rc.bottom) {
+            near_.insert(tile.photo);
+        }
+        if (bottom > 0 && top < rc.bottom * 3 / 2 &&
+            !dialog.thumbs.count(tile.photo)) {
+            wanted.push_back(tile.photo);
+        }
+    }
+    if (dialog.thumbs.size() > 300) {
+        std::erase_if(dialog.thumbs, [&](const auto& entry) {
+            return !near_.count(entry.first);
+        });
+    }
+    if (dialog.loader) {
+        dialog.loader->Want(std::move(wanted));
+    }
+}
+
+void FrameTile(HDC dc, RECT rc, COLORREF color, int thickness) {
+    HBRUSH brush = CreateSolidBrush(color);
+    for (int i = 0; i < thickness; i++) {
+        FrameRect(dc, &rc, brush);
+        InflateRect(&rc, -1, -1);
+    }
+    DeleteObject(brush);
+}
+
+void PaintSimilarTile(SimilarDialog& dialog, HDC dc, int index) {
+    const auto& tile = dialog.tiles[index];
+    const SimilarPhoto& photo = dialog.search->photos[tile.photo];
+    bool chosen = dialog.chosen[tile.photo];
+    RECT rc = tile.rc;
+    OffsetRect(&rc, 0, -dialog.scroll);
+    RECT picture = {rc.left, rc.top, rc.right,
+                    rc.top + SimilarPictureHeight()};
+    FillRect(dc, &picture, g.barBrush);
+    auto thumb = dialog.thumbs.find(tile.photo);
+    if (thumb != dialog.thumbs.end() && !thumb->second->bitmap) {
+        DrawGlyph(dc, kGlyphPicture, g.iconFont, picture, g.colors.subtle);
+    } else if (thumb != dialog.thumbs.end()) {
+        SIZE size = thumb->second->size;
+        int width = picture.right - picture.left;
+        int height = picture.bottom - picture.top;
+        double scale = std::min({1.0, static_cast<double>(width) / size.cx,
+                                 static_cast<double>(height) / size.cy});
+        int w = std::max(1, static_cast<int>(size.cx * scale));
+        int h = std::max(1, static_cast<int>(size.cy * scale));
+        HDC memory = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(memory, thumb->second->bitmap);
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0,
+                               static_cast<BYTE>(chosen ? 90 : 255), 0};
+        AlphaBlend(dc, picture.left + (width - w) / 2,
+                   picture.top + (height - h) / 2, w, h, memory, 0, 0, size.cx,
+                   size.cy, blend);
+        SelectObject(memory, old);
+        DeleteDC(memory);
+    }
+
+    RECT box = {picture.left + S(6), picture.top + S(6), picture.left + S(32),
+                picture.top + S(32)};
+    FillRect(dc, &box, g.editBrush);
+    DrawGlyph(dc, chosen ? kGlyphCheckboxChecked : kGlyphCheckbox, g.iconFont,
+              box, chosen ? g.colors.accent : g.colors.text);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    if (dialog.best[tile.group] == tile.photo) {
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, L"Best", 4, &size);
+        RECT badge = {picture.right - S(6) - size.cx - S(16),
+                      picture.top + S(6), picture.right - S(6),
+                      picture.top + S(30)};
+        HBRUSH brush = CreateSolidBrush(g.colors.accent);
+        FillRect(dc, &badge, brush);
+        DeleteObject(brush);
+        SetTextColor(dc, g.colors.onAccent);
+        DrawTextW(dc, L"Best", -1, &badge,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    std::wstring folder = FolderOf(photo.file.path);
+    std::wstring lines[] = {
+        FileNameOf(photo.file.path),
+        std::to_wstring(photo.width) + L" \u00D7 " +
+            std::to_wstring(photo.height) + L"  \u00B7  " +
+            FormatBytes(photo.file.size),
+        folder.size() <= 3 ? folder : FileNameOf(folder)};
+    RECT line = {rc.left + S(2), picture.bottom + S(4), rc.right - S(2),
+                 picture.bottom + S(24)};
+    for (int i = 0; i < 3; i++) {
+        SetTextColor(dc, i == 0 && !chosen ? g.colors.text : g.colors.subtle);
+        DrawTextW(dc, lines[i].c_str(), -1, &line,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        OffsetRect(&line, 0, S(20));
+    }
+    SelectObject(dc, oldFont);
+    if (index == dialog.focus && GetFocus() == dialog.grid) {
+        InflateRect(&rc, S(3), S(3));
+        FrameTile(dc, rc, g.colors.accent, S(2));
+    }
+}
+
+void PaintSimilar(SimilarDialog& dialog, HDC target) {
+    RECT rc;
+    GetClientRect(dialog.grid, &rc);
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1L, rc.right),
+                                            std::max(1L, rc.bottom));
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+    FillRect(dc, &rc, g.editBrush);
+    SetBkMode(dc, TRANSPARENT);
+    SetStretchBltMode(dc, HALFTONE);
+    UINT format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+    if (dialog.tiles.empty()) {
+        SetTextColor(dc, g.colors.subtle);
+        HGDIOBJ old = SelectObject(dc, g.textFont);
+        DrawTextW(dc, L"Choose a looser match below to see more.", -1, &rc,
+                  format | DT_CENTER);
+        SelectObject(dc, old);
+    }
+    for (size_t i = 0; i < dialog.titles.size(); i++) {
+        const auto& title = dialog.titles[i];
+        RECT line = title.rc;
+        RECT link = title.link;
+        OffsetRect(&line, 0, -dialog.scroll);
+        OffsetRect(&link, 0, -dialog.scroll);
+        if (line.bottom <= 0 || line.top >= rc.bottom) {
+            continue;
+        }
+        line.right = link.left;
+        HGDIOBJ old = SelectObject(dc, g.boldFont);
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, title.text.c_str(), -1, &line, format | DT_LEFT);
+        SelectObject(dc, g.textFont);
+        if (static_cast<int>(i) == dialog.hotTitle) {
+            HBRUSH brush = CreateSolidBrush(g.colors.hover);
+            FillRect(dc, &link, brush);
+            DeleteObject(brush);
+        }
+        SetTextColor(dc, g.colors.accent);
+        link.right -= S(8);
+        DrawTextW(dc,
+                  OnlyBestIsKept(dialog, title.group) ? L"Keep all"
+                                                      : L"Keep only the best",
+                  -1, &link, format | DT_RIGHT);
+        SelectObject(dc, old);
+    }
+    for (int i = 0; i < static_cast<int>(dialog.tiles.size()); i++) {
+        const RECT& tile = dialog.tiles[i].rc;
+        if (tile.bottom + S(4) > dialog.scroll &&
+            tile.top - S(4) < dialog.scroll + rc.bottom) {
+            PaintSimilarTile(dialog, dc, i);
+        }
+    }
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+// Moves the focus and brings that photo into view.
+void FocusSimilar(SimilarDialog& dialog, int index) {
+    if (dialog.tiles.empty()) {
+        return;
+    }
+    dialog.focus =
+        std::clamp(index, 0, static_cast<int>(dialog.tiles.size()) - 1);
+    RECT rc;
+    GetClientRect(dialog.grid, &rc);
+    const auto& tile = dialog.tiles[dialog.focus];
+    int top = static_cast<int>(tile.rc.top) - S(46);
+    int to = dialog.scroll;
+    if (tile.rc.bottom + S(12) > to + rc.bottom) {
+        to = tile.rc.bottom + S(12) - rc.bottom;
+    }
+    if (top < to) {
+        to = top;
+    }
+    ScrollSimilar(dialog, to);
+    DescribeSimilar(dialog);
+}
+
+// The photo above or below: the closest one in the next row of that direction.
+int SimilarRowFrom(const SimilarDialog& dialog, int index, int direction) {
+    const auto& tiles = dialog.tiles;
+    int count = static_cast<int>(tiles.size());
+    int row = -1;
+    int best = index;
+    for (int i = index + direction; i >= 0 && i < count; i += direction) {
+        if (tiles[i].rc.top == tiles[index].rc.top) {
+            continue;
+        }
+        if (row >= 0 && tiles[i].rc.top != row) {
+            break;
+        }
+        if (row < 0 || std::abs(tiles[i].rc.left - tiles[index].rc.left) <
+                           std::abs(tiles[best].rc.left - tiles[index].rc.left)) {
+            best = i;
+        }
+        row = tiles[i].rc.top;
+    }
+    return best;
+}
+
+LRESULT CALLBACK SimilarGridProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                 LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<SimilarDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog || !dialog->grid) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    POINT at = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) + dialog->scroll};
+    auto tileAt = [&] {
+        for (int i = 0; i < static_cast<int>(dialog->tiles.size()); i++) {
+            if (PtInRect(&dialog->tiles[i].rc, at)) {
+                return i;
+            }
+        }
+        return -1;
+    };
+    auto linkAt = [&] {
+        for (int i = 0; i < static_cast<int>(dialog->titles.size()); i++) {
+            if (PtInRect(&dialog->titles[i].link, at)) {
+                return i;
+            }
+        }
+        return -1;
+    };
+    RECT rc;
+    GetClientRect(hWnd, &rc);
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            PaintSimilar(*dialog, dc);
+            EndPaint(hWnd, &ps);
+            LoadSimilarThumbs(*dialog);
+            return 0;
+        }
+        case kThumbReady:
+            dialog->thumbs[wParam].reset(
+                reinterpret_cast<ThumbLoader::Thumb*>(lParam));
+            if (dialog->loader) {
+                dialog->loader->Received(wParam);
+            }
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+            DescribeSimilar(*dialog);
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_GETDLGCODE: {
+            auto* msg = reinterpret_cast<MSG*>(lParam);
+            return DLGC_WANTARROWS |
+                   (msg && msg->message == WM_KEYDOWN && msg->wParam == VK_RETURN
+                        ? DLGC_WANTMESSAGE
+                        : 0);
+        }
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            SetFocus(hWnd);
+            bool twice = uMsg == WM_LBUTTONDBLCLK;
+            int link = linkAt();
+            if (link >= 0) {
+                ToggleKeepBest(*dialog, dialog->titles[link].group);
+                return 0;
+            }
+            int tile = tileAt();
+            if (tile < 0) {
+                return 0;
+            }
+            const RECT& place = dialog->tiles[tile].rc;
+            bool onBox = at.x < place.left + S(36) && at.y < place.top + S(36);
+            if (twice && !onBox && tile == dialog->focus) {
+                if (dialog->clickChanged) {
+                    ToggleSimilar(*dialog, tile);  // As before the first click
+                }
+                OpenSimilar(*dialog, tile);
+                return 0;
+            }
+            dialog->focus = tile;
+            dialog->clickChanged = ToggleSimilar(*dialog, tile);
+            DescribeSimilar(*dialog);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            int link = linkAt();
+            if (link != dialog->hotTitle) {
+                dialog->hotTitle = link;
+                InvalidateRect(hWnd, nullptr, FALSE);
+                TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hWnd, 0};
+                TrackMouseEvent(&track);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (dialog->hotTitle >= 0) {
+                dialog->hotTitle = -1;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_MOUSEWHEEL: {
+            dialog->wheel -= GET_WHEEL_DELTA_WPARAM(wParam) * S(120);
+            int by = dialog->wheel / WHEEL_DELTA;
+            dialog->wheel -= by * WHEEL_DELTA;
+            ScrollSimilar(*dialog, dialog->scroll + by);
+            return 0;
+        }
+        case WM_VSCROLL: {
+            SCROLLINFO info = {sizeof(info), SIF_TRACKPOS};
+            GetScrollInfo(hWnd, SB_VERT, &info);
+            int to = dialog->scroll;
+            switch (LOWORD(wParam)) {
+                case SB_LINEUP: to -= S(40); break;
+                case SB_LINEDOWN: to += S(40); break;
+                case SB_PAGEUP: to -= rc.bottom - S(40); break;
+                case SB_PAGEDOWN: to += rc.bottom - S(40); break;
+                case SB_THUMBTRACK:
+                case SB_THUMBPOSITION: to = info.nTrackPos; break;
+                case SB_TOP: to = 0; break;
+                case SB_BOTTOM: to = dialog->contentHeight; break;
+            }
+            ScrollSimilar(*dialog, to);
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            int last = static_cast<int>(dialog->tiles.size()) - 1;
+            int focus = dialog->focus;
+            if (last < 0) {
+                return 0;
+            }
+            switch (wParam) {
+                case VK_LEFT: FocusSimilar(*dialog, focus - 1); break;
+                case VK_RIGHT: FocusSimilar(*dialog, focus + 1); break;
+                case VK_UP:
+                    FocusSimilar(*dialog, SimilarRowFrom(*dialog, focus, -1));
+                    break;
+                case VK_DOWN:
+                    FocusSimilar(*dialog, SimilarRowFrom(*dialog, focus, 1));
+                    break;
+                case VK_PRIOR:
+                    for (int i = 0; i < 3; i++) {
+                        focus = SimilarRowFrom(*dialog, focus, -1);
+                    }
+                    FocusSimilar(*dialog, focus);
+                    break;
+                case VK_NEXT:
+                    for (int i = 0; i < 3; i++) {
+                        focus = SimilarRowFrom(*dialog, focus, 1);
+                    }
+                    FocusSimilar(*dialog, focus);
+                    break;
+                case VK_HOME: FocusSimilar(*dialog, 0); break;
+                case VK_END: FocusSimilar(*dialog, last); break;
+                case VK_SPACE:
+                    ToggleSimilar(*dialog, focus);
+                    DescribeSimilar(*dialog);
+                    break;
+                case VK_RETURN: OpenSimilar(*dialog, focus); break;
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void ChooseSimilarMatch(SimilarDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    PCWSTR notes[] = {L"Smaller, edited or saved again",
+                      L"Also shots of the same thing", L"May include others"};
+    for (int i = 0; i < static_cast<int>(similar::Match::Count); i++) {
+        AppendMenuItem(menu, 1 + i,
+                       (std::wstring(kMatchNames[i]) + L"\t" + notes[i]).c_str(),
+                       i == static_cast<int>(dialog.match), true);
+    }
+    if (int command =
+            ShowPhotosMenu(menu, dialog.matchButton, dialog.window)) {
+        auto match = static_cast<similar::Match>(command - 1);
+        if (match != dialog.match) {
+            dialog.match = match;
+            WriteIniInt(L"SimilarMatch", command - 1);
+            RefreshSimilar(dialog);
+        }
+    }
+}
+
+void ShowSimilarSelectMenu(SimilarDialog& dialog) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, L"All but the best of each group");
+    AppendMenuW(menu, MF_STRING, 2, L"All but the newest");
+    AppendMenuW(menu, MF_STRING, 3, L"All but the oldest");
+    const std::wstring& target = dialog.search->places.target;
+    if (!target.empty()) {
+        AppendMenuW(menu, MF_STRING, 4, L"All but the photo you right-clicked");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 5, L"None");
+    int command = ShowPhotosMenu(menu, dialog.select, dialog.window);
+    if (command == 0) {
+        return;
+    }
+    const PhotoGroups& groups = dialog.Groups();
+    for (size_t i = 0; i < groups.size(); i++) {
+        // Photos are numbered from new to old.
+        size_t keep = dialog.best[i];
+        if (command == 2) {
+            keep = *std::min_element(groups[i].begin(), groups[i].end());
+        } else if (command == 3) {
+            keep = *std::max_element(groups[i].begin(), groups[i].end());
+        } else if (command == 4) {
+            keep = groups[i].front();
+        }
+        KeepOnly(dialog, i, keep);
+    }
+    if (command == 5) {
+        dialog.chosen.assign(dialog.chosen.size(), false);
+    }
+    UpdateSimilar(dialog);
+}
+
+LRESULT CALLBACK SimilarWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog =
+        reinterpret_cast<SimilarDialog*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                        DT_END_ELLIPSIS | DT_NOPREFIX;
+            SetTextColor(dc, g.colors.text);
+            HGDIOBJ oldFont = SelectObject(dc, dialog->headingFont);
+            DrawTextW(dc, dialog->heading.c_str(), -1, &dialog->headingRect,
+                      line);
+            SelectObject(dc, g.textFont);
+            DrawTextW(dc, dialog->summary.c_str(), -1, &dialog->summaryRect,
+                      line);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc,
+                      L"Click the photos you don't need. Double-click one to "
+                      L"see it at full size.",
+                      -1, &dialog->hintRect, line);
+            SelectObject(dc, oldFont);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                switch (LOWORD(wParam)) {
+                    case ID_SIMILAR_MATCH:
+                        ChooseSimilarMatch(*dialog);
+                        break;
+                    case ID_SIMILAR_SELECT:
+                        ShowSimilarSelectMenu(*dialog);
+                        break;
+                    case ID_SIMILAR_DELETE:
+                        dialog->apply = true;
+                        dialog->done = true;
+                        break;
+                    case ID_SIMILAR_CLOSE:
+                        dialog->done = true;
+                        break;
+                }
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows the photos. Returns true if the picked ones should go.
+bool ShowSimilarWindow(SimilarDialog& dialog) {
+    LOGFONTW headingFont = {};
+    GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
+    headingFont.lfHeight = headingFont.lfHeight * 4 / 3;
+    headingFont.lfWeight = FW_SEMIBOLD;
+    dialog.headingFont = CreateFontIndirectW(&headingFont);
+
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int margin = S(24);
+    int buttonHeight = S(34);
+    int width = std::max(
+        S(760),
+        std::min(S(1280), static_cast<int>(owner.right - owner.left) - S(80)));
+    int inner = width - 2 * margin;
+    int y = margin;
+    dialog.headingRect = {margin, y, width - margin, y + S(32)};
+    y += S(34);
+    dialog.hintRect = {margin, y, width - margin, y + S(24)};
+    y += S(34);
+    int gridTop = y;
+    int gridHeight = std::max(
+        S(280),
+        std::min(S(760), static_cast<int>(owner.bottom - owner.top) - S(280)));
+    y += gridHeight + S(10);
+    dialog.summaryRect = {margin, y, width - margin, y + S(24)};
+    y += S(36);
+    int buttonsTop = y;
+    y += buttonHeight + margin;
+
+    RECT frame = {0, 0, width, y};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
+    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kSimilarClass,
+        L"Similar photos",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x,
+        std::max(static_cast<int>(owner.top), top), frameWidth, frameHeight,
+        g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.headingFont);
+        return false;
+    }
+    StyleDialogWindow(dialog.window, false);
+
+    dialog.grid = CreateWindowExW(
+        0, kSimilarGridClass, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL, margin, gridTop, inner,
+        gridHeight, dialog.window, nullptr, g.instance, &dialog);
+    if (g.dark) {
+        SetWindowTheme(dialog.grid, L"DarkMode_Explorer", nullptr);
+    }
+
+    // As wide as its longest name.
+    dialog.matchButton =
+        CreateButton(dialog.window, ID_SIMILAR_MATCH, kGlyphPicture,
+                     L"Match: Loosely alike", nullptr);
+    dialog.select = CreateButton(dialog.window, ID_SIMILAR_SELECT,
+                                 kGlyphCheckboxChecked, L"Select...", nullptr);
+    dialog.remove = CreateButton(dialog.window, ID_SIMILAR_DELETE, kGlyphDelete,
+                                 L"Move to Recycle Bin", nullptr);
+    dialog.close = CreateButton(dialog.window, ID_SIMILAR_CLOSE, kGlyphClose,
+                                L"Close", nullptr);
+    SetPropW(dialog.remove, L"primary", reinterpret_cast<HANDLE>(1));
+    int matchWidth = LabelButtonWidth(dialog.matchButton) + S(10);
+    int selectWidth = std::max(LabelButtonWidth(dialog.select), S(90));
+    int removeWidth = LabelButtonWidth(dialog.remove);
+    int closeWidth = std::max(LabelButtonWidth(dialog.close), S(90));
+    int right = width - margin;
+    struct {
+        HWND button;
+        int x;
+        int width;
+    } places[] = {
+        {dialog.matchButton, margin, matchWidth},
+        {dialog.select, margin + matchWidth + S(8), selectWidth},
+        {dialog.remove, right - closeWidth - S(8) - removeWidth, removeWidth},
+        {dialog.close, right - closeWidth, closeWidth},
+    };
+    HWND after = dialog.grid;
+    for (const auto& place : places) {
+        SetWindowPos(place.button, after, place.x, buttonsTop, place.width,
+                     buttonHeight, SWP_NOACTIVATE);
+        SetWindowLongPtrW(place.button, GWL_STYLE,
+                          GetWindowLongPtrW(place.button, GWL_STYLE) |
+                              WS_TABSTOP);
+        after = place.button;
+    }
+    dialog.loader = std::make_unique<ThumbLoader>(
+        dialog.grid, dialog.search->photos, S(260));
+    RefreshSimilar(dialog);
+
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    SetFocus(dialog.grid);
+
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            dialog.done = true;
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            GetParent(msg.hwnd) == dialog.window && msg.hwnd != dialog.grid) {
+            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            continue;
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    dialog.loader.reset();  // It mustn't have files open when they're deleted
+    dialog.thumbs.clear();
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.headingFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return false;
+    }
+    return dialog.apply;
+}
+
+// Moves the picked photos to the Recycle Bin and takes them out of the groups.
+// Returns false to stop there.
+bool RemoveSimilar(SimilarSearch& search, similar::Match match,
+                   const std::vector<bool>& picked) {
+    std::vector<duplicates::Group> groups;
+    std::vector<std::vector<bool>> chosen;
+    for (const auto& photos : search.groups[static_cast<int>(match)]) {
+        duplicates::Group group;
+        std::vector<bool> ticks;
+        for (size_t photo : photos) {
+            group.files.push_back(search.photos[photo].file);
+            ticks.push_back(picked[photo]);
+        }
+        groups.push_back(std::move(group));
+        chosen.push_back(std::move(ticks));
+    }
+    bool again = RemoveDuplicates(groups, chosen, true);
+    if (!again) {
+        return false;
+    }
+    for (PhotoGroups& level : search.groups) {
+        for (auto& group : level) {
+            std::erase_if(group, [&](size_t photo) {
+                return duplicates::IsGone(search.photos[photo].file.path);
+            });
+        }
+        std::erase_if(level, [](const auto& group) { return group.size() < 2; });
+    }
+    return true;
+}
+
+void FindSimilarIn(const std::vector<std::wstring>& folders,
+                   const std::vector<std::wstring>& files = {},
+                   const std::wstring& target = L"") {
+    auto search = std::make_shared<SimilarSearch>();
+    search->places.folders = duplicates::SeparateFolders(folders);
+    search->places.single = files;
+    search->places.target = target;
+    search->places.avoid = ProgramFolders();
+    if (RefuseProgramFolders(search->places,
+                             L"DualPane doesn't look for photos there")) {
+        return;
+    }
+    if (!RunFileTask(
+            L"Looking for similar photos", 0,
+            [search](FileTask& task) { LookAtPhotos(*search, task); },
+            L"Looking at each photo. Many photos can take a few minutes...")) {
+        return;
+    }
+
+    std::wstring leftOut;
+    if (search->onlineOnly) {
+        leftOut = CountText(static_cast<int>(search->onlineOnly),
+                            L"online-only photo was",
+                            L"online-only photos were") +
+                  L" left out.";
+    }
+    if (search->unreadable) {
+        leftOut += (leftOut.empty() ? L"" : L" ") +
+                   CountText(static_cast<int>(search->unreadable), L"photo",
+                             L"photos") +
+                   L" couldn't be read.";
+    }
+    auto nothing = [&] {
+        return std::all_of(std::begin(search->groups), std::end(search->groups),
+                           [](const PhotoGroups& groups) {
+                               return groups.empty();
+                           });
+    };
+    if (nothing()) {
+        std::wstring body = L"DualPane looked at " +
+                            CountText(static_cast<int>(search->looked),
+                                      L"photo", L"photos") +
+                            L", also in the folders inside.";
+        ShowMessage(target.empty() ? L"No similar photos found"
+                                   : L"No photos like \"" +
+                                         ShortName(FileNameOf(target), 50) +
+                                         L"\" found",
+                    leftOut.empty() ? body : body + L" " + leftOut,
+                    {{kGlyphCheck, L"Done"}});
+        return;
+    }
+    int level = std::clamp(
+        ReadIniInt(L"SimilarMatch", static_cast<int>(similar::Match::Normal)),
+        0, static_cast<int>(similar::Match::Count) - 1);
+    do {
+        SimilarDialog dialog;
+        dialog.search = search.get();
+        dialog.match = static_cast<similar::Match>(level);
+        dialog.leftOut = leftOut;
+        if (!ShowSimilarWindow(dialog)) {
+            return;
+        }
+        level = static_cast<int>(dialog.match);
+        if (!RemoveSimilar(*search, dialog.match, dialog.chosen)) {
+            return;
+        }
+        leftOut.clear();
+    } while (!nothing());
+}
+
+// From the ... menu: asks where to look.
+void ShowFindSimilar() {
+    Pane* pane = ActivePane();
+    std::vector<std::wstring> folders;
+    if (AskWhereToLook(L"Find similar photos", L"photos", folders)) {
+        FindSimilarIn(folders);
+    }
+    FocusView(pane);
+}
+
+void AddSimilarMenu(HMENU menu, const std::vector<std::wstring>& paths) {
+    if (paths.size() == 1 && IsFolderPath(paths[0])) {
+        AddCompactCommand(menu, kSimilarFind, L"Find similar photos in it",
+                          kGlyphPicture);
+        return;
+    }
+    auto photos = std::count_if(paths.begin(), paths.end(), IsComparablePhoto);
+    if (photos >= 1) {
+        AddCompactCommand(menu, kSimilarFind,
+                          paths.size() == 1 ? L"Find photos like this"
+                                            : L"Find similar photos in these",
+                          kGlyphPicture);
+    }
+}
+
+bool HandleSimilarCommand(UINT command,
+                          Pane* pane,
+                          const std::vector<std::wstring>& paths) {
+    if (command != kSimilarFind || paths.empty()) {
+        return false;
+    }
+    std::vector<std::wstring> folders;
+    std::vector<std::wstring> files;
+    SplitSelection(paths, folders, files);
+    if (paths.size() == 1 && files.size() == 1) {
+        // Look for photos like it in the open folder.
+        std::wstring open = TerminalFolder(pane);
+        FindSimilarIn({open.empty() ? FolderOf(files[0]) : open}, files,
+                      files[0]);
+    } else {
+        FindSimilarIn(folders, files);
+    }
+    FocusView(pane);
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Layout
 
 void LayoutPane(Pane* pane) {
@@ -16913,6 +18429,21 @@ bool RegisterClasses() {
     sizes.hCursor = LoadCursor(nullptr, IDC_ARROW);
     sizes.lpszClassName = kSizesClass;
     if (!RegisterClassExW(&sizes)) {
+        return false;
+    }
+
+    WNDCLASSEXW similarPhotos = {sizeof(similarPhotos)};
+    similarPhotos.lpfnWndProc = SimilarWndProc;
+    similarPhotos.hInstance = g.instance;
+    similarPhotos.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    similarPhotos.lpszClassName = kSimilarClass;
+    if (!RegisterClassExW(&similarPhotos)) {
+        return false;
+    }
+    similarPhotos.style = CS_DBLCLKS;
+    similarPhotos.lpfnWndProc = SimilarGridProc;
+    similarPhotos.lpszClassName = kSimilarGridClass;
+    if (!RegisterClassExW(&similarPhotos)) {
         return false;
     }
 
