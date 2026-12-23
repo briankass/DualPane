@@ -79,8 +79,17 @@ struct Edit {
     double volume = 1;
     bool fade = false;  // The sound, in and out
 
-    double Seconds() const { return end - start; }
+    // Leaves out the part from start to end, and keeps the rest of the video,
+    // which is `whole` seconds long.
+    bool cutOut = false;
+    double whole = 0;
+
+    double Seconds() const {
+        return cutOut ? std::max(0.0, whole - (end - start)) : end - start;
+    }
     double SavedSeconds() const { return Seconds() / speed; }
+    // Where a quick cut needs a picture that stands on its own
+    double KeyAt() const { return cutOut ? end : start; }
     // Whether the pictures or their times change
     bool ChangesPicture() const {
         return turn.Any() || cropped || speed != 1;
@@ -89,6 +98,20 @@ struct Edit {
         return speed != 1 || volume != 1 || fade;
     }
 };
+
+// Leaving out the start or end is the same as keeping the rest.
+inline Edit Simpler(Edit edit) {
+    if (edit.cutOut && edit.start < 0.05) {
+        edit.start = edit.end;
+        edit.end = edit.whole;
+        edit.cutOut = false;
+    } else if (edit.cutOut && edit.end > edit.whole - 0.05) {
+        edit.end = edit.start;
+        edit.start = 0;
+        edit.cutOut = false;
+    }
+    return edit;
+}
 
 struct Size {
     int width = 0;
@@ -360,7 +383,7 @@ inline bool CanCopy(const std::wstring& path) {
 // some kinds of files: they say how to show the pictures.
 inline bool CanCopy(const std::wstring& path, const Edit& edit) {
     if (!CanCopy(path) || edit.cropped || edit.speed != 1 ||
-        edit.turn.mirrored) {
+        edit.turn.mirrored || (edit.cutOut && edit.ChangesSound())) {
         return false;
     }
     std::wstring extension = Extension(path);
@@ -429,6 +452,12 @@ inline std::wstring ScaleFilter(int side) {
 inline std::wstring PictureFilter(const Edit& edit, const Info& info,
                                   int side) {
     std::wstring filter;
+    if (edit.cutOut) {
+        std::wstring from = Seconds(edit.start), to = Seconds(edit.end);
+        filter += L"select='lt(t," + from + L")+gte(t," + to +
+                  L")',setpts='PTS-if(gte(T," + to + L"),(" + to + L"-" + from +
+                  L")/TB,0)',";
+    }
     if (edit.turn.mirrored) {
         filter += L"hflip,";
     }
@@ -462,6 +491,15 @@ inline std::wstring SoundFilter(const Edit& edit) {
     auto add = [&](const std::wstring& more) {
         filter += (filter.empty() ? L"" : L",") + more;
     };
+    if (edit.cutOut) {
+        // Each side fades for a moment, so that there's no click between.
+        std::wstring from = Seconds(edit.start), to = Seconds(edit.end);
+        add(L"aresample=async=1:first_pts=0,asplit[p][q];[p]atrim=end=" + from +
+            L",afade=t=out:st=" + Seconds(edit.start - 0.01) +
+            L":d=0.01,apad=whole_dur=" + from + L"[r];[q]atrim=start=" + to +
+            L",asetpts=PTS-STARTPTS,afade=t=in:d=0.01[s];[r][s]"
+            L"concat=n=2:v=0:a=1");
+    }
     if (edit.speed != 1) {
         double speed = edit.speed;
         for (; speed < 0.5; speed *= 2) {
@@ -499,7 +537,7 @@ inline std::vector<std::wstring> Arguments(const std::wstring& input,
     };
     double nudge =
         edit.mode == Mode::Copy && edit.start > 0 ? edit.nudge : 0;
-    if (edit.start > 0) {
+    if (edit.start > 0 && !edit.cutOut) {  // Filters leave out the middle
         add({L"-ss", Seconds(edit.start + nudge)});
     }
     bool copy = edit.mode == Mode::Copy;
@@ -553,6 +591,26 @@ inline std::vector<std::wstring> Arguments(const std::wstring& input,
     }
     add({L"-progress", L"pipe:1", L"-nostats", output});
     return a;
+}
+
+// Saves the picture shown at this time as a JPG, turned and cropped.
+inline std::vector<std::wstring> PictureArguments(const std::wstring& input,
+                                                  const std::wstring& output,
+                                                  const Edit& edit,
+                                                  const Info& info, double at) {
+    Edit still = edit;
+    still.speed = 1;
+    still.cutOut = false;
+    // FFmpeg gives the first picture from this time on, and the one that's
+    // shown started a little earlier.
+    at -= 0.9 / (info.rate > 0 ? info.rate : 30);
+    // By way of RGB, as JPG has its own kind of colors.
+    return {L"-hide_banner", L"-nostdin", L"-y", L"-v", L"error", L"-ss",
+            Seconds(at), L"-i", input, L"-map", L"0:v:0", L"-frames:v", L"1",
+            L"-vf", PictureFilter(still, info, 0) +
+                        L",format=gbrp,scale=out_color_matrix=bt601:"
+                        L"out_range=pc,format=yuvj444p",
+            L"-map_metadata", L"-1", L"-q:v", L"2", output};
 }
 
 }  // namespace trim

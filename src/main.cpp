@@ -6808,6 +6808,10 @@ HMENU BuildConvertMenu(const std::vector<std::wstring>& files);
 bool HandleConvertCommand(UINT command,
                           Pane* pane,
                           const std::vector<std::wstring>& files);
+void AddResizeMenu(HMENU menu, const std::vector<std::wstring>& files);
+bool HandleResizeCommand(UINT command,
+                         Pane* pane,
+                         const std::vector<std::wstring>& files);
 void AddTrimMenu(HMENU menu, const std::vector<std::wstring>& files);
 bool HandleTrimCommand(UINT command,
                        Pane* pane,
@@ -7379,6 +7383,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         item->glyph = kGlyphConvertMenu;
         AddCompactItem(menu, 0, std::move(item), convert);
     }
+    AddResizeMenu(menu, filePaths);
     if (filePaths.size() == count) {  // Only files selected
         AddTrimMenu(menu, filePaths);
         AddCheckMenu(menu, pane, filePaths);
@@ -7417,6 +7422,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
 
     HWND owner = viewWindow ? viewWindow : source;
     if (HandleConvertCommand(command, pane, filePaths) ||
+        HandleResizeCommand(command, pane, filePaths) ||
         HandleTrimCommand(command, pane, filePaths) ||
         HandleCheckCommand(command, pane, filePaths) ||
         HandleLocksCommand(command, allPaths) ||
@@ -10074,6 +10080,7 @@ struct ConvertJob {
     std::wstring suffix;                   // Added to the name
     std::shared_ptr<const TrimWork> trim;  // Set to trim a video or shrink it
     std::shared_ptr<const join::Plan> join;  // Set to join videos
+    int resize = 0;  // Set to make a picture smaller: its new longest side
 };
 
 struct ConvertState {
@@ -10090,7 +10097,7 @@ struct ConvertState {
     int64_t duration = -1;   // Its length (µs), if known
     ULONGLONG batchStart = 0;  // GetTickCount64 when the work list started
     std::wstring current;
-    bool saving = false;  // Trimming rather than converting
+    PCWSTR doing = L"";  // The panel's title
     std::vector<std::wstring> failures;
     std::vector<std::wstring> outputs;
     bool cancelled = false;
@@ -10192,13 +10199,50 @@ void TurnUpright(IWICImagingFactory* factory,
     }
 }
 
+// When a photo was taken, as its camera wrote it ("2024:05:01 12:30:00"), or
+// empty.
+std::wstring PictureTaken(IWICBitmapFrameDecode* frame) {
+    std::wstring taken;
+    ComPtr<IWICMetadataQueryReader> metadata;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(metadata.Put()))) {
+        for (PCWSTR name : {L"/app1/ifd/exif/{ushort=36867}",
+                            L"/ifd/exif/{ushort=36867}"}) {
+            PROPVARIANT value;
+            PropVariantInit(&value);
+            if (taken.empty() &&
+                SUCCEEDED(metadata->GetMetadataByName(name, &value)) &&
+                value.vt == VT_LPSTR && value.pszVal) {
+                taken = Widen(value.pszVal);
+            }
+            PropVariantClear(&value);
+        }
+    }
+    return taken;
+}
+
+// The longest side in pixels, or a lot if Windows can't read it.
+int PictureSide(IWICImagingFactory* factory, const std::wstring& path) {
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT width = 0, height = 0;
+    if (FAILED(factory->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+            decoder.Put())) ||
+        FAILED(decoder->GetFrame(0, frame.Put())) ||
+        FAILED(frame->GetSize(&width, &height))) {
+        return INT_MAX;
+    }
+    return static_cast<int>(std::max(width, height));
+}
+
 // Reads the first frame, turned the right way up (phones save pictures
 // sideways with a note saying which way is up) and made smaller if asked.
 // Pixels are 32-bit BGRA.
 PictureResult ReadPicture(IWICImagingFactory* factory,
                           const std::wstring& input,
                           int maxSide,
-                          ComPtr<IWICBitmap>& result) {
+                          ComPtr<IWICBitmap>& result,
+                          std::wstring* taken = nullptr) {
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(factory->CreateDecoderFromFilename(
@@ -10208,6 +10252,9 @@ PictureResult ReadPicture(IWICImagingFactory* factory,
         return PictureResult::CantRead;
     }
     int orientation = PictureOrientation(frame.Get());
+    if (taken) {
+        *taken = PictureTaken(frame.Get());
+    }
 
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(factory->CreateFormatConverter(converter.Put())) ||
@@ -10254,7 +10301,8 @@ PictureResult WritePicture(IWICImagingFactory* factory,
                            const std::wstring& output,
                            const std::wstring& extension,
                            int quality,
-                           std::wstring& error) {
+                           std::wstring& error,
+                           const std::wstring& taken = L"") {
     const GUID* container = PictureContainer(extension);
     if (!container) {
         error = L"DualPane can't save this kind of picture.";
@@ -10356,6 +10404,17 @@ PictureResult WritePicture(IWICImagingFactory* factory,
                  SUCCEEDED(frame->SetPixelFormat(&wanted));
             if (ok && palette) {
                 frame->SetPalette(palette.Get());
+            }
+            ComPtr<IWICMetadataQueryWriter> metadata;
+            if (ok && !taken.empty() && extension == L"jpg" &&
+                SUCCEEDED(frame->GetMetadataQueryWriter(metadata.Put()))) {
+                std::string text = Narrow(taken);
+                PROPVARIANT value;
+                PropVariantInit(&value);
+                value.vt = VT_LPSTR;
+                value.pszVal = text.data();
+                metadata->SetMetadataByName(L"/app1/ifd/exif/{ushort=36867}",
+                                            &value);
             }
             ok = ok && SUCCEEDED(frame->SetResolution(96, 96)) &&
                  SUCCEEDED(frame->WriteSource(source.Get(), nullptr)) &&
@@ -10697,9 +10756,92 @@ int64_t MediaDuration(const std::wstring& ffmpeg, const std::wstring& input) {
 }
 
 // Saves part of a video, or a smaller copy. Returns an error, or empty.
-std::wstring TrimVideo(const ConvertJob& job, const std::wstring& output) {
-    trim::Edit edit = job.trim->edit;
+// Writes a small file for FFmpeg.
+bool WriteTextFile(const std::wstring& path, const std::wstring& content) {
+    std::string text = Narrow(content);
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()),
+                        &written, nullptr) &&
+              written == text.size();
+    CloseHandle(file);
+    return ok;
+}
+
+// Saves the parts before and after without changing them, and joins them.
+std::wstring CutOutQuickly(const ConvertJob& job,
+                           const trim::Edit& edit,
+                           const std::wstring& output) {
     const trim::Info& info = job.trim->info;
+    ToolRun tool;
+    double key = FindKeyTime(tool, job.ffmpeg, job.input, edit.end);
+    if (key < edit.start + 0.05) {
+        return L"It can't be cut there in the same quality. Choose Exact cut.";
+    }
+    trim::Edit before = edit;
+    before.cutOut = false;
+    before.start = 0;
+    before.end = edit.start;
+    trim::Edit after = before;
+    after.start = key;
+    after.end = info.seconds;
+    double again = FindKeyTime(tool, job.ffmpeg, job.input,
+                               key + trim::Edit::kNudge);
+    if (std::fabs(again - key) > 0.02) {
+        after.nudge = trim::Edit::kLargeNudge;
+    }
+
+    WCHAR folder[MAX_PATH] = {};
+    GetTempPathW(ARRAYSIZE(folder), folder);
+    std::wstring base = std::wstring(folder) + L"DualPane-" +
+                        std::to_wstring(GetCurrentProcessId()) + L"-cut";
+    std::wstring list = base + L".txt";
+    std::wstring extension = L"." + trim::Extension(job.input);
+    std::vector<std::wstring> parts = {base + L"1" + extension,
+                                       base + L"2" + extension};
+    join::Plan plan;
+    plan.sound = edit.sound;
+    join::Clip clip;
+    clip.path = job.input;  // Which has the date and such
+    clip.info = info;
+    clip.info.rotation =
+        std::fmod(info.rotation + 720 - 90 * edit.turn.quarters, 360);
+    plan.clips = {clip, clip};
+
+    double seconds = std::max(0.001, before.Seconds() + after.Seconds());
+    int64_t length = static_cast<int64_t>(seconds * 1e6);
+    double share = before.Seconds() / seconds * 0.5;
+    std::wstring error = RunFfmpeg(
+        job.ffmpeg, trim::Arguments(job.input, parts[0], before, info), length,
+        true, nullptr, nullptr, 0, 0.5);
+    if (error.empty()) {
+        error = RunFfmpeg(job.ffmpeg,
+                          trim::Arguments(job.input, parts[1], after, info),
+                          length, true, nullptr, nullptr, share, 0.5);
+    }
+    if (error.empty() && !WriteTextFile(list, join::ListText(parts))) {
+        error = L"There's no room for temporary files.";
+    }
+    if (error.empty()) {
+        error = RunFfmpeg(job.ffmpeg, join::JoinArguments(plan, list, output),
+                          length, true, nullptr, nullptr, 0.5, 0.5);
+    }
+    for (const std::wstring& file : {parts[0], parts[1], list}) {
+        DeleteFileW(file.c_str());
+    }
+    return error;
+}
+
+std::wstring TrimVideo(const ConvertJob& job, const std::wstring& output) {
+    trim::Edit edit = trim::Simpler(job.trim->edit);
+    const trim::Info& info = job.trim->info;
+    if (edit.mode == trim::Mode::Copy && edit.cutOut) {
+        return CutOutQuickly(job, edit, output);
+    }
     if (edit.mode == trim::Mode::Copy && edit.start > 0) {
         ToolRun tool;
         double key = FindKeyTime(tool, job.ffmpeg, job.input, edit.start);
@@ -10791,21 +10933,6 @@ std::wstring JoinClips(const ConvertJob& job, const std::wstring& output) {
     int64_t length = static_cast<int64_t>(total * 1e6);
     // Saving the clips again takes nearly all of the time.
     double kParts = plan.mode == trim::Mode::Copy ? 0 : 0.97;
-    auto writeList = [&] {
-        std::string text = Narrow(join::ListText(parts));
-        HANDLE file = CreateFileW(list.c_str(), GENERIC_WRITE, 0, nullptr,
-                                  CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY,
-                                  nullptr);
-        if (file == INVALID_HANDLE_VALUE) {
-            return false;
-        }
-        DWORD written = 0;
-        bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()),
-                            &written, nullptr) &&
-                  written == text.size();
-        CloseHandle(file);
-        return ok;
-    };
     auto attempt = [&](const trim::Plan& fit) -> std::wstring {
         double before = 0;
         for (size_t i = 0; kParts > 0 && i < plan.clips.size(); i++) {
@@ -10839,7 +10966,7 @@ std::wstring JoinClips(const ConvertJob& job, const std::wstring& output) {
     };
 
     std::wstring error;
-    if (!writeList()) {
+    if (!WriteTextFile(list, join::ListText(parts))) {
         error = L"There's no room for temporary files.";
     } else if (plan.mode != trim::Mode::Fit) {
         error = attempt({});
@@ -11297,15 +11424,23 @@ std::wstring ConvertPicture(const ConvertJob& job, const std::wstring& output) {
         return L"Windows' picture converter isn't available.";
     }
     int maxSide = kPictureSizes[std::clamp(job.options.pictureSize, 0, 4)];
+    if (job.resize > 0) {
+        maxSide = job.resize;
+        if (PictureSide(factory.Get(), job.input) <= maxSide) {
+            return L"It's already that small.";
+        }
+    }
     ComPtr<IWICBitmap> bitmap;
-    PictureResult read = ReadPicture(factory.Get(), job.input, maxSide, bitmap);
+    std::wstring taken;
+    PictureResult read =
+        ReadPicture(factory.Get(), job.input, maxSide, bitmap, &taken);
     if (read == PictureResult::Failed) {
         return L"Windows couldn't read the picture.";
     }
     std::wstring error;
     if (read == PictureResult::Done && job.extension != L"webp") {
         WritePicture(factory.Get(), bitmap.Get(), output, job.extension,
-                     job.options.quality, error);
+                     job.options.quality, error, taken);
         return error;
     }
 
@@ -11378,7 +11513,9 @@ void ConvertThread() {
             g_convert.percent = -1;
             g_convert.position = -1;
             g_convert.duration = -1;
-            g_convert.saving = job.trim || job.join;
+            g_convert.doing = job.trim || job.join ? L"Saving video"
+                              : job.resize         ? L"Resizing"
+                                                   : L"Converting";
         }
         PostConvertChanged();
 
@@ -11524,10 +11661,10 @@ void PaintConvertPanel(HWND hWnd, HDC dc) {
     int64_t position, duration;
     ULONGLONG batchStart;
     std::wstring current;
-    bool saving;
+    std::wstring title;
     {
         std::lock_guard<std::mutex> lock(g_convert.mutex);
-        saving = g_convert.saving;
+        title = g_convert.doing;
         total = g_convert.total;
         done = g_convert.done;
         percent = g_convert.percent;
@@ -11553,8 +11690,6 @@ void PaintConvertPanel(HWND hWnd, HDC dc) {
     headingFont.lfWeight = FW_SEMIBOLD;
     HFONT bold = CreateFontIndirectW(&headingFont);
     HGDIOBJ oldFont = SelectObject(dc, bold);
-    std::wstring title =
-        saving ? L"Saving video" : L"Converting";
     if (total > 1) {
         title += L" " + std::to_wstring(std::min(done + 1, total)) + L" of " +
                  std::to_wstring(total);
@@ -11725,10 +11860,10 @@ void OnConvertFinished() {
                     L" more.";
         }
         ShowMessage(failures.size() == 1 && outputs.empty()
-                        ? L"The file wasn't converted"
+                        ? L"The file wasn't saved"
                         : std::to_wstring(failures.size()) +
-                              (failures.size() == 1 ? L" file wasn't converted"
-                                                    : L" files weren't converted"),
+                              (failures.size() == 1 ? L" file wasn't saved"
+                                                    : L" files weren't saved"),
                     body, {{kGlyphClose, L"Close"}});
     }
 }
@@ -11997,6 +12132,105 @@ bool HandleConvertCommand(UINT command,
     } else {
         return false;
     }
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Making pictures smaller, in the same kind of file
+
+constexpr UINT kResizeFirst = 0x7D00;  // + index into kResizes
+constexpr UINT kResizeToOtherPane = 0x7D10;
+constexpr WCHAR kGlyphResize = 0xE73F;
+
+const struct {
+    int side;
+    PCWSTR name;
+} kResizes[] = {
+    {800, L"Small"}, {1280, L"Medium"}, {1920, L"Large"}, {3840, L"Extra large"}};
+
+// The new file's kind, or empty if it can't be made smaller. HEIC becomes JPG,
+// which opens everywhere.
+std::wstring ResizedExtension(const std::wstring& path) {
+    std::wstring ext = LowerText(PathFindExtensionW(path.c_str()));
+    static const std::map<std::wstring, std::wstring> kinds = {
+        {L".jpg", L"jpg"},  {L".jpeg", L"jpg"}, {L".jpe", L"jpg"},
+        {L".jfif", L"jpg"}, {L".heic", L"jpg"}, {L".heif", L"jpg"},
+        {L".hif", L"jpg"},  {L".avif", L"jpg"}, {L".jxr", L"jpg"},
+        {L".wdp", L"jpg"},  {L".png", L"png"},  {L".tga", L"png"},
+        {L".bmp", L"bmp"},  {L".dib", L"bmp"},  {L".tif", L"tif"},
+        {L".tiff", L"tif"}, {L".webp", L"webp"}};
+    auto found = kinds.find(ext);
+    return found == kinds.end() ? L"" : found->second;
+}
+
+void AddResizeMenu(HMENU menu, const std::vector<std::wstring>& files) {
+    auto count = std::count_if(files.begin(), files.end(),
+                               [](const std::wstring& file) {
+                                   return !ResizedExtension(file).empty();
+                               });
+    if (count == 0) {
+        return;
+    }
+    LoadConvertOptions();
+    HMENU sizes = CreateCompactPopup();
+    for (size_t i = 0; i < ARRAYSIZE(kResizes); i++) {
+        AddCompactCommand(sizes, kResizeFirst + static_cast<UINT>(i),
+                          kResizes[i].name, 0,
+                          std::to_wstring(kResizes[i].side) + L" pixels");
+    }
+    AddCompactSeparator(sizes);
+    AddCompactCommand(sizes, kResizeToOtherPane, L"Put copies in the other pane",
+                      0)
+        ->checked = g_convertOptions.toOtherPane;
+    auto item = std::make_unique<CompactMenuItem>();
+    item->text = count == 1 ? L"Resize picture" : L"Resize pictures";
+    item->glyph = kGlyphResize;
+    AddCompactItem(menu, 0, std::move(item), sizes);
+}
+
+bool HandleResizeCommand(UINT command,
+                         Pane* pane,
+                         const std::vector<std::wstring>& files) {
+    if (command == kResizeToOtherPane) {
+        g_convertOptions.toOtherPane = !g_convertOptions.toOtherPane;
+        SaveConvertOptions();
+        return true;
+    }
+    if (command < kResizeFirst ||
+        command >= kResizeFirst + ARRAYSIZE(kResizes)) {
+        return false;
+    }
+    std::wstring other;
+    if (g_convertOptions.toOtherPane) {
+        other = PidlName(GetPaneFolder(g.panes[1 - pane->index]).Get(),
+                         SIGDN_FILESYSPATH);
+    }
+    std::vector<ConvertJob> jobs;
+    bool webp = false;
+    for (const std::wstring& file : files) {
+        ConvertJob job;
+        job.extension = ResizedExtension(file);
+        if (job.extension.empty()) {
+            continue;
+        }
+        webp = webp || job.extension == L"webp";
+        job.kind = ConvertKind::Picture;
+        job.input = file;
+        job.folder = !other.empty() ? other
+                                    : file.substr(0, file.find_last_of(L'\\'));
+        job.options.quality = 1;
+        job.suffix = L" (smaller)";
+        job.resize = kResizes[command - kResizeFirst].side;
+        jobs.push_back(std::move(job));
+    }
+    std::wstring ffmpeg = webp ? GetFfmpeg() : FindFfmpeg();
+    if (webp && ffmpeg.empty()) {
+        return true;
+    }
+    for (ConvertJob& job : jobs) {
+        job.ffmpeg = ffmpeg;
+    }
+    QueueConversions(std::move(jobs));
     return true;
 }
 
@@ -17240,6 +17474,7 @@ constexpr WCHAR kGlyphFlip = 0xE8AB;
 constexpr WCHAR kGlyphCrop = 0xE7A8;
 constexpr WCHAR kGlyphSpeed = 0xEC4A;
 constexpr WCHAR kGlyphVolume = 0xE767;
+constexpr WCHAR kGlyphCamera = 0xE722;
 
 // To the trim window
 constexpr UINT kTrimPlayer = WM_APP + 1;  // A player::Event
@@ -17247,6 +17482,8 @@ constexpr UINT kTrimStill = WM_APP + 2;   // A TrimPicture
 constexpr UINT kTrimStrip = WM_APP + 3;   // Which one, and a TrimPicture
 constexpr UINT kTrimKey = WM_APP + 4;     // Two times in ms: asked, and found
 constexpr UINT kTrimProxy = WM_APP + 5;   // Percent, 1000 if done, -1 if failed
+
+constexpr UINT kTrimSaved = WM_APP + 6;   // 1 if the picture was saved
 
 constexpr UINT_PTR kPlayTimer = 1;
 constexpr UINT_PTR kFrameTimer = 2;
@@ -17266,6 +17503,8 @@ enum : int {
     ID_TRIM_CROP,
     ID_TRIM_SPEED,
     ID_TRIM_VOLUME,
+    ID_TRIM_CUT_OUT,
+    ID_TRIM_PICTURE,
 };
 
 struct TrimPicture {
@@ -17416,6 +17655,16 @@ class TrimWorker {
         still_ = at;
         wake_.notify_all();
     }
+    // Saves the picture at this time as a file.
+    void SavePicture(const std::wstring& path, const trim::Edit& edit,
+                     const trim::Info& info, double at) {
+        std::lock_guard lock(mutex_);
+        saveTo_ = path;
+        saveEdit_ = edit;
+        saveInfo_ = info;
+        saveAt_ = at;
+        wake_.notify_all();
+    }
     void WantKey(double at) {
         std::lock_guard lock(mutex_);
         key_ = at;
@@ -17466,6 +17715,21 @@ class TrimWorker {
             picture.release();
         }
     }
+    bool WritePicture(const std::wstring& path, const trim::Edit& edit,
+                      const trim::Info& info, double at) {
+        for (double back : {0.0, 0.1, 0.5, 2.0}) {
+            std::string output;
+            if (tool_.Run(ffmpeg_,
+                          trim::PictureArguments(video_, path, edit, info,
+                                                 at - back),
+                          false, output) &&
+                FileSizeOf(path) > 0) {
+                return true;
+            }
+        }
+        DeleteFileW(path.c_str());
+        return false;
+    }
     void Work() {
         int strip = 0;
         for (;;) {
@@ -17474,10 +17738,22 @@ class TrimWorker {
             {
                 std::unique_lock lock(mutex_);
                 wake_.wait(lock, [&] {
-                    return stop_ || still_ >= 0 || key_ >= 0 || strip < strips_;
+                    return stop_ || !saveTo_.empty() || still_ >= 0 ||
+                           key_ >= 0 || strip < strips_;
                 });
                 if (stop_) {
                     return;
+                }
+                if (!saveTo_.empty()) {
+                    std::wstring path;
+                    path.swap(saveTo_);
+                    trim::Edit edit = saveEdit_;
+                    trim::Info info = saveInfo_;
+                    double at = saveAt_;
+                    lock.unlock();
+                    PostMessageW(window_, kTrimSaved,
+                                 WritePicture(path, edit, info, at), 0);
+                    continue;
                 }
                 if (still_ >= 0) {
                     std::swap(still, still_);
@@ -17523,6 +17799,10 @@ class TrimWorker {
     std::condition_variable wake_;
     double still_ = -1;
     double key_ = -1;
+    std::wstring saveTo_;
+    trim::Edit saveEdit_;
+    trim::Info saveInfo_;
+    double saveAt_ = 0;
     bool stop_ = false;
     ToolRun tool_;
     ToolRun proxyTool_;
@@ -17540,6 +17820,8 @@ struct TrimDialog {
     HWND play = nullptr;
     HWND startHere = nullptr;
     HWND endHere = nullptr;
+    HWND cutOut = nullptr;
+    HWND photo = nullptr;
     HWND rotate = nullptr;
     HWND flip = nullptr;
     HWND crop = nullptr;
@@ -17557,6 +17839,9 @@ struct TrimDialog {
     RECT noteRect = {};
     std::wstring hint;
     std::wstring note;
+    std::wstring photoPath;  // The picture being saved, or saved last
+    bool savingPhoto = false;
+    std::wstring photoNote;  // Instead of `note`, until something changes
 
     std::wstring path;
     std::wstring ffmpeg;
@@ -17597,7 +17882,7 @@ struct TrimDialog {
 
     double Length() const { return info.seconds; }
     bool Trimmed() const {
-        return edit.start > 0.05 || edit.end < Length() - 0.05;
+        return edit.cutOut || edit.start > 0.05 || edit.end < Length() - 0.05;
     }
     // Some changes need the pictures to be saved again.
     trim::Mode Mode() const {
@@ -17701,6 +17986,11 @@ bool DescribeTrim(TrimDialog& dialog) {
     trim::Mode mode = dialog.Mode();
     bool other = dialog.Edited() || (dialog.info.sound && !edit.sound);
     trim::Size size = trim::EditedSize(dialog.info, edit);
+    if (edit.Seconds() < kShortestTrim) {
+        dialog.note = L"This would cut out the whole video. Drag the ends of "
+                      L"the timeline to pick less.";
+        return false;
+    }
     std::wstring louder =
         dialog.KeepsSound() && edit.volume > 1
             ? L" You'll hear the louder sound in the saved copy."
@@ -17718,14 +18008,29 @@ bool DescribeTrim(TrimDialog& dialog) {
                           L". This takes longer than a quick cut.";
             break;
         case trim::Mode::Copy:
-            if (edit.start > 0.05 && dialog.keyTime >= 0 &&
+            if (edit.cutOut && edit.end < dialog.Length() - 0.05 &&
+                dialog.keyTime >= 0) {
+                if (dialog.keyTime < edit.start + 0.05) {
+                    dialog.note = L"This part can't be cut out in the same "
+                                  L"quality. Choose Exact cut under Size.";
+                    return false;
+                }
+                if (edit.end - dialog.keyTime > 0.05) {
+                    dialog.note = L"Will go on from " +
+                                  trim::ClockText(dialog.keyTime) +
+                                  L", the closest point for a quick cut. To "
+                                  L"cut exactly, choose Exact cut.";
+                    break;
+                }
+            }
+            if (!edit.cutOut && edit.start > 0.05 && dialog.keyTime >= 0 &&
                 dialog.keyTime < 0.05 && !other &&
                 edit.end > dialog.Length() - 0.05) {
                 dialog.note = L"This video can't be cut there in the same "
                               L"quality. Choose Exact cut under Size.";
                 return false;
             }
-            if (edit.start > 0.05 && dialog.keyTime >= 0 &&
+            if (!edit.cutOut && edit.start > 0.05 && dialog.keyTime >= 0 &&
                 edit.start - dialog.keyTime > 0.05) {
                 dialog.note = L"Will start at " +
                               trim::ClockText(dialog.keyTime) +
@@ -17801,9 +18106,12 @@ void UpdateTrim(TrimDialog& dialog) {
         }
     }
     EnableWindow(dialog.volume, dialog.KeepsSound());
+    EnableWindow(dialog.photo, !dialog.savingPhoto);
     for (HWND button : {dialog.crop, dialog.speed, dialog.volume}) {
         InvalidateRect(button, nullptr, FALSE);
     }
+    SetGlyph(dialog.cutOut, dialog.edit.cutOut ? kGlyphCheckboxChecked
+                                               : kGlyphCheckbox);
     SetGlyph(dialog.sound, dialog.info.sound && dialog.edit.sound
                                ? kGlyphCheckboxChecked
                                : kGlyphCheckbox);
@@ -17836,7 +18144,9 @@ double TrimVolumeAt(const TrimDialog& dialog, double at) {
     double volume = std::min(1.0, edit.volume);
     if (edit.fade) {
         double length = std::min(1.0, edit.SavedSeconds() / 4);
-        double nearest = std::min(at - edit.start, edit.end - at) / edit.speed;
+        double from = edit.cutOut ? 0 : edit.start;
+        double to = edit.cutOut ? dialog.Length() : edit.end;
+        double nearest = std::min(at - from, to - at) / edit.speed;
         volume *= std::clamp(nearest / length, 0.0, 1.0);
     }
     return volume;
@@ -17879,11 +18189,18 @@ void PlayTrim(TrimDialog& dialog) {
     } else if (dialog.playing == TrimDialog::Playing::Opening) {
         dialog.wantPlay = true;
     } else if (dialog.playing == TrimDialog::Playing::Ready) {
-        double end = dialog.edit.end;
+        // With a part cut out: everything else, from a little before it if
+        // that's where we are.
+        bool cutOut = dialog.edit.cutOut;
+        if (cutOut && dialog.playhead > dialog.edit.start - 0.05 &&
+            dialog.playhead < dialog.edit.end + 0.05) {
+            dialog.playhead = std::max(0.0, dialog.edit.start - 2);
+        }
+        double end = cutOut ? dialog.Length() : dialog.edit.end;
         bool past = dialog.playhead > end + 0.1 &&
                     dialog.playhead < dialog.Length() - 0.1;
         if (!past && dialog.playhead > end - 0.1) {
-            dialog.playhead = dialog.edit.start;
+            dialog.playhead = cutOut ? 0 : dialog.edit.start;
         }
         dialog.stopAt = past ? dialog.Length() : end;
         dialog.wantPlay = false;
@@ -17898,16 +18215,33 @@ void PlayTrim(TrimDialog& dialog) {
     UpdateTrim(dialog);
 }
 
-// After the start changed: where would a quick cut start?
+// After the cut changed: where would a quick one start, or go on?
 void AskKeyTime(TrimDialog& dialog) {
-    dialog.keyTime = dialog.edit.start > 0.05 ? -1 : 0;
+    double at = dialog.edit.KeyAt();
+    dialog.keyTime = at > 0.05 ? -1 : 0;
     if (dialog.keyTime < 0 && dialog.Mode() == trim::Mode::Copy) {
-        dialog.worker->WantKey(dialog.edit.start);
+        dialog.worker->WantKey(at);
     }
+}
+
+// Whether that depends on the part being dragged
+bool MovesKeyTime(const TrimDialog& dialog) {
+    return dialog.active == (dialog.edit.cutOut ? TrimDialog::Part::End
+                                                : TrimDialog::Part::Start);
+}
+
+// The end isn't part of what's kept: shows the last picture that is. If the
+// part is cut out, its start isn't.
+double TrimShownTime(const TrimDialog& dialog) {
+    auto before = dialog.edit.cutOut ? TrimDialog::Part::Start
+                                     : TrimDialog::Part::End;
+    return dialog.active == before ? std::max(0.0, dialog.playhead - 0.04)
+                                   : dialog.playhead;
 }
 
 void MoveTrimPart(TrimDialog& dialog, double to) {
     PauseTrim(dialog);
+    dialog.photoNote.clear();
     trim::Edit& edit = dialog.edit;
     double length = dialog.Length();
     double shortest = std::min(kShortestTrim, length);
@@ -17924,16 +18258,13 @@ void MoveTrimPart(TrimDialog& dialog, double to) {
             dialog.playhead = std::clamp(to, 0.0, length);
             break;
     }
-    if (dialog.active == TrimDialog::Part::Start) {
+    if (MovesKeyTime(dialog)) {
         dialog.keyTime = -1;
         if (!dialog.dragging) {
             AskKeyTime(dialog);
         }
     }
-    // The end isn't part of it: show the last picture that is.
-    ShowTrimTime(dialog, dialog.active == TrimDialog::Part::End
-                             ? std::max(edit.start, dialog.playhead - 0.04)
-                             : dialog.playhead);
+    ShowTrimTime(dialog, TrimShownTime(dialog));
     UpdateTrim(dialog);
 }
 
@@ -17944,6 +18275,7 @@ void SetTrimHere(TrimDialog& dialog, bool start) {
     double length = dialog.Length();
     double shortest = std::min(kShortestTrim, length);
     PauseTrim(dialog);
+    dialog.photoNote.clear();
     if (start) {
         edit.start = std::clamp(at, 0.0, length - shortest);
         if (edit.end < edit.start + shortest) {
@@ -17951,16 +18283,58 @@ void SetTrimHere(TrimDialog& dialog, bool start) {
         }
         dialog.active = TrimDialog::Part::Start;
         dialog.playhead = edit.start;
-        AskKeyTime(dialog);
     } else {
         edit.end = std::clamp(at, shortest, length);
         if (edit.start > edit.end - shortest) {
             edit.start = 0;
-            AskKeyTime(dialog);
         }
         dialog.active = TrimDialog::Part::End;
         dialog.playhead = edit.end;
     }
+    AskKeyTime(dialog);
+    UpdateTrim(dialog);
+}
+
+// Keeps the picked part, or cuts it out and keeps the rest.
+void SwitchTrimCutOut(TrimDialog& dialog) {
+    PauseTrim(dialog);
+    dialog.photoNote.clear();
+    trim::Edit& edit = dialog.edit;
+    if (!edit.cutOut && !dialog.Trimmed()) {
+        // Nothing was picked: start with the middle.
+        edit.start = dialog.Length() / 3;
+        edit.end = dialog.Length() * 2 / 3;
+        dialog.active = TrimDialog::Part::Start;
+        dialog.playhead = edit.start;
+    }
+    edit.cutOut = !edit.cutOut;
+    edit.whole = dialog.Length();
+    ShowTrimTime(dialog, TrimShownTime(dialog));
+    AskKeyTime(dialog);
+    UpdateTrim(dialog);
+}
+
+// Saves the picture that's shown as a photo.
+void SaveTrimPicture(TrimDialog& dialog) {
+    double at = dialog.isPlaying ? dialog.player.Time() : TrimShownTime(dialog);
+    if (dialog.isPlaying) {
+        dialog.playhead = at;
+        dialog.active = TrimDialog::Part::Playhead;
+        PauseTrim(dialog);
+        ShowTrimTime(dialog, at);
+    }
+    std::wstring folder = FolderOf(dialog.path);
+    if (g_convertOptions.toOtherPane) {
+        std::wstring other = TerminalFolder(OtherPane());
+        if (!other.empty()) {
+            folder = other;
+        }
+    }
+    dialog.photoPath =
+        ConvertOutputPath(dialog.path, folder, L"jpg", L" (picture)");
+    dialog.photoNote = L"Saving the picture...";
+    dialog.savingPhoto = true;
+    dialog.worker->SavePicture(dialog.photoPath, dialog.edit, dialog.info, at);
     UpdateTrim(dialog);
 }
 
@@ -18012,11 +18386,16 @@ void PaintTimeline(TrimDialog& dialog, HDC target) {
     SetPixel(memory, 0, 0, g.colors.bar);
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 190, 0};
     int height = track.bottom - track.top;
-    if (start > track.left) {
+    bool cutOut = dialog.edit.cutOut;
+    if (cutOut) {
+        AlphaBlend(dc, start, track.top, end - start, height, memory, 0, 0, 1,
+                   1, blend);
+    }
+    if (!cutOut && start > track.left) {
         AlphaBlend(dc, track.left, track.top, start - track.left, height,
                    memory, 0, 0, 1, 1, blend);
     }
-    if (end < track.right) {
+    if (!cutOut && end < track.right) {
         AlphaBlend(dc, end, track.top, track.right - end, height, memory, 0, 0,
                    1, 1, blend);
     }
@@ -18025,9 +18404,16 @@ void PaintTimeline(TrimDialog& dialog, HDC target) {
     DeleteDC(memory);
 
     HBRUSH accent = CreateSolidBrush(g.colors.accent);
+    // Lines along what's kept
+    for (const auto& [left, right] : std::vector<std::pair<int, int>>{
+             {cutOut ? static_cast<int>(track.left) : start, cutOut ? start : end},
+             {end, cutOut ? static_cast<int>(track.right) : end}}) {
+        RECT above = {left, track.top - S(3), right, track.top};
+        RECT below = {left, track.bottom, right, track.bottom + S(3)};
+        FillRect(dc, &above, accent);
+        FillRect(dc, &below, accent);
+    }
     RECT edges[] = {
-        {start, track.top - S(3), end, track.top},
-        {start, track.bottom, end, track.bottom + S(3)},
         {start - S(10), track.top - S(3), start, track.bottom + S(3)},
         {end, track.top - S(3), end + S(10), track.bottom + S(3)},
     };
@@ -18133,7 +18519,7 @@ LRESULT CALLBACK TimelineProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         case WM_CAPTURECHANGED:
             if (dialog->dragging) {
                 dialog->dragging = false;
-                if (dialog->active == TrimDialog::Part::Start) {
+                if (MovesKeyTime(*dialog)) {
                     AskKeyTime(*dialog);
                 }
                 UpdateTrim(*dialog);
@@ -18568,9 +18954,7 @@ void OnTrimPlayer(TrimDialog& dialog, DWORD event, LPARAM code) {
         case player::kSeeked:
             if (dialog.seekAgain) {
                 dialog.seekAgain = false;
-                dialog.player.Seek(dialog.active == TrimDialog::Part::End
-                                       ? std::max(0.0, dialog.playhead - 0.04)
-                                       : dialog.playhead);
+                dialog.player.Seek(TrimShownTime(dialog));
             }
             break;
         case player::kEnded:
@@ -18669,10 +19053,12 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                       &dialog->headingRect, line);
             SelectObject(dc, g.textFont);
             std::wstring times =
-                trim::ClockText(dialog->playhead) + L"     Keep " +
+                trim::ClockText(dialog->playhead) +
+                (dialog->edit.cutOut ? L"     Cut out " : L"     Keep ") +
                 trim::ClockText(dialog->edit.start) + L" to " +
                 trim::ClockText(dialog->edit.end) + L"  (" +
                 trim::ClockText(dialog->edit.Seconds()) +
+                (dialog->edit.cutOut ? L" left" : L"") +
                 (dialog->edit.speed != 1
                      ? L", saved as " +
                            trim::ClockText(dialog->edit.SavedSeconds())
@@ -18683,7 +19069,10 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                           DT_END_ELLIPSIS);
             SetTextColor(dc, g.colors.subtle);
             DrawTextW(dc, dialog->hint.c_str(), -1, &dialog->hintRect, line);
-            DrawTextW(dc, dialog->note.c_str(), -1, &dialog->noteRect,
+            const std::wstring& note = dialog->photoNote.empty()
+                                           ? dialog->note
+                                           : dialog->photoNote;
+            DrawTextW(dc, note.c_str(), -1, &dialog->noteRect,
                       DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(dc, oldFont);
             BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
@@ -18711,6 +19100,19 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                     UpdateTrim(*dialog);
                     return 0;
                 }
+                if (dialog->edit.cutOut &&
+                    dialog->playhead >= dialog->edit.start &&
+                    dialog->playhead < dialog->edit.end - 0.05) {
+                    if (dialog->edit.end < dialog->Length() - 0.05) {
+                        dialog->playhead = dialog->edit.end;
+                        dialog->player.Seek(dialog->playhead);
+                    } else {
+                        dialog->playhead = dialog->edit.start;
+                        PauseTrim(*dialog);
+                        UpdateTrim(*dialog);
+                        return 0;
+                    }
+                }
                 if (dialog->edit.fade) {
                     dialog->player.SetVolume(
                         TrimVolumeAt(*dialog, dialog->playhead));
@@ -18736,11 +19138,22 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             InvalidateRect(dialog->timeline, nullptr, FALSE);
             return 0;
         case kTrimKey:
-            // Unless the start has moved on
-            if (static_cast<WPARAM>(dialog->edit.start * 1000 + 0.5) == wParam) {
+            // Unless it has moved on
+            if (static_cast<WPARAM>(dialog->edit.KeyAt() * 1000 + 0.5) ==
+                wParam) {
                 dialog->keyTime = lParam / 1000.0;
                 UpdateTrim(*dialog);
             }
+            return 0;
+        case kTrimSaved:
+            dialog->savingPhoto = false;
+            dialog->photoNote =
+                wParam ? L"Saved the picture as \"" +
+                             ShortName(FileNameOf(dialog->photoPath), 60) +
+                             L"\" in " +
+                             FileNameOf(FolderOf(dialog->photoPath)) + L"."
+                       : std::wstring(L"The picture couldn't be saved.");
+            UpdateTrim(*dialog);
             return 0;
         case kTrimProxy: {
             int percent = static_cast<int>(wParam);
@@ -18756,7 +19169,16 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         }
         case WM_COMMAND:
             if (HIWORD(wParam) == BN_CLICKED) {
+                if (!dialog->savingPhoto) {
+                    dialog->photoNote.clear();
+                }
                 switch (LOWORD(wParam)) {
+                    case ID_TRIM_CUT_OUT:
+                        SwitchTrimCutOut(*dialog);
+                        break;
+                    case ID_TRIM_PICTURE:
+                        SaveTrimPicture(*dialog);
+                        break;
                     case ID_TRIM_PLAY:
                         if (dialog->isPlaying) {
                             PauseTrim(*dialog);
@@ -18827,7 +19249,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     int margin = S(24);
     int buttonHeight = S(34);
     int width = std::max(
-        S(760),
+        S(860),
         std::min(S(1000), static_cast<int>(owner.right - owner.left) - S(80)));
     int inner = width - 2 * margin;
     int y = S(16);
@@ -18894,6 +19316,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     dialog.play = button(ID_TRIM_PLAY, kGlyphPlay, L"Getting ready 99%");
     dialog.startHere = button(ID_TRIM_START, 0, L"Start here");
     dialog.endHere = button(ID_TRIM_END, 0, L"End here");
+    dialog.photo = button(ID_TRIM_PICTURE, kGlyphCamera, L"Save picture");
     dialog.rotate = button(ID_TRIM_ROTATE, kGlyphRotate, L"Rotate");
     dialog.flip = button(ID_TRIM_FLIP, kGlyphFlip, L"Flip");
     dialog.crop = button(ID_TRIM_CROP, kGlyphCrop, L"Crop: Square");
@@ -18902,6 +19325,8 @@ bool ShowTrimWindow(TrimDialog& dialog) {
         button(ID_TRIM_VOLUME, kGlyphVolume, L"Volume: 300%, fades");
     dialog.size = button(ID_TRIM_SIZE, kGlyphVideo, L"Size: Fit in 100 MB");
     dialog.sound = button(ID_TRIM_SOUND, kGlyphCheckbox, L"Keep the sound");
+    dialog.cutOut =
+        button(ID_TRIM_CUT_OUT, kGlyphCheckbox, L"Cut this part out");
     dialog.place =
         button(ID_TRIM_PLACE, kGlyphCheckbox, L"Put it in the other pane");
     dialog.save = button(ID_TRIM_SAVE, kGlyphCheck, L"Save a copy");
@@ -18919,13 +19344,15 @@ bool ShowTrimWindow(TrimDialog& dialog) {
             after = one;
         }
     };
-    placeRow({dialog.play, dialog.startHere, dialog.endHere}, controlsTop);
+    placeRow({dialog.play, dialog.startHere, dialog.endHere, dialog.photo},
+             controlsTop);
     dialog.timesRect = {right, controlsTop, width - margin,
                         controlsTop + buttonHeight};
     placeRow({dialog.rotate, dialog.flip, dialog.crop, dialog.speed,
               dialog.volume},
              editsTop);
-    placeRow({dialog.size, dialog.sound, dialog.place}, optionsTop);
+    placeRow({dialog.cutOut, dialog.size, dialog.sound, dialog.place},
+             optionsTop);
     int saveWidth = LabelButtonWidth(dialog.save) + S(4);
     int closeWidth = std::max(LabelButtonWidth(dialog.close), S(90));
     int saveLeft = width - margin - closeWidth - S(8) - saveWidth;
@@ -18936,6 +19363,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     dialog.noteRect = {margin, buttonsTop - S(2), saveLeft - S(16),
                        buttonsTop + buttonHeight + S(8)};
     for (HWND one : {dialog.play, dialog.startHere, dialog.endHere,
+                     dialog.photo, dialog.cutOut,
                      dialog.rotate, dialog.flip, dialog.crop, dialog.speed,
                      dialog.volume, dialog.size, dialog.sound, dialog.place, dialog.save, dialog.close}) {
         SetWindowLongPtrW(one, GWL_STYLE,
@@ -18968,7 +19396,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
 
     MSG msg = {};
     bool quit = false;
-    while (!dialog.done) {
+    while (!dialog.done || dialog.savingPhoto) {  // Not halfway a picture
         if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
             quit = true;
             break;
@@ -19092,6 +19520,7 @@ void TrimOneVideo(Pane* pane, const std::wstring& path) {
         }
     }
     job.ffmpeg = dialog.ffmpeg;
+    dialog.edit = trim::Simpler(dialog.edit);
     job.suffix = dialog.Edited()    ? L" (edited)"
                  : dialog.Trimmed() ? L" (trimmed)"
                  : dialog.edit.mode == trim::Mode::Copy ||

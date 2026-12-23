@@ -150,7 +150,8 @@ DualPane draws one that looks and works the same way:
   right-click it to copy them to the other pane instead. Move moves them to
   the other pane.
 * Open, Open in other pane and [Open in Terminal](#terminal) (folders), Open
-  with, [Convert to](#converting-files), [Trim or edit
+  with, [Convert to](#converting-files), [Resize
+  pictures](#resizing-pictures), [Trim or edit
   video](#trimming-and-editing-videos) (a video), [Join
   videos](#joining-videos) (several), [Checksum and
   compare](#checksums-and-comparing-files) (files), [What's using this
@@ -292,6 +293,20 @@ Balanced or Smaller files). DualPane remembers them.
 FFmpeg is licensed under the GPL version 3; `FFmpeg-NOTICE.txt` and
 `FFmpeg-LICENSE.txt` in the zip say where its source code is.
 
+## Resizing pictures
+
+Right-click one or more pictures and choose **Resize pictures** to make smaller
+copies for email or sharing: **Small** (800 pixels on the longest side),
+**Medium** (1280), **Large** (1920) or **Extra large** (3840). The originals stay
+as they are, and the copies are named like `photo (smaller).jpg`.
+
+* They stay the same kind of file, except for HEIC, AVIF and JXR (which become
+  JPG) and TGA (which becomes PNG), so that they open everywhere. GIFs can't be
+  resized.
+* The date a photo was taken is kept in JPG copies. Where it was taken is left
+  out.
+* A picture that's already that small is skipped.
+
 ## Trimming and editing videos
 
 Right-click a video and choose **Trim or edit video** to cut off its start or
@@ -303,6 +318,11 @@ send. The original always stays as it is: DualPane saves a copy, named like
   the video and click **Start here** and **End here** at the right moments.
   With the keyboard, Left and Right move by a tenth of a second (with Shift, a
   whole second) and Space plays.
+* **Cut this part out** does the opposite: it removes the part you picked, like
+  something in the middle, and keeps the rest. Play shows how it will look.
+* **Save picture** saves what's shown as a photo, turned and cropped like the
+  video, named like `clip (picture).jpg`. Pause at the right moment first, or
+  move there with the arrow keys.
 * **Rotate** turns the picture a quarter to the right with each click, and
   **Flip** mirrors it.
 * **Crop** keeps part of the picture: any shape, square, wide (16:9), tall

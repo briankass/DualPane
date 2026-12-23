@@ -230,6 +230,38 @@ int main() {
     Check(NewExtension(L"x.MOV", Mode::Copy) == L"mov" &&
               NewExtension(L"x.webm", Mode::Side) == L"mp4",
           "new names");
+    Edit out;
+    out.start = 4;
+    out.end = 7;
+    out.whole = 20;
+    out.cutOut = true;
+    out.mode = Mode::Exact;
+    Check(out.Seconds() == 17 && out.KeyAt() == 7, "leaving out the middle");
+    list = Arguments(L"a", L"b.mp4", out, phone);
+    Check(!Has(list, L"-ss") && Has(list, L"-t", Seconds(17)),
+          "the filters leave it out");
+    Check(PictureFilter(out, phone, 0).find(L"select=") == 0 &&
+              SoundFilter(out).find(L"atrim") != std::wstring::npos,
+          "from both picture and sound");
+    out.speed = 2;
+    Check(out.SavedSeconds() == 8.5, "and faster");
+    out.speed = 1;
+    Check(CanCopy(L"a.mp4", out), "quickly");
+    out.volume = 2;
+    Check(!CanCopy(L"a.mp4", out), "not quickly with other sound");
+    out.volume = 1;
+    Check(Simpler(out).cutOut, "really the middle");
+    out.start = 0;
+    Edit rest = Simpler(out);
+    Check(!rest.cutOut && rest.start == 7 && rest.end == 20, "only the start");
+    out.start = 4;
+    out.end = 20;
+    rest = Simpler(out);
+    Check(!rest.cutOut && rest.start == 0 && rest.end == 4, "only the end");
+    list = PictureArguments(L"a", L"b.jpg", out, phone, 5);
+    Check(Has(list, L"-frames:v", L"1") && list.back() == L"b.jpg" &&
+              list[14].find(L"select") == std::wstring::npos,
+          "one picture");
     printf("%d failed\n", failures);
     return failures != 0;
 }
