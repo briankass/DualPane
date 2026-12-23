@@ -10772,27 +10772,24 @@ bool WriteTextFile(const std::wstring& path, const std::wstring& content) {
     return ok;
 }
 
-// Saves the parts before and after without changing them, and joins them.
+// Saves the pieces that are kept without changing them, and joins them.
 std::wstring CutOutQuickly(const ConvertJob& job,
                            const trim::Edit& edit,
                            const std::wstring& output) {
     const trim::Info& info = job.trim->info;
     ToolRun tool;
-    double key = FindKeyTime(tool, job.ffmpeg, job.input, edit.end);
-    if (key < edit.start + 0.05) {
-        return L"It can't be cut there in the same quality. Choose Exact cut.";
+    std::vector<double> keys;
+    for (const trim::Range& piece : edit.Pieces()) {
+        keys.push_back(piece.from > 0 ? FindKeyTime(tool, job.ffmpeg, job.input,
+                                                    piece.from)
+                                      : 0);
+        if (g_convert.cancel) {
+            return L"Cancelled.";
+        }
     }
-    trim::Edit before = edit;
-    before.cutOut = false;
-    before.start = 0;
-    before.end = edit.start;
-    trim::Edit after = before;
-    after.start = key;
-    after.end = info.seconds;
-    double again = FindKeyTime(tool, job.ffmpeg, job.input,
-                               key + trim::Edit::kNudge);
-    if (std::fabs(again - key) > 0.02) {
-        after.nudge = trim::Edit::kLargeNudge;
+    std::vector<trim::Range> pieces = trim::QuickPieces(edit, keys);
+    if (pieces.empty()) {
+        return L"It can't be cut there in the same quality. Choose Exact cut.";
     }
 
     WCHAR folder[MAX_PATH] = {};
@@ -10801,8 +10798,7 @@ std::wstring CutOutQuickly(const ConvertJob& job,
                         std::to_wstring(GetCurrentProcessId()) + L"-cut";
     std::wstring list = base + L".txt";
     std::wstring extension = L"." + trim::Extension(job.input);
-    std::vector<std::wstring> parts = {base + L"1" + extension,
-                                       base + L"2" + extension};
+    std::vector<std::wstring> parts;
     join::Plan plan;
     plan.sound = edit.sound;
     join::Clip clip;
@@ -10810,18 +10806,36 @@ std::wstring CutOutQuickly(const ConvertJob& job,
     clip.info = info;
     clip.info.rotation =
         std::fmod(info.rotation + 720 - 90 * edit.turn.quarters, 360);
-    plan.clips = {clip, clip};
-
-    double seconds = std::max(0.001, before.Seconds() + after.Seconds());
+    double seconds = 0.001;
+    for (const trim::Range& piece : pieces) {
+        seconds += piece.Seconds();
+    }
     int64_t length = static_cast<int64_t>(seconds * 1e6);
-    double share = before.Seconds() / seconds * 0.5;
-    std::wstring error = RunFfmpeg(
-        job.ffmpeg, trim::Arguments(job.input, parts[0], before, info), length,
-        true, nullptr, nullptr, 0, 0.5);
-    if (error.empty()) {
+    double done = 0;
+    std::wstring error;
+    for (const trim::Range& range : pieces) {
+        trim::Edit piece = edit;
+        piece.cuts.clear();
+        piece.start = range.from;
+        piece.end = range.to;
+        if (range.from > 0) {
+            // Check that it starts there, as some formats go back further.
+            double again = FindKeyTime(tool, job.ffmpeg, job.input,
+                                       range.from + trim::Edit::kNudge);
+            if (std::fabs(again - range.from) > 0.02) {
+                piece.nudge = trim::Edit::kLargeNudge;
+            }
+        }
+        parts.push_back(base + std::to_wstring(parts.size() + 1) + extension);
+        plan.clips.push_back(clip);
         error = RunFfmpeg(job.ffmpeg,
-                          trim::Arguments(job.input, parts[1], after, info),
-                          length, true, nullptr, nullptr, share, 0.5);
+                          trim::Arguments(job.input, parts.back(), piece, info),
+                          length, true, nullptr, nullptr, done / seconds * 0.5,
+                          0.5);
+        done += range.Seconds();
+        if (!error.empty()) {
+            break;
+        }
     }
     if (error.empty() && !WriteTextFile(list, join::ListText(parts))) {
         error = L"There's no room for temporary files.";
@@ -10830,16 +10844,17 @@ std::wstring CutOutQuickly(const ConvertJob& job,
         error = RunFfmpeg(job.ffmpeg, join::JoinArguments(plan, list, output),
                           length, true, nullptr, nullptr, 0.5, 0.5);
     }
-    for (const std::wstring& file : {parts[0], parts[1], list}) {
-        DeleteFileW(file.c_str());
+    for (const std::wstring& part : parts) {
+        DeleteFileW(part.c_str());
     }
+    DeleteFileW(list.c_str());
     return error;
 }
 
 std::wstring TrimVideo(const ConvertJob& job, const std::wstring& output) {
     trim::Edit edit = trim::Simpler(job.trim->edit);
     const trim::Info& info = job.trim->info;
-    if (edit.mode == trim::Mode::Copy && edit.cutOut) {
+    if (edit.mode == trim::Mode::Copy && !edit.cuts.empty()) {
         return CutOutQuickly(job, edit, output);
     }
     if (edit.mode == trim::Mode::Copy && edit.start > 0) {
@@ -17475,6 +17490,7 @@ constexpr WCHAR kGlyphCrop = 0xE7A8;
 constexpr WCHAR kGlyphSpeed = 0xEC4A;
 constexpr WCHAR kGlyphVolume = 0xE767;
 constexpr WCHAR kGlyphCamera = 0xE722;
+constexpr WCHAR kGlyphStartOver = 0xE72C;
 
 // To the trim window
 constexpr UINT kTrimPlayer = WM_APP + 1;  // A player::Event
@@ -17488,6 +17504,7 @@ constexpr UINT kTrimSaved = WM_APP + 6;   // 1 if the picture was saved
 constexpr UINT_PTR kPlayTimer = 1;
 constexpr UINT_PTR kFrameTimer = 2;
 constexpr double kShortestTrim = 0.2;
+constexpr double kShortestCut = 0.1;
 
 enum : int {
     ID_TRIM_PLAY = 4601,
@@ -17503,7 +17520,8 @@ enum : int {
     ID_TRIM_CROP,
     ID_TRIM_SPEED,
     ID_TRIM_VOLUME,
-    ID_TRIM_CUT_OUT,
+    ID_TRIM_UNDO,
+    ID_TRIM_RESET,
     ID_TRIM_PICTURE,
 };
 
@@ -17665,9 +17683,11 @@ class TrimWorker {
         saveAt_ = at;
         wake_.notify_all();
     }
-    void WantKey(double at) {
+    // Instead of the ones asked before
+    void WantKeys(std::vector<double> times) {
         std::lock_guard lock(mutex_);
-        key_ = at;
+        std::erase(times, keyNow_);  // Already on its way
+        keys_ = std::move(times);
         wake_.notify_all();
     }
     // Makes a small copy that Windows can play.
@@ -17739,7 +17759,7 @@ class TrimWorker {
                 std::unique_lock lock(mutex_);
                 wake_.wait(lock, [&] {
                     return stop_ || !saveTo_.empty() || still_ >= 0 ||
-                           key_ >= 0 || strip < strips_;
+                           !keys_.empty() || strip < strips_;
                 });
                 if (stop_) {
                     return;
@@ -17757,8 +17777,9 @@ class TrimWorker {
                 }
                 if (still_ >= 0) {
                     std::swap(still, still_);
-                } else if (key_ >= 0) {
-                    std::swap(key, key_);
+                } else if (!keys_.empty()) {
+                    key = keyNow_ = keys_.front();
+                    keys_.erase(keys_.begin());
                 }
             }
             if (still >= 0) {
@@ -17774,6 +17795,10 @@ class TrimWorker {
                 }
             } else if (key >= 0) {
                 double found = FindKeyTime(tool_, ffmpeg_, video_, key);
+                {
+                    std::lock_guard lock(mutex_);
+                    keyNow_ = -1;
+                }
                 PostMessageW(window_, kTrimKey,
                              static_cast<WPARAM>(key * 1000 + 0.5),
                              found < 0 ? -1
@@ -17798,7 +17823,8 @@ class TrimWorker {
     std::mutex mutex_;
     std::condition_variable wake_;
     double still_ = -1;
-    double key_ = -1;
+    std::vector<double> keys_;
+    double keyNow_ = -1;
     std::wstring saveTo_;
     trim::Edit saveEdit_;
     trim::Info saveInfo_;
@@ -17812,7 +17838,7 @@ class TrimWorker {
 
 struct TrimDialog {
     enum class Playing { Opening, Ready, NeedsProxy, MakingProxy, Never };
-    enum class Part { Start, End, Playhead };
+    enum class Part { Start, End, Cut, Playhead };
 
     HWND window = nullptr;
     HWND view = nullptr;
@@ -17820,7 +17846,8 @@ struct TrimDialog {
     HWND play = nullptr;
     HWND startHere = nullptr;
     HWND endHere = nullptr;
-    HWND cutOut = nullptr;
+    HWND undo = nullptr;
+    HWND reset = nullptr;
     HWND photo = nullptr;
     HWND rotate = nullptr;
     HWND flip = nullptr;
@@ -17849,9 +17876,29 @@ struct TrimDialog {
     trim::Info info;
     trim::Edit edit;
     double playhead = 0;
-    double keyTime = -1;  // Where a quick cut starts; -1 if not known (yet)
+    // Where quick cuts can start, for times in milliseconds; -1 if nowhere
+    std::map<int, double> keys;
     Part active = Part::Start;
     bool dragging = false;
+    bool pressed = false;  // On the timeline, but not dragged yet
+    int pressedAt = 0;
+    int hotCut = -1;  // Whose cross the mouse is on
+    // For Part::Cut: the side that stays, the one that moves, and other cuts
+    double cutAnchor = 0;
+    double cutEdge = 0;
+    std::vector<trim::Range> cutOthers;
+
+    struct Before {
+        trim::Edit edit;
+        int shape = 0;
+
+        bool operator==(const Before&) const = default;
+    };
+    Before original;
+    Before last;  // To notice changes, for undoing them
+    std::vector<Before> history;
+    bool byKey = false;  // Several of these in a row are undone at once
+    ULONGLONG keyAt = 0;
 
     player::Player player;
     Playing playing = Playing::Opening;
@@ -17882,13 +17929,27 @@ struct TrimDialog {
 
     double Length() const { return info.seconds; }
     bool Trimmed() const {
-        return edit.cutOut || edit.start > 0.05 || edit.end < Length() - 0.05;
+        return !edit.cuts.empty() || edit.start > 0.05 || edit.end < Length() - 0.05;
     }
     // Some changes need the pictures to be saved again.
     trim::Mode Mode() const {
         return edit.mode == trim::Mode::Copy && !trim::CanCopy(path, edit)
                    ? trim::Mode::Exact
                    : edit.mode;
+    }
+    static int KeyNumber(double at) { return static_cast<int>(at * 1000 + 0.5); }
+    // Where quick cuts go, if that's known already
+    bool Quick(std::vector<trim::Range>& pieces) const {
+        std::vector<double> found;
+        for (const trim::Range& piece : edit.Pieces()) {
+            auto key = keys.find(KeyNumber(piece.from));
+            if (piece.from > 0.05 && key == keys.end()) {
+                return false;
+            }
+            found.push_back(piece.from > 0.05 ? key->second : 0);
+        }
+        pieces = trim::QuickPieces(edit, found);
+        return true;
     }
     bool KeepsSound() const { return info.sound && edit.sound; }
     bool Edited() const {
@@ -17987,8 +18048,8 @@ bool DescribeTrim(TrimDialog& dialog) {
     bool other = dialog.Edited() || (dialog.info.sound && !edit.sound);
     trim::Size size = trim::EditedSize(dialog.info, edit);
     if (edit.Seconds() < kShortestTrim) {
-        dialog.note = L"This would cut out the whole video. Drag the ends of "
-                      L"the timeline to pick less.";
+        dialog.note = L"This would cut out the whole video. Click Undo, or the "
+                      L"cross on a cut to put it back.";
         return false;
     }
     std::wstring louder =
@@ -17997,8 +18058,8 @@ bool DescribeTrim(TrimDialog& dialog) {
             : L"";
     if ((mode == trim::Mode::Copy || mode == trim::Mode::Exact) && !other &&
         !dialog.Trimmed()) {
-        dialog.note = L"Drag the ends of the timeline to pick the part to "
-                      L"keep, or choose what to change.";
+        dialog.note = L"Drag across the timeline to cut out a part, or drag "
+                      L"its ends to make the video shorter.";
         return false;
     }
     switch (mode) {
@@ -18008,34 +18069,34 @@ bool DescribeTrim(TrimDialog& dialog) {
                           L". This takes longer than a quick cut.";
             break;
         case trim::Mode::Copy:
-            if (edit.cutOut && edit.end < dialog.Length() - 0.05 &&
-                dialog.keyTime >= 0) {
-                if (dialog.keyTime < edit.start + 0.05) {
-                    dialog.note = L"This part can't be cut out in the same "
-                                  L"quality. Choose Exact cut under Size.";
-                    return false;
-                }
-                if (edit.end - dialog.keyTime > 0.05) {
-                    dialog.note = L"Will go on from " +
-                                  trim::ClockText(dialog.keyTime) +
-                                  L", the closest point for a quick cut. To "
-                                  L"cut exactly, choose Exact cut.";
-                    break;
-                }
-            }
-            if (!edit.cutOut && edit.start > 0.05 && dialog.keyTime >= 0 &&
-                dialog.keyTime < 0.05 && !other &&
-                edit.end > dialog.Length() - 0.05) {
-                dialog.note = L"This video can't be cut there in the same "
-                              L"quality. Choose Exact cut under Size.";
+        {
+            std::vector<trim::Range> quick;
+            std::vector<trim::Range> pieces = edit.Pieces();
+            bool known = dialog.Quick(quick);
+            if (known &&
+                (quick.empty() ||
+                 (quick.size() == 1 && !other && quick[0].from < 0.05 &&
+                  quick[0].to > dialog.Length() - 0.05))) {
+                dialog.note = L"This can't be cut out in the same quality. "
+                              L"Choose Exact cut under Size.";
                 return false;
             }
-            if (!edit.cutOut && edit.start > 0.05 && dialog.keyTime >= 0 &&
-                edit.start - dialog.keyTime > 0.05) {
-                dialog.note = L"Will start at " +
-                              trim::ClockText(dialog.keyTime) +
-                              L", the closest point for a quick cut. For an "
-                              L"exact start, choose Exact cut.";
+            std::vector<size_t> moved;
+            for (size_t i = 0; i < quick.size(); i++) {
+                if (pieces[i].from - quick[i].from > 0.05) {
+                    moved.push_back(i);
+                }
+            }
+            if (moved.size() == 1) {
+                dialog.note =
+                    (moved[0] == 0 ? L"Will start at " : L"Will go on from ") +
+                    trim::ClockText(quick[moved[0]].from) +
+                    L", the closest point for a quick cut. To cut exactly, "
+                    L"choose Exact cut.";
+            } else if (moved.size() > 1) {
+                dialog.note = L"Parts after a cut will start a little earlier, "
+                              L"where quick cuts are possible. To cut exactly, "
+                              L"choose Exact cut.";
             } else {
                 dialog.note =
                     L"About " +
@@ -18044,6 +18105,7 @@ bool DescribeTrim(TrimDialog& dialog) {
                         dialog.Length())) +
                     L". The picture keeps its quality.";
             }
+        }
             break;
         case trim::Mode::Side:
             dialog.note = L"Saves it at " +
@@ -18077,8 +18139,44 @@ void SetGlyph(HWND button, WCHAR glyph) {
     InvalidateRect(button, nullptr, FALSE);
 }
 
+// Asks where quick cuts can start, for the pieces where that isn't known.
+void AskKeyTimes(TrimDialog& dialog) {
+    std::vector<double> times;
+    if (dialog.Mode() == trim::Mode::Copy) {
+        for (const trim::Range& piece : dialog.edit.Pieces()) {
+            if (piece.from > 0.05 &&
+                !dialog.keys.contains(TrimDialog::KeyNumber(piece.from))) {
+                times.push_back(piece.from);
+            }
+        }
+    }
+    dialog.worker->WantKeys(std::move(times));
+}
+
+// After any change, once it's done: remembers what was there before.
+void NoteTrimChange(TrimDialog& dialog) {
+    TrimDialog::Before now = {dialog.edit, dialog.shape};
+    bool byKey = std::exchange(dialog.byKey, false);
+    if (now == dialog.last) {
+        return;
+    }
+    ULONGLONG time = GetTickCount64();
+    bool more = byKey && dialog.keyAt && time - dialog.keyAt < 1000;
+    dialog.keyAt = byKey ? time : 0;
+    if (!more) {
+        dialog.history.push_back(dialog.last);
+    }
+    dialog.last = now;
+}
+
 void UpdateTrim(TrimDialog& dialog) {
     HWND focus = GetFocus();
+    if (!dialog.dragging && !dialog.cropPart) {
+        NoteTrimChange(dialog);
+        AskKeyTimes(dialog);
+    }
+    EnableWindow(dialog.undo, !dialog.history.empty());
+    EnableWindow(dialog.reset, dialog.last != dialog.original);
     EnableWindow(dialog.save, DescribeTrim(dialog));
     for (const TrimSize& size : kTrimSizes) {
         if (IsTrimSize(dialog, size)) {
@@ -18110,8 +18208,6 @@ void UpdateTrim(TrimDialog& dialog) {
     for (HWND button : {dialog.crop, dialog.speed, dialog.volume}) {
         InvalidateRect(button, nullptr, FALSE);
     }
-    SetGlyph(dialog.cutOut, dialog.edit.cutOut ? kGlyphCheckboxChecked
-                                               : kGlyphCheckbox);
     SetGlyph(dialog.sound, dialog.info.sound && dialog.edit.sound
                                ? kGlyphCheckboxChecked
                                : kGlyphCheckbox);
@@ -18144,9 +18240,7 @@ double TrimVolumeAt(const TrimDialog& dialog, double at) {
     double volume = std::min(1.0, edit.volume);
     if (edit.fade) {
         double length = std::min(1.0, edit.SavedSeconds() / 4);
-        double from = edit.cutOut ? 0 : edit.start;
-        double to = edit.cutOut ? dialog.Length() : edit.end;
-        double nearest = std::min(at - from, to - at) / edit.speed;
+        double nearest = std::min(at - edit.start, edit.end - at) / edit.speed;
         volume *= std::clamp(nearest / length, 0.0, 1.0);
     }
     return volume;
@@ -18189,18 +18283,19 @@ void PlayTrim(TrimDialog& dialog) {
     } else if (dialog.playing == TrimDialog::Playing::Opening) {
         dialog.wantPlay = true;
     } else if (dialog.playing == TrimDialog::Playing::Ready) {
-        // With a part cut out: everything else, from a little before it if
-        // that's where we are.
-        bool cutOut = dialog.edit.cutOut;
-        if (cutOut && dialog.playhead > dialog.edit.start - 0.05 &&
-            dialog.playhead < dialog.edit.end + 0.05) {
-            dialog.playhead = std::max(0.0, dialog.edit.start - 2);
+        // At a cut: from a little before it, to show how it goes on.
+        for (const trim::Range& cut : dialog.edit.cuts) {
+            if (dialog.playhead > cut.from - 0.05 &&
+                dialog.playhead < cut.to + 0.05) {
+                dialog.playhead = std::max(dialog.edit.start, cut.from - 2);
+                break;
+            }
         }
-        double end = cutOut ? dialog.Length() : dialog.edit.end;
+        double end = dialog.edit.end;
         bool past = dialog.playhead > end + 0.1 &&
                     dialog.playhead < dialog.Length() - 0.1;
         if (!past && dialog.playhead > end - 0.1) {
-            dialog.playhead = cutOut ? 0 : dialog.edit.start;
+            dialog.playhead = dialog.edit.start;
         }
         dialog.stopAt = past ? dialog.Length() : end;
         dialog.wantPlay = false;
@@ -18215,28 +18310,12 @@ void PlayTrim(TrimDialog& dialog) {
     UpdateTrim(dialog);
 }
 
-// After the cut changed: where would a quick one start, or go on?
-void AskKeyTime(TrimDialog& dialog) {
-    double at = dialog.edit.KeyAt();
-    dialog.keyTime = at > 0.05 ? -1 : 0;
-    if (dialog.keyTime < 0 && dialog.Mode() == trim::Mode::Copy) {
-        dialog.worker->WantKey(at);
-    }
-}
-
-// Whether that depends on the part being dragged
-bool MovesKeyTime(const TrimDialog& dialog) {
-    return dialog.active == (dialog.edit.cutOut ? TrimDialog::Part::End
-                                                : TrimDialog::Part::Start);
-}
-
-// The end isn't part of what's kept: shows the last picture that is. If the
-// part is cut out, its start isn't.
+// What's cut off isn't part of it: shows the last picture before that.
 double TrimShownTime(const TrimDialog& dialog) {
-    auto before = dialog.edit.cutOut ? TrimDialog::Part::Start
-                                     : TrimDialog::Part::End;
-    return dialog.active == before ? std::max(0.0, dialog.playhead - 0.04)
-                                   : dialog.playhead;
+    bool before = dialog.active == TrimDialog::Part::End ||
+                  (dialog.active == TrimDialog::Part::Cut &&
+                   dialog.cutEdge < dialog.cutAnchor);
+    return before ? std::max(0.0, dialog.playhead - 0.04) : dialog.playhead;
 }
 
 void MoveTrimPart(TrimDialog& dialog, double to) {
@@ -18254,15 +18333,18 @@ void MoveTrimPart(TrimDialog& dialog, double to) {
             edit.end = std::clamp(to, edit.start + shortest, length);
             dialog.playhead = edit.end;
             break;
+        case TrimDialog::Part::Cut:
+            dialog.cutEdge = std::clamp(to, edit.start, edit.end);
+            dialog.playhead = dialog.cutEdge;
+            edit.cuts = dialog.cutOthers;
+            if (std::fabs(dialog.cutEdge - dialog.cutAnchor) >= kShortestCut) {
+                edit.cuts = trim::AddCut(edit.cuts,
+                                         {dialog.cutAnchor, dialog.cutEdge});
+            }
+            break;
         case TrimDialog::Part::Playhead:
             dialog.playhead = std::clamp(to, 0.0, length);
             break;
-    }
-    if (MovesKeyTime(dialog)) {
-        dialog.keyTime = -1;
-        if (!dialog.dragging) {
-            AskKeyTime(dialog);
-        }
     }
     ShowTrimTime(dialog, TrimShownTime(dialog));
     UpdateTrim(dialog);
@@ -18291,26 +18373,18 @@ void SetTrimHere(TrimDialog& dialog, bool start) {
         dialog.active = TrimDialog::Part::End;
         dialog.playhead = edit.end;
     }
-    AskKeyTime(dialog);
     UpdateTrim(dialog);
 }
 
-// Keeps the picked part, or cuts it out and keeps the rest.
-void SwitchTrimCutOut(TrimDialog& dialog) {
+// Puts back what was cut out.
+void RemoveTrimCut(TrimDialog& dialog, size_t index) {
     PauseTrim(dialog);
     dialog.photoNote.clear();
-    trim::Edit& edit = dialog.edit;
-    if (!edit.cutOut && !dialog.Trimmed()) {
-        // Nothing was picked: start with the middle.
-        edit.start = dialog.Length() / 3;
-        edit.end = dialog.Length() * 2 / 3;
-        dialog.active = TrimDialog::Part::Start;
-        dialog.playhead = edit.start;
+    if (index < dialog.edit.cuts.size()) {
+        dialog.edit.cuts.erase(dialog.edit.cuts.begin() + index);
     }
-    edit.cutOut = !edit.cutOut;
-    edit.whole = dialog.Length();
-    ShowTrimTime(dialog, TrimShownTime(dialog));
-    AskKeyTime(dialog);
+    dialog.hotCut = -1;
+    dialog.active = TrimDialog::Part::Playhead;
     UpdateTrim(dialog);
 }
 
@@ -18351,6 +18425,27 @@ int TimelineX(const TrimDialog& dialog, const RECT& track, double at) {
                                          0.5);
 }
 
+constexpr COLORREF kCutColor = RGB(209, 52, 56);
+
+// The part of a cut that shows: none if the ends have passed it.
+RECT TimelineCut(const TrimDialog& dialog, const RECT& track, size_t index) {
+    const trim::Range& cut = dialog.edit.cuts[index];
+    double from = std::max(cut.from, dialog.edit.start);
+    double to = std::max(from, std::min(cut.to, dialog.edit.end));
+    return {TimelineX(dialog, track, from), track.top,
+            TimelineX(dialog, track, to), track.bottom};
+}
+
+// Where its cross is, if there's room.
+RECT TimelineCross(const RECT& cut) {
+    if (cut.right - cut.left < S(32)) {
+        return {};
+    }
+    int x = (cut.left + cut.right) / 2;
+    int y = (cut.top + cut.bottom) / 2;
+    return {x - S(10), y - S(10), x + S(10), y + S(10)};
+}
+
 void PaintTimeline(TrimDialog& dialog, HDC target) {
     RECT rc;
     GetClientRect(dialog.timeline, &rc);
@@ -18384,36 +18479,33 @@ void PaintTimeline(TrimDialog& dialog, HDC target) {
     HBITMAP shade = CreateCompatibleBitmap(dc, 1, 1);
     HGDIOBJ old = SelectObject(memory, shade);
     SetPixel(memory, 0, 0, g.colors.bar);
-    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 190, 0};
     int height = track.bottom - track.top;
-    bool cutOut = dialog.edit.cutOut;
-    if (cutOut) {
-        AlphaBlend(dc, start, track.top, end - start, height, memory, 0, 0, 1,
-                   1, blend);
+    auto dim = [&](int left, int right, BYTE strength) {
+        if (right > left) {
+            BLENDFUNCTION blend = {AC_SRC_OVER, 0, strength, 0};
+            AlphaBlend(dc, left, track.top, right - left, height, memory, 0, 0,
+                       1, 1, blend);
+        }
+    };
+    dim(track.left, start, 190);
+    dim(end, track.right, 190);
+    std::vector<RECT> cuts;
+    for (size_t i = 0; i < dialog.edit.cuts.size(); i++) {
+        cuts.push_back(TimelineCut(dialog, track, i));
+        dim(cuts.back().left, cuts.back().right, 150);
     }
-    if (!cutOut && start > track.left) {
-        AlphaBlend(dc, track.left, track.top, start - track.left, height,
-                   memory, 0, 0, 1, 1, blend);
-    }
-    if (!cutOut && end < track.right) {
-        AlphaBlend(dc, end, track.top, track.right - end, height, memory, 0, 0,
-                   1, 1, blend);
+    SetPixel(memory, 0, 0, kCutColor);
+    for (const RECT& cut : cuts) {
+        dim(cut.left, cut.right, 90);
     }
     SelectObject(memory, old);
     DeleteObject(shade);
     DeleteDC(memory);
 
     HBRUSH accent = CreateSolidBrush(g.colors.accent);
-    // Lines along what's kept
-    for (const auto& [left, right] : std::vector<std::pair<int, int>>{
-             {cutOut ? static_cast<int>(track.left) : start, cutOut ? start : end},
-             {end, cutOut ? static_cast<int>(track.right) : end}}) {
-        RECT above = {left, track.top - S(3), right, track.top};
-        RECT below = {left, track.bottom, right, track.bottom + S(3)};
-        FillRect(dc, &above, accent);
-        FillRect(dc, &below, accent);
-    }
     RECT edges[] = {
+        {start, track.top - S(3), end, track.top},
+        {start, track.bottom, end, track.bottom + S(3)},
         {start - S(10), track.top - S(3), start, track.bottom + S(3)},
         {end, track.top - S(3), end + S(10), track.bottom + S(3)},
     };
@@ -18428,11 +18520,38 @@ void PaintTimeline(TrimDialog& dialog, HDC target) {
         FillRect(dc, &line, grip);
     }
     DeleteObject(grip);
+
+    // Cuts, each with a cross to put it back
+    HBRUSH red = CreateSolidBrush(kCutColor);
+    HBRUSH white = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+    for (size_t i = 0; i < cuts.size(); i++) {
+        RECT cut = cuts[i];
+        if (cut.right <= cut.left) {
+            continue;
+        }
+        RECT lines[] = {
+            {cut.left, track.top - S(3), cut.right, track.top},
+            {cut.left, track.bottom, cut.right, track.bottom + S(3)},
+            {cut.left, track.top, cut.left + S(2), track.bottom},
+            {cut.right - S(2), track.top, cut.right, track.bottom},
+        };
+        for (const RECT& line : lines) {
+            FillRect(dc, &line, red);
+        }
+        RECT cross = TimelineCross(cut);
+        if (cross.right > cross.left) {
+            bool hot = dialog.hotCut == static_cast<int>(i);
+            FillRoundRect(dc, cross, hot ? RGB(255, 255, 255) : kCutColor);
+            DrawGlyph(dc, kGlyphClose, g.smallIconFont, cross,
+                      hot ? kCutColor : RGB(255, 255, 255));
+        }
+    }
+    DeleteObject(red);
     int head = TimelineX(dialog, track, dialog.playhead);
     RECT line = {head - S(2), rc.top, head + S(2), rc.bottom};
     FillRect(dc, &line, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
     InflateRect(&line, -S(1), 0);
-    FillRect(dc, &line, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    FillRect(dc, &line, white);
 
     BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, oldBitmap);
@@ -18459,17 +18578,51 @@ LRESULT CALLBACK TimelineProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         return dialog->Length() * (at - track.left) /
                std::max<LONG>(1, track.right - track.left);
     };
-    // Handles are easier to grab than they look.
-    auto partAt = [&](int at) {
+    struct Hit {
+        TrimDialog::Part part = TrimDialog::Part::Playhead;
+        bool grabs = false;  // Something that can be dragged
+        int at = 0;          // Where that is
+        int cut = -1;
+        bool left = false;  // Side of the cut
+        bool cross = false;
+    };
+    // Things are easier to grab than they look.
+    auto hitAt = [&](int at, int y) {
+        Hit hit;
+        for (size_t i = 0; i < dialog->edit.cuts.size(); i++) {
+            RECT cross = TimelineCross(TimelineCut(*dialog, track, i));
+            if (PtInRect(&cross, {at, y})) {
+                hit.cut = static_cast<int>(i);
+                hit.cross = true;
+                return hit;
+            }
+        }
         int start = TimelineX(*dialog, track, dialog->edit.start);
         int end = TimelineX(*dialog, track, dialog->edit.end);
         if (at >= start - S(14) && at <= start + S(3)) {
-            return TrimDialog::Part::Start;
+            return Hit{TrimDialog::Part::Start, true, start};
         }
         if (at >= end - S(3) && at <= end + S(14)) {
-            return TrimDialog::Part::End;
+            return Hit{TrimDialog::Part::End, true, end};
         }
-        return TrimDialog::Part::Playhead;
+        int nearest = S(6);
+        for (size_t i = 0; i < dialog->edit.cuts.size(); i++) {
+            RECT cut = TimelineCut(*dialog, track, i);
+            for (bool left : {true, false}) {
+                int edge = left ? cut.left : cut.right;
+                if (cut.right > cut.left && std::abs(at - edge) < nearest) {
+                    nearest = std::abs(at - edge);
+                    hit = {TrimDialog::Part::Cut, true, edge,
+                           static_cast<int>(i), left};
+                }
+            }
+        }
+        int head = TimelineX(*dialog, track, dialog->playhead);
+        if (!hit.grabs && std::abs(at - head) < S(6)) {
+            hit.grabs = true;
+            hit.at = head;
+        }
+        return hit;
     };
     switch (uMsg) {
         case WM_ERASEBKGND:
@@ -18487,28 +18640,64 @@ LRESULT CALLBACK TimelineProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             POINT at;
             GetCursorPos(&at);
             ScreenToClient(hWnd, &at);
-            if (partAt(at.x) != TrimDialog::Part::Playhead) {
-                SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
-                return TRUE;
-            }
-            break;
+            Hit hit = hitAt(at.x, at.y);
+            SetCursor(LoadCursorW(nullptr, hit.cross        ? IDC_HAND
+                                           : hit.grabs      ? IDC_SIZEWE
+                                           : dialog->dragging ? IDC_SIZEWE
+                                                            : IDC_IBEAM));
+            return TRUE;
         }
         case WM_LBUTTONDOWN: {
             SetFocus(hWnd);
+            Hit hit = hitAt(x, GET_Y_LPARAM(lParam));
+            if (hit.cross) {
+                RemoveTrimCut(*dialog, hit.cut);
+                return 0;
+            }
             SetCapture(hWnd);
-            dialog->active = partAt(x);
+            dialog->active = hit.part;
             dialog->dragging = true;
-            grabbed = dialog->active == TrimDialog::Part::Start
-                          ? x - TimelineX(*dialog, track, dialog->edit.start)
-                      : dialog->active == TrimDialog::Part::End
-                          ? x - TimelineX(*dialog, track, dialog->edit.end)
-                          : 0;
+            grabbed = hit.grabs ? x - hit.at : 0;
+            if (hit.part == TrimDialog::Part::Cut) {
+                trim::Range cut = dialog->edit.cuts[hit.cut];
+                dialog->cutAnchor = hit.left ? cut.to : cut.from;
+                dialog->cutEdge = hit.left ? cut.from : cut.to;
+                dialog->cutOthers = dialog->edit.cuts;
+                dialog->cutOthers.erase(dialog->cutOthers.begin() + hit.cut);
+            }
+            // Elsewhere, a click shows that moment and dragging makes a cut.
+            dialog->pressed = !hit.grabs;
+            dialog->pressedAt = x;
             MoveTrimPart(*dialog, timeAt(x - grabbed));
             return 0;
         }
-        case WM_MOUSEMOVE:
-            if (dialog->dragging) {
+        case WM_MOUSEMOVE: {
+            if (dialog->pressed && std::abs(x - dialog->pressedAt) > S(5)) {
+                dialog->pressed = false;
+                dialog->active = TrimDialog::Part::Cut;
+                dialog->cutAnchor =
+                    std::clamp(timeAt(dialog->pressedAt), dialog->edit.start,
+                               dialog->edit.end);
+                dialog->cutOthers = dialog->edit.cuts;
+            }
+            if (dialog->dragging && !dialog->pressed) {
                 MoveTrimPart(*dialog, timeAt(x - grabbed));
+            }
+            Hit hit = dialog->dragging ? Hit{}
+                                       : hitAt(x, GET_Y_LPARAM(lParam));
+            int hot = hit.cross ? hit.cut : -1;
+            if (hot != dialog->hotCut) {
+                dialog->hotCut = hot;
+                InvalidateRect(hWnd, nullptr, FALSE);
+                TRACKMOUSEEVENT track_ = {sizeof(track_), TME_LEAVE, hWnd, 0};
+                TrackMouseEvent(&track_);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (dialog->hotCut >= 0) {
+                dialog->hotCut = -1;
+                InvalidateRect(hWnd, nullptr, FALSE);
             }
             return 0;
         case WM_LBUTTONUP:
@@ -18518,10 +18707,7 @@ LRESULT CALLBACK TimelineProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             return 0;
         case WM_CAPTURECHANGED:
             if (dialog->dragging) {
-                dialog->dragging = false;
-                if (MovesKeyTime(*dialog)) {
-                    AskKeyTime(*dialog);
-                }
+                dialog->dragging = dialog->pressed = false;
                 UpdateTrim(*dialog);
             }
             return 0;
@@ -18531,8 +18717,22 @@ LRESULT CALLBACK TimelineProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                              ? dialog->edit.start
                          : dialog->active == TrimDialog::Part::End
                              ? dialog->edit.end
+                         : dialog->active == TrimDialog::Part::Cut
+                             ? dialog->cutEdge
                              : dialog->playhead;
+            dialog->byKey = wParam == VK_LEFT || wParam == VK_RIGHT;
             switch (wParam) {
+                case VK_DELETE:
+                case VK_BACK:
+                    for (size_t i = 0; i < dialog->edit.cuts.size(); i++) {
+                        const trim::Range& cut = dialog->edit.cuts[i];
+                        if (dialog->playhead > cut.from - 0.05 &&
+                            dialog->playhead < cut.to + 0.05) {
+                            RemoveTrimCut(*dialog, i);
+                            break;
+                        }
+                    }
+                    break;
                 case VK_LEFT: MoveTrimPart(*dialog, now - by); break;
                 case VK_RIGHT: MoveTrimPart(*dialog, now + by); break;
                 case VK_HOME: MoveTrimPart(*dialog, 0); break;
@@ -18769,12 +18969,16 @@ LRESULT CALLBACK TrimViewProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             }
             return 0;
         case WM_CAPTURECHANGED:
-            dialog->cropPart = 0;
+            if (dialog->cropPart) {
+                dialog->cropPart = 0;
+                UpdateTrim(*dialog);
+            }
             return 0;
         case WM_KEYDOWN: {
             int x = (wParam == VK_RIGHT) - (wParam == VK_LEFT);
             int y = (wParam == VK_DOWN) - (wParam == VK_UP);
             if (dialog->edit.cropped && (x || y)) {
+                dialog->byKey = true;
                 // Shift makes it larger or smaller instead of moving it.
                 trim::Size size =
                     trim::TurnedSize(dialog->info, dialog->edit.turn);
@@ -18816,9 +19020,42 @@ void TurnTrim(TrimDialog& dialog, bool rotate) {
                               shape, trim::TurnedSize(dialog.info, edit.turn))
                         : trim::TurnBox(edit.crop, before);
     }
-    AskKeyTime(dialog);
     ShowTrimPicture(dialog);
     UpdateTrim(dialog);
+}
+
+// The picture takes the keyboard only while there's a box to move.
+void AllowCropKeys(TrimDialog& dialog) {
+    SetWindowLongPtrW(
+        dialog.view, GWL_STYLE,
+        (GetWindowLongPtrW(dialog.view, GWL_STYLE) & ~WS_TABSTOP) |
+            (dialog.edit.cropped ? WS_TABSTOP : 0));
+}
+
+// Goes back to how things were.
+void RestoreTrim(TrimDialog& dialog, const TrimDialog::Before& before) {
+    PauseTrim(dialog);
+    dialog.photoNote.clear();
+    dialog.edit = before.edit;
+    dialog.shape = before.shape;
+    dialog.active = TrimDialog::Part::Playhead;
+    dialog.hotCut = -1;
+    AllowCropKeys(dialog);
+    dialog.player.SetSpeed(dialog.edit.speed);
+    dialog.player.Mute(!dialog.edit.sound);
+    dialog.player.SetVolume(TrimVolumeAt(dialog, dialog.playhead));
+    ShowTrimPicture(dialog);
+    ShowTrimTime(dialog, dialog.playhead);
+}
+
+void UndoTrim(TrimDialog& dialog) {
+    if (!dialog.history.empty()) {
+        dialog.last = dialog.history.back();
+        dialog.history.pop_back();
+        dialog.keyAt = 0;
+        RestoreTrim(dialog, dialog.last);
+        UpdateTrim(dialog);
+    }
 }
 
 void ChooseTrimCrop(TrimDialog& dialog) {
@@ -18849,11 +19086,7 @@ void ChooseTrimCrop(TrimDialog& dialog) {
         edit.crop = {size.width * 0.1, size.height * 0.1, size.width * 0.8,
                      size.height * 0.8};
     }
-    SetWindowLongPtrW(
-        dialog.view, GWL_STYLE,
-        (GetWindowLongPtrW(dialog.view, GWL_STYLE) & ~WS_TABSTOP) |
-            (edit.cropped ? WS_TABSTOP : 0));
-    AskKeyTime(dialog);
+    AllowCropKeys(dialog);
     ShowTrimPicture(dialog);
     UpdateTrim(dialog);
 }
@@ -18870,7 +19103,6 @@ void ChooseTrimSpeed(TrimDialog& dialog) {
     if (int command = ShowPhotosMenu(menu, dialog.speed, dialog.window)) {
         dialog.edit.speed = kTrimSpeeds[command - 1].value;
         dialog.player.SetSpeed(dialog.edit.speed);
-        AskKeyTime(dialog);
         UpdateTrim(dialog);
     }
 }
@@ -18932,7 +19164,6 @@ void ChooseTrimSize(TrimDialog& dialog) {
         dialog.edit.mode = size.mode;
         dialog.edit.side = size.side;
         dialog.edit.bytes = size.megabytes * 1000000ull;
-        AskKeyTime(dialog);
         UpdateTrim(dialog);
     }
 }
@@ -19052,18 +19283,31 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             DrawTextW(dc, FileNameOf(dialog->path).c_str(), -1,
                       &dialog->headingRect, line);
             SelectObject(dc, g.textFont);
-            std::wstring times =
-                trim::ClockText(dialog->playhead) +
-                (dialog->edit.cutOut ? L"     Cut out " : L"     Keep ") +
-                trim::ClockText(dialog->edit.start) + L" to " +
-                trim::ClockText(dialog->edit.end) + L"  (" +
-                trim::ClockText(dialog->edit.Seconds()) +
-                (dialog->edit.cutOut ? L" left" : L"") +
-                (dialog->edit.speed != 1
-                     ? L", saved as " +
-                           trim::ClockText(dialog->edit.SavedSeconds())
-                     : L"") +
-                L")";
+            const trim::Edit& edit = dialog->edit;
+            std::wstring kept = trim::ClockText(edit.Seconds());
+            std::wstring times = trim::ClockText(dialog->playhead) + L"     ";
+            if (dialog->active == TrimDialog::Part::Cut &&
+                edit.cuts != dialog->cutOthers) {
+                times += L"Cut out " +
+                         trim::ClockText(std::min(dialog->cutAnchor,
+                                                  dialog->cutEdge)) +
+                         L" to " +
+                         trim::ClockText(std::max(dialog->cutAnchor,
+                                                  dialog->cutEdge)) +
+                         L"  (" + kept + L" left";
+            } else if (!edit.cuts.empty()) {
+                times += L"Keep " + kept + L" of " +
+                         trim::ClockText(dialog->Length()) + L"  (" +
+                         std::to_wstring(edit.cuts.size()) +
+                         (edit.cuts.size() == 1 ? L" cut" : L" cuts");
+            } else {
+                times += L"Keep " + trim::ClockText(edit.start) + L" to " +
+                         trim::ClockText(edit.end) + L"  (" + kept;
+            }
+            if (edit.speed != 1) {
+                times += L", saved as " + trim::ClockText(edit.SavedSeconds());
+            }
+            times += L")";
             DrawTextW(dc, times.c_str(), -1, &dialog->timesRect,
                       DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
                           DT_END_ELLIPSIS);
@@ -19100,18 +19344,24 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                     UpdateTrim(*dialog);
                     return 0;
                 }
-                if (dialog->edit.cutOut &&
-                    dialog->playhead >= dialog->edit.start &&
-                    dialog->playhead < dialog->edit.end - 0.05) {
-                    if (dialog->edit.end < dialog->Length() - 0.05) {
-                        dialog->playhead = dialog->edit.end;
-                        dialog->player.Seek(dialog->playhead);
-                    } else {
-                        dialog->playhead = dialog->edit.start;
+                bool jumped = false;
+                for (const trim::Range& cut : dialog->edit.cuts) {
+                    if (dialog->playhead < cut.from ||
+                        dialog->playhead >= cut.to - 0.05 ||
+                        dialog->playhead >= dialog->edit.end) {
+                        continue;
+                    }
+                    if (cut.to > dialog->edit.end - 0.05) {
+                        dialog->playhead = cut.from;  // Nothing comes after
                         PauseTrim(*dialog);
                         UpdateTrim(*dialog);
                         return 0;
                     }
+                    dialog->playhead = cut.to;
+                    jumped = true;
+                }
+                if (jumped) {
+                    dialog->player.Seek(dialog->playhead);
                 }
                 if (dialog->edit.fade) {
                     dialog->player.SetVolume(
@@ -19138,12 +19388,9 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             InvalidateRect(dialog->timeline, nullptr, FALSE);
             return 0;
         case kTrimKey:
-            // Unless it has moved on
-            if (static_cast<WPARAM>(dialog->edit.KeyAt() * 1000 + 0.5) ==
-                wParam) {
-                dialog->keyTime = lParam / 1000.0;
-                UpdateTrim(*dialog);
-            }
+            dialog->keys[static_cast<int>(wParam)] =
+                lParam < 0 ? -1 : lParam / 1000.0;
+            UpdateTrim(*dialog);
             return 0;
         case kTrimSaved:
             dialog->savingPhoto = false;
@@ -19173,8 +19420,12 @@ LRESULT CALLBACK TrimWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                     dialog->photoNote.clear();
                 }
                 switch (LOWORD(wParam)) {
-                    case ID_TRIM_CUT_OUT:
-                        SwitchTrimCutOut(*dialog);
+                    case ID_TRIM_UNDO:
+                        UndoTrim(*dialog);
+                        break;
+                    case ID_TRIM_RESET:
+                        RestoreTrim(*dialog, dialog->original);
+                        UpdateTrim(*dialog);
                         break;
                     case ID_TRIM_PICTURE:
                         SaveTrimPicture(*dialog);
@@ -19325,8 +19576,8 @@ bool ShowTrimWindow(TrimDialog& dialog) {
         button(ID_TRIM_VOLUME, kGlyphVolume, L"Volume: 300%, fades");
     dialog.size = button(ID_TRIM_SIZE, kGlyphVideo, L"Size: Fit in 100 MB");
     dialog.sound = button(ID_TRIM_SOUND, kGlyphCheckbox, L"Keep the sound");
-    dialog.cutOut =
-        button(ID_TRIM_CUT_OUT, kGlyphCheckbox, L"Cut this part out");
+    dialog.undo = button(ID_TRIM_UNDO, kGlyphUndo, L"Undo");
+    dialog.reset = button(ID_TRIM_RESET, kGlyphStartOver, L"Start over");
     dialog.place =
         button(ID_TRIM_PLACE, kGlyphCheckbox, L"Put it in the other pane");
     dialog.save = button(ID_TRIM_SAVE, kGlyphCheck, L"Save a copy");
@@ -19351,7 +19602,8 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     placeRow({dialog.rotate, dialog.flip, dialog.crop, dialog.speed,
               dialog.volume},
              editsTop);
-    placeRow({dialog.cutOut, dialog.size, dialog.sound, dialog.place},
+    placeRow({dialog.undo, dialog.reset, dialog.size, dialog.sound,
+              dialog.place},
              optionsTop);
     int saveWidth = LabelButtonWidth(dialog.save) + S(4);
     int closeWidth = std::max(LabelButtonWidth(dialog.close), S(90));
@@ -19363,7 +19615,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
     dialog.noteRect = {margin, buttonsTop - S(2), saveLeft - S(16),
                        buttonsTop + buttonHeight + S(8)};
     for (HWND one : {dialog.play, dialog.startHere, dialog.endHere,
-                     dialog.photo, dialog.cutOut,
+                     dialog.photo, dialog.undo, dialog.reset,
                      dialog.rotate, dialog.flip, dialog.crop, dialog.speed,
                      dialog.volume, dialog.size, dialog.sound, dialog.place, dialog.save, dialog.close}) {
         SetWindowLongPtrW(one, GWL_STYLE,
@@ -19385,6 +19637,7 @@ bool ShowTrimWindow(TrimDialog& dialog) {
         dialog.frameSize,
         SIZE{(track.right - track.left) / count, stripHeight}, count);
     dialog.worker->WantStill(0);
+    dialog.original = dialog.last = {dialog.edit, dialog.shape};
     UpdateTrim(dialog);
 
     EnableWindow(g.main, FALSE);
@@ -19402,7 +19655,19 @@ bool ShowTrimWindow(TrimDialog& dialog) {
             break;
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-            dialog.done = true;
+            if (dialog.dragging || dialog.cropPart) {
+                RestoreTrim(dialog, dialog.last);  // Only cancels that
+                ReleaseCapture();
+            } else {
+                dialog.done = true;
+            }
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == L'Z' &&
+            IsKeyDown(VK_CONTROL)) {
+            if (!dialog.dragging && !dialog.cropPart) {
+                UndoTrim(dialog);
+            }
             continue;
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
@@ -19497,7 +19762,6 @@ void TrimOneVideo(Pane* pane, const std::wstring& path) {
         return;
     }
     dialog.edit.end = dialog.info.seconds;
-    dialog.keyTime = 0;
     dialog.hint = std::to_wstring(dialog.info.width) + L" \u00D7 " +
                   std::to_wstring(dialog.info.height) + L"  \u00B7  " +
                   trim::ClockText(dialog.info.seconds) + L"  \u00B7  " +

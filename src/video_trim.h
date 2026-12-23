@@ -40,6 +40,17 @@ struct Box {
     double y = 0;
     double width = 0;
     double height = 0;
+
+    bool operator==(const Box&) const = default;
+};
+
+// Part of a video, in seconds
+struct Range {
+    double from = 0;
+    double to = 0;
+
+    double Seconds() const { return to - from; }
+    bool operator==(const Range&) const = default;
 };
 
 // How the picture is turned: mirrored left to right first, if it is, and then
@@ -56,6 +67,7 @@ struct Turn {
         quarters = (4 - quarters) % 4;
         mirrored = !mirrored;
     }
+    bool operator==(const Turn&) const = default;
 };
 
 struct Edit {
@@ -69,6 +81,7 @@ struct Edit {
     // the frame there and not the one before. Some formats need more.
     double nudge = kNudge;
 
+    static constexpr double kShortest = 0.05;  // Of a piece worth keeping
     static constexpr double kNudge = 0.0005;
     static constexpr double kLargeNudge = 0.14;
 
@@ -79,17 +92,36 @@ struct Edit {
     double volume = 1;
     bool fade = false;  // The sound, in and out
 
-    // Leaves out the part from start to end, and keeps the rest of the video,
-    // which is `whole` seconds long.
-    bool cutOut = false;
-    double whole = 0;
+    std::vector<Range> cuts;  // Left out between start and end
 
+    // What's kept, in order
+    std::vector<Range> Pieces() const {
+        std::vector<Range> sorted = cuts;
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const Range& a, const Range& b) { return a.from < b.from; });
+        std::vector<Range> pieces;
+        double at = start;
+        for (const Range& cut : sorted) {
+            double from = std::min(cut.from, end);
+            if (from - at >= kShortest) {
+                pieces.push_back({at, from});
+            }
+            at = std::max(at, cut.to);
+        }
+        if (end - at >= kShortest) {
+            pieces.push_back({at, end});
+        }
+        return pieces;
+    }
     double Seconds() const {
-        return cutOut ? std::max(0.0, whole - (end - start)) : end - start;
+        double seconds = 0;
+        for (const Range& piece : Pieces()) {
+            seconds += piece.Seconds();
+        }
+        return seconds;
     }
     double SavedSeconds() const { return Seconds() / speed; }
-    // Where a quick cut needs a picture that stands on its own
-    double KeyAt() const { return cutOut ? end : start; }
+    bool operator==(const Edit&) const = default;
     // Whether the pictures or their times change
     bool ChangesPicture() const {
         return turn.Any() || cropped || speed != 1;
@@ -99,18 +131,53 @@ struct Edit {
     }
 };
 
-// Leaving out the start or end is the same as keeping the rest.
+// The cuts with this one added: in order, and as one where they meet.
+inline std::vector<Range> AddCut(std::vector<Range> cuts, Range cut) {
+    if (cut.from > cut.to) {
+        std::swap(cut.from, cut.to);
+    }
+    cuts.push_back(cut);
+    std::sort(cuts.begin(), cuts.end(),
+              [](const Range& a, const Range& b) { return a.from < b.from; });
+    std::vector<Range> result;
+    for (const Range& one : cuts) {
+        if (!result.empty() &&
+            one.from <= result.back().to + Edit::kShortest) {
+            result.back().to = std::max(result.back().to, one.to);
+        } else {
+            result.push_back(one);
+        }
+    }
+    return result;
+}
+
+// The same with only the cuts that have something on both sides.
 inline Edit Simpler(Edit edit) {
-    if (edit.cutOut && edit.start < 0.05) {
-        edit.start = edit.end;
-        edit.end = edit.whole;
-        edit.cutOut = false;
-    } else if (edit.cutOut && edit.end > edit.whole - 0.05) {
-        edit.end = edit.start;
-        edit.start = 0;
-        edit.cutOut = false;
+    std::vector<Range> pieces = edit.Pieces();
+    edit.cuts.clear();
+    if (!pieces.empty()) {
+        edit.start = pieces.front().from;
+        edit.end = pieces.back().to;
+    }
+    for (size_t i = 1; i < pieces.size(); i++) {
+        edit.cuts.push_back({pieces[i - 1].to, pieces[i].from});
     }
     return edit;
+}
+
+// Where quick cuts go, given where each piece can start: `keys` has one for
+// each piece. Empty if a cut would disappear.
+inline std::vector<Range> QuickPieces(const Edit& edit,
+                                      const std::vector<double>& keys) {
+    std::vector<Range> pieces = edit.Pieces();
+    for (size_t i = 0; i < pieces.size(); i++) {
+        if (i >= keys.size() || keys[i] < 0 ||
+            (i > 0 && keys[i] < pieces[i - 1].to + Edit::kShortest)) {
+            return {};
+        }
+        pieces[i].from = keys[i];
+    }
+    return pieces;
 }
 
 struct Size {
@@ -383,7 +450,7 @@ inline bool CanCopy(const std::wstring& path) {
 // some kinds of files: they say how to show the pictures.
 inline bool CanCopy(const std::wstring& path, const Edit& edit) {
     if (!CanCopy(path) || edit.cropped || edit.speed != 1 ||
-        edit.turn.mirrored || (edit.cutOut && edit.ChangesSound())) {
+        edit.turn.mirrored || (!edit.cuts.empty() && edit.ChangesSound())) {
         return false;
     }
     std::wstring extension = Extension(path);
@@ -452,11 +519,22 @@ inline std::wstring ScaleFilter(int side) {
 inline std::wstring PictureFilter(const Edit& edit, const Info& info,
                                   int side) {
     std::wstring filter;
-    if (edit.cutOut) {
-        std::wstring from = Seconds(edit.start), to = Seconds(edit.end);
-        filter += L"select='lt(t," + from + L")+gte(t," + to +
-                  L")',setpts='PTS-if(gte(T," + to + L"),(" + to + L"-" + from +
-                  L")/TB,0)',";
+    if (!edit.cuts.empty()) {
+        // FFmpeg starts at the first piece, so times count from there.
+        std::vector<Range> pieces = edit.Pieces();
+        std::wstring keep, earlier;
+        for (size_t i = 0; i < pieces.size(); i++) {
+            std::wstring from = Seconds(pieces[i].from - pieces[0].from);
+            std::wstring to = Seconds(pieces[i].to - pieces[0].from);
+            keep += (i ? L"+gte(t," + from + L")" : std::wstring()) +
+                    (i ? L"*" : L"") + L"lt(t," + to + L")";
+            if (i) {
+                earlier += L"-if(gte(T," + from + L")," +
+                           Seconds(pieces[i].from - pieces[i - 1].to) +
+                           L"/TB,0)";
+            }
+        }
+        filter += L"select='" + keep + L"',setpts='PTS" + earlier + L"',";
     }
     if (edit.turn.mirrored) {
         filter += L"hflip,";
@@ -491,14 +569,32 @@ inline std::wstring SoundFilter(const Edit& edit) {
     auto add = [&](const std::wstring& more) {
         filter += (filter.empty() ? L"" : L",") + more;
     };
-    if (edit.cutOut) {
-        // Each side fades for a moment, so that there's no click between.
-        std::wstring from = Seconds(edit.start), to = Seconds(edit.end);
-        add(L"aresample=async=1:first_pts=0,asplit[p][q];[p]atrim=end=" + from +
-            L",afade=t=out:st=" + Seconds(edit.start - 0.01) +
-            L":d=0.01,apad=whole_dur=" + from + L"[r];[q]atrim=start=" + to +
-            L",asetpts=PTS-STARTPTS,afade=t=in:d=0.01[s];[r][s]"
-            L"concat=n=2:v=0:a=1");
+    if (!edit.cuts.empty()) {
+        // Each piece fades for a moment, so that there are no clicks between.
+        std::vector<Range> pieces = edit.Pieces();
+        std::wstring count = std::to_wstring(pieces.size());
+        std::wstring graph = L"aresample=async=1:first_pts=0,asplit=" + count;
+        std::wstring parts, names;
+        for (size_t i = 0; i < pieces.size(); i++) {
+            std::wstring n = std::to_wstring(i);
+            std::wstring length = Seconds(pieces[i].Seconds());
+            graph += L"[p" + n + L"]";
+            parts += L";[p" + n + L"]atrim=start=" +
+                     Seconds(pieces[i].from - pieces[0].from) + L":end=" +
+                     Seconds(pieces[i].to - pieces[0].from) +
+                     L",asetpts=PTS-STARTPTS";
+            if (i > 0) {
+                parts += L",afade=t=in:d=0.01";
+            }
+            if (i + 1 < pieces.size()) {
+                parts += L",afade=t=out:st=" +
+                         Seconds(pieces[i].Seconds() - 0.01) + L":d=0.01";
+            }
+            parts += L",apad=whole_dur=" + length + L"[q" + n + L"]";
+            names += L"[q" + n + L"]";
+        }
+        add(graph + parts + L";" + names + L"concat=n=" + count +
+            L":v=0:a=1");
     }
     if (edit.speed != 1) {
         double speed = edit.speed;
@@ -528,16 +624,17 @@ inline std::wstring SoundFilter(const Edit& edit) {
 // cut can start.
 inline std::vector<std::wstring> Arguments(const std::wstring& input,
                                            const std::wstring& output,
-                                           const Edit& edit, const Info& info,
+                                           const Edit& whole, const Info& info,
                                            int pass = 0, const Plan& plan = {},
                                            const std::wstring& log = L"") {
+    const Edit edit = Simpler(whole);
     std::vector<std::wstring> a = {L"-hide_banner", L"-nostdin", L"-y"};
     auto add = [&](std::initializer_list<std::wstring> more) {
         a.insert(a.end(), more);
     };
     double nudge =
         edit.mode == Mode::Copy && edit.start > 0 ? edit.nudge : 0;
-    if (edit.start > 0 && !edit.cutOut) {  // Filters leave out the middle
+    if (edit.start > 0) {
         add({L"-ss", Seconds(edit.start + nudge)});
     }
     bool copy = edit.mode == Mode::Copy;
@@ -600,7 +697,7 @@ inline std::vector<std::wstring> PictureArguments(const std::wstring& input,
                                                   const Info& info, double at) {
     Edit still = edit;
     still.speed = 1;
-    still.cutOut = false;
+    still.cuts.clear();
     // FFmpeg gives the first picture from this time on, and the one that's
     // shown started a little earlier.
     at -= 0.9 / (info.rate > 0 ? info.rate : 30);

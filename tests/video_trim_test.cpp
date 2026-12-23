@@ -231,18 +231,36 @@ int main() {
               NewExtension(L"x.webm", Mode::Side) == L"mp4",
           "new names");
     Edit out;
-    out.start = 4;
-    out.end = 7;
-    out.whole = 20;
-    out.cutOut = true;
+    out.end = 20;
     out.mode = Mode::Exact;
-    Check(out.Seconds() == 17 && out.KeyAt() == 7, "leaving out the middle");
+    out.cuts = AddCut({}, {7, 4});
+    Check(out.cuts == std::vector<Range>{{4, 7}}, "dragged to the left");
+    Check(out.Seconds() == 17 && out.Pieces().size() == 2, "one cut");
+    out.cuts = AddCut(out.cuts, {10, 12});
+    Check(out.Seconds() == 15 && out.Pieces().size() == 3, "two cuts");
+    Check(AddCut(out.cuts, {6, 11}) == std::vector<Range>{{4, 12}},
+          "cuts that meet become one");
+    out.start = 1;
     list = Arguments(L"a", L"b.mp4", out, phone);
-    Check(!Has(list, L"-ss") && Has(list, L"-t", Seconds(17)),
-          "the filters leave it out");
-    Check(PictureFilter(out, phone, 0).find(L"select=") == 0 &&
-              SoundFilter(out).find(L"atrim") != std::wstring::npos,
+    Check(Has(list, L"-ss", Seconds(1)) && Has(list, L"-t", Seconds(14)),
+          "with the start cut off too");
+    Check(PictureFilter(out, phone, 0).find(
+              L"select='lt(t," + Seconds(3) + L")+gte(t," + Seconds(6) +
+              L")*lt(t," + Seconds(9) + L")+gte(t," + Seconds(11)) == 0 &&
+              SoundFilter(out).find(L"concat=n=3") != std::wstring::npos,
           "from both picture and sound");
+    out.start = 5;
+    Edit simple = Simpler(out);
+    Check(simple.start == 7 && simple.cuts.size() == 1, "a cut at the start");
+    out.end = 11;
+    simple = Simpler(out);
+    Check(simple.start == 7 && simple.end == 10 && simple.cuts.empty(),
+          "cuts at both ends");
+    out.cuts = {{0, 20}};
+    Check(out.Seconds() == 0 && out.Pieces().empty(), "nothing left");
+    out.start = 0;
+    out.end = 20;
+    out.cuts = {{4, 7}};
     out.speed = 2;
     Check(out.SavedSeconds() == 8.5, "and faster");
     out.speed = 1;
@@ -250,14 +268,10 @@ int main() {
     out.volume = 2;
     Check(!CanCopy(L"a.mp4", out), "not quickly with other sound");
     out.volume = 1;
-    Check(Simpler(out).cutOut, "really the middle");
-    out.start = 0;
-    Edit rest = Simpler(out);
-    Check(!rest.cutOut && rest.start == 7 && rest.end == 20, "only the start");
-    out.start = 4;
-    out.end = 20;
-    rest = Simpler(out);
-    Check(!rest.cutOut && rest.start == 0 && rest.end == 4, "only the end");
+    Check(QuickPieces(out, {0, 6}) == std::vector<Range>{{0, 4}, {6, 20}},
+          "a quick cut goes on a little earlier");
+    Check(QuickPieces(out, {0, 4}).empty() && QuickPieces(out, {0}).empty(),
+          "a quick cut that isn't possible");
     list = PictureArguments(L"a", L"b.jpg", out, phone, 5);
     Check(Has(list, L"-frames:v", L"1") && list.back() == L"b.jpg" &&
               list[14].find(L"select") == std::wstring::npos,

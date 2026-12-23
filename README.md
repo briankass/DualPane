@@ -314,12 +314,15 @@ end, turn or crop it, change its speed or sound, or make it small enough to
 send. The original always stays as it is: DualPane saves a copy, named like
 `clip (trimmed).mp4` or `clip (edited).mp4`.
 
-* **Pick the part to keep** by dragging the two ends of the timeline. Or play
+* **Cut something out** by dragging across it on the timeline. It turns red and
+  is left out of the copy; Play skips it. Cut out as many parts as you like.
+  Drag the sides of a red part to adjust it, and click its **×** to put it back.
+* **Make the video shorter** by dragging the two ends of the timeline. Or play
   the video and click **Start here** and **End here** at the right moments.
   With the keyboard, Left and Right move by a tenth of a second (with Shift, a
-  whole second) and Space plays.
-* **Cut this part out** does the opposite: it removes the part you picked, like
-  something in the middle, and keeps the rest. Play shows how it will look.
+  whole second), Space plays and Delete puts back the cut you're at.
+* **Undo** (Ctrl+Z) takes back the last change, **Start over** all of them, and
+  Esc cancels what you're dragging.
 * **Save picture** saves what's shown as a photo, turned and cropped like the
   video, named like `clip (picture).jpg`. Pause at the right moment first, or
   move there with the arrow keys.
