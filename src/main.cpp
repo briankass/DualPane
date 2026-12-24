@@ -76,6 +76,7 @@ enum : int {
     ID_UPDATE,
     ID_INBOX,
     ID_RECENT,
+    ID_PAIR,
     ID_BACK = 2001,
     ID_FORWARD,
     ID_UP,
@@ -107,6 +108,7 @@ constexpr WCHAR kGlyphCheckbox = 0xE739;
 constexpr WCHAR kGlyphCheckboxChecked = 0xE73A;
 constexpr WCHAR kGlyphStarFilled = 0xE735;
 constexpr WCHAR kGlyphHistory = 0xE81C;
+constexpr WCHAR kGlyphPair = 0xE71B;
 constexpr WCHAR kGlyphTerminal = 0xE756;
 
 // Menu commands for the Sort and View menus.
@@ -270,6 +272,7 @@ struct App {
     bool menuNanaZip = true;      // NanaZip on the right-click menu
     HWND inboxButton = nullptr;   // Quick Share
     HWND recentButton = nullptr;  // On the favorites bar
+    HWND pairButton = nullptr;
     bool showInbox = true;
     std::wstring inboxFolder;     // Empty: Downloads (or Downloads\Quick Share)
     ULONGLONG inboxSeen = 0;      // Files created after this are new
@@ -397,6 +400,14 @@ struct Favorite {
     std::wstring name;
     int icon = -1;
     RECT rect = {};
+
+    // A saved pair: the folder above opens on the left and this on the right.
+    bool pair = false;
+    Pidl rightPidl;
+    std::wstring rightPath;
+    std::wstring givenName;  // Empty: named after the folders
+
+    bool Found() const { return pidl && (!pair || rightPidl); }
 };
 std::vector<Favorite> g_favorites;
 
@@ -416,6 +427,10 @@ void RebuildCrumbs(Pane* pane, PCIDLIST_ABSOLUTE pidl);
 void UpdateSearchCue(Pane* pane, PCIDLIST_ABSOLUTE pidl);
 void UpdateStatus(Pane* pane);
 void UpdateFavoriteButton(Pane* pane);
+void UpdatePairButton();
+bool AskName(const std::wstring& heading,
+             const std::wstring& body,
+             std::wstring& name);
 void RunCommand(int id);
 void ShowSyncDialog();
 void UpdatePreview(Pane* pane);
@@ -1047,6 +1062,7 @@ void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     pane->lastSelectedCount = -1;
     UpdateStatus(pane);
     UpdateFavoriteButton(pane);
+    UpdatePairButton();
     HookPaneView(pane);
     RememberFolder(pidl);
     ApplyRecentSort(pane);
@@ -2221,7 +2237,7 @@ void OnCrumbClick(Pane* pane, int part) {
             // Favorites first, then the top-level places.
             std::vector<MenuFolder> favorites;
             for (const Favorite& favorite : g_favorites) {
-                if (favorite.pidl) {
+                if (favorite.pidl && !favorite.pair) {
                     MenuFolder entry;
                     entry.pidl = ClonePidl(favorite.pidl.Get());
                     entry.name = favorite.name;
@@ -2654,8 +2670,8 @@ void UpdateStatus(Pane* pane) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Favorites: a bar of pinned folders under the toolbar, a star button in each
-// pane, and the top of the path bar's first menu. Saved in the [Favorites]
+// Favorites: a bar of pinned folders and pairs of folders under the toolbar, a
+// star button in each pane, and the top of the path bar's first menu. Saved in the [Favorites]
 // section of DualPane.ini.
 
 constexpr size_t kMaxFavorites = 100;
@@ -2683,8 +2699,24 @@ Pidl ParseFavoritePath(const std::wstring& path) {
     return pidl;
 }
 
+std::wstring FavoriteFolderName(const Pidl& pidl, const std::wstring& path) {
+    std::wstring name =
+        pidl ? PidlName(pidl.Get(), SIGDN_NORMALDISPLAY) : std::wstring();
+    return name.empty() ? PathFindFileNameW(path.c_str()) : name;
+}
+
 void ResolveFavorite(Favorite& favorite) {
     favorite.pidl = ParseFavoritePath(favorite.path);
+    if (favorite.pair) {
+        favorite.rightPidl = ParseFavoritePath(favorite.rightPath);
+        favorite.name =
+            !favorite.givenName.empty()
+                ? favorite.givenName
+                : FavoriteFolderName(favorite.pidl, favorite.path) + L" | " +
+                      FavoriteFolderName(favorite.rightPidl,
+                                         favorite.rightPath);
+        return;
+    }
     if (favorite.pidl) {
         std::wstring name = PidlName(favorite.pidl.Get(), SIGDN_NORMALDISPLAY);
         if (!name.empty()) {
@@ -2717,6 +2749,19 @@ void LoadFavorites() {
         GetPrivateProfileStringW(L"Favorites", key, L"", buffer,
                                  ARRAYSIZE(buffer), g.iniPath.c_str());
         favorite.name = buffer;
+        swprintf(key, ARRAYSIZE(key), L"Right%d", i);
+        buffer[0] = 0;
+        GetPrivateProfileStringW(L"Favorites", key, L"", buffer,
+                                 ARRAYSIZE(buffer), g.iniPath.c_str());
+        favorite.rightPath = buffer;
+        favorite.pair = !favorite.rightPath.empty();
+        if (favorite.pair) {
+            swprintf(key, ARRAYSIZE(key), L"PairName%d", i);
+            buffer[0] = 0;
+            GetPrivateProfileStringW(L"Favorites", key, L"", buffer,
+                                     ARRAYSIZE(buffer), g.iniPath.c_str());
+            favorite.givenName = buffer;
+        }
         ResolveFavorite(favorite);
         g_favorites.push_back(std::move(favorite));
     }
@@ -2742,18 +2787,43 @@ void SaveFavorites() {
         WritePrivateProfileStringW(L"Favorites", key,
                                    g_favorites[i].name.c_str(),
                                    g.iniPath.c_str());
+        if (g_favorites[i].pair) {
+            swprintf(key, ARRAYSIZE(key), L"Right%zu", i + 1);
+            WritePrivateProfileStringW(L"Favorites", key,
+                                       g_favorites[i].rightPath.c_str(),
+                                       g.iniPath.c_str());
+            swprintf(key, ARRAYSIZE(key), L"PairName%zu", i + 1);
+            WritePrivateProfileStringW(L"Favorites", key,
+                                       g_favorites[i].givenName.c_str(),
+                                       g.iniPath.c_str());
+        }
     }
 }
 
-int FindFavorite(PCIDLIST_ABSOLUTE pidl) {
-    if (!pidl) {
-        return -1;
-    }
+bool IsSavedFolder(const Pidl& saved,
+                   const std::wstring& savedPath,
+                   PCIDLIST_ABSOLUTE pidl) {
     std::wstring path = PidlName(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
-    for (size_t i = 0; i < g_favorites.size(); i++) {
-        if ((g_favorites[i].pidl && ILIsEqual(g_favorites[i].pidl.Get(), pidl)) ||
-            (!path.empty() &&
-             _wcsicmp(g_favorites[i].path.c_str(), path.c_str()) == 0)) {
+    return (saved && ILIsEqual(saved.Get(), pidl)) ||
+           (!path.empty() && _wcsicmp(savedPath.c_str(), path.c_str()) == 0);
+}
+
+int FindFavorite(PCIDLIST_ABSOLUTE pidl) {
+    for (size_t i = 0; pidl && i < g_favorites.size(); i++) {
+        if (!g_favorites[i].pair &&
+            IsSavedFolder(g_favorites[i].pidl, g_favorites[i].path, pidl)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+int FindPair(PCIDLIST_ABSOLUTE left, PCIDLIST_ABSOLUTE right) {
+    for (size_t i = 0; left && right && i < g_favorites.size(); i++) {
+        const Favorite& favorite = g_favorites[i];
+        if (favorite.pair &&
+            IsSavedFolder(favorite.pidl, favorite.path, left) &&
+            IsSavedFolder(favorite.rightPidl, favorite.rightPath, right)) {
             return static_cast<int>(i);
         }
     }
@@ -2771,6 +2841,7 @@ void OnFavoritesChanged() {
             UpdateFavoriteButton(pane);
         }
     }
+    UpdatePairButton();
 }
 
 bool CanBeFavorite(PCIDLIST_ABSOLUTE pidl) {
@@ -2799,6 +2870,20 @@ bool AddFavorite(PCIDLIST_ABSOLUTE pidl, int position = -1) {
     return true;
 }
 
+// Shows the bar, so that something just added can be seen.
+void ShowBarForNewFavorite() {
+    if (!g.showFavoritesBar) {
+        g.showFavoritesBar = true;
+        ShowWindow(g.favoritesBar, SW_SHOW);
+        LayoutMain();
+        SaveSettings();
+    }
+}
+
+constexpr WCHAR kSavePairTip[] =
+    L"Save the two open folders, to open both with one click (Ctrl+Shift+D)";
+constexpr WCHAR kPairSavedTip[] = L"Remove this saved pair (Ctrl+Shift+D)";
+
 void ToggleFavorite(Pane* pane) {
     Pidl folder = GetPaneFolder(pane);
     if (!folder || !CanBeFavorite(folder.Get())) {
@@ -2812,14 +2897,90 @@ void ToggleFavorite(Pane* pane) {
         MessageBeep(MB_ICONINFORMATION);
         return;
     }
-    if (!g.showFavoritesBar && index < 0) {
-        // Show the bar so the new favorite can be seen.
-        g.showFavoritesBar = true;
-        ShowWindow(g.favoritesBar, SW_SHOW);
-        LayoutMain();
-        SaveSettings();
+    if (index < 0) {
+        ShowBarForNewFavorite();
     }
     OnFavoritesChanged();
+}
+
+// Points a pair at the folders that are open now.
+bool SetPairFolders(Favorite& favorite) {
+    Pidl folders[2];
+    for (int i = 0; i < 2; i++) {
+        folders[i] = GetPaneFolder(g.panes[i]);
+        if (!folders[i] || !CanBeFavorite(folders[i].Get())) {
+            return false;
+        }
+    }
+    favorite.pair = true;
+    favorite.path = PidlName(folders[0].Get(), SIGDN_DESKTOPABSOLUTEPARSING);
+    favorite.rightPath =
+        PidlName(folders[1].Get(), SIGDN_DESKTOPABSOLUTEPARSING);
+    ResolveFavorite(favorite);
+    return true;
+}
+
+// The pair of folders that's open now, or -1 if it isn't saved. `possible`
+// tells whether it could be.
+int FindOpenPair(bool* possible = nullptr) {
+    Pidl left, right;
+    if (g.panes[0] && g.panes[1]) {
+        left = GetPaneFolder(g.panes[0]);
+        right = GetPaneFolder(g.panes[1]);
+    }
+    if (possible) {
+        *possible = left && right && CanBeFavorite(left.Get()) &&
+                    CanBeFavorite(right.Get());
+    }
+    return FindPair(left.Get(), right.Get());
+}
+
+// Saves the open pair, or removes it if it's saved already.
+void TogglePair() {
+    int index = FindOpenPair();
+    if (index >= 0) {
+        g_favorites.erase(g_favorites.begin() + index);
+    } else {
+        Favorite favorite;
+        if (g_favorites.size() >= kMaxFavorites || !SetPairFolders(favorite)) {
+            MessageBeep(MB_ICONINFORMATION);
+            return;
+        }
+        g_favorites.push_back(std::move(favorite));
+        ShowBarForNewFavorite();
+    }
+    OnFavoritesChanged();
+}
+
+void UpdatePairButton() {
+    if (!g.pairButton) {
+        return;
+    }
+    bool possible = false;
+    bool saved = FindOpenPair(&possible) >= 0;
+    EnableWindow(g.pairButton, possible);
+    PCWSTR label = saved ? L"Pair saved" : L"Save pair";
+    WCHAR old[32];
+    GetWindowTextW(g.pairButton, old, ARRAYSIZE(old));
+    if (wcscmp(old, label) == 0) {
+        return;
+    }
+    SetWindowTextW(g.pairButton, label);
+    if (saved) {
+        SetPropW(g.pairButton, L"accent", reinterpret_cast<HANDLE>(1));
+    } else {
+        RemovePropW(g.pairButton, L"accent");
+    }
+    TTTOOLINFOW ti = {};
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = g.favoritesBar;
+    ti.uId = reinterpret_cast<UINT_PTR>(g.pairButton);
+    ti.lpszText = const_cast<PWSTR>(saved ? kPairSavedTip : kSavePairTip);
+    SendMessageW(g.tooltip, TTM_UPDATETIPTEXTW, 0,
+                 reinterpret_cast<LPARAM>(&ti));
+    LayoutFavoritesBar();
+    InvalidateRect(g.favoritesBar, nullptr, FALSE);
+    InvalidateRect(g.pairButton, nullptr, FALSE);
 }
 
 void UpdateFavoriteButton(Pane* pane) {
@@ -2850,6 +3011,31 @@ void UpdateFavoriteButton(Pane* pane) {
     InvalidateRect(pane->star, nullptr, FALSE);
 }
 
+// Opens a pair: each folder in its own pane. If only one can be found, that
+// one still opens.
+void OpenPair(Favorite& favorite) {
+    if (!favorite.Found()) {
+        ResolveFavorite(favorite);
+        LayoutFavoritesBar();
+        InvalidateRect(g.favoritesBar, nullptr, FALSE);
+    }
+    Navigate(g.panes[0], favorite.pidl.Get());
+    Navigate(g.panes[1], favorite.rightPidl.Get());
+    if (!favorite.Found()) {
+        std::wstring message = L"Can't be found right now:";
+        if (!favorite.pidl) {
+            message += L"\n" + favorite.path;
+        }
+        if (!favorite.rightPidl) {
+            message += L"\n" + favorite.rightPath;
+        }
+        message += L"\n\nIf it's on a drive that isn't connected, connect it "
+                   L"and try again.";
+        MessageBoxW(g.main, message.c_str(), kAppName, MB_ICONINFORMATION);
+    }
+    FocusView(ActivePane());
+}
+
 // Opens a favorite in a pane. A folder that couldn't be found before (an
 // unplugged drive, say) is looked for again first.
 void OpenFavorite(int index, Pane* pane) {
@@ -2857,6 +3043,10 @@ void OpenFavorite(int index, Pane* pane) {
         return;
     }
     Favorite& favorite = g_favorites[index];
+    if (favorite.pair) {
+        OpenPair(favorite);
+        return;
+    }
     if (!favorite.pidl) {
         ResolveFavorite(favorite);
         InvalidateRect(g.favoritesBar, nullptr, FALSE);
@@ -2879,7 +3069,7 @@ int FavoriteChipWidth(HDC dc, const Favorite& favorite) {
     SIZE size = {};
     GetTextExtentPoint32W(dc, favorite.name.c_str(),
                           static_cast<int>(favorite.name.size()), &size);
-    int text = std::min(static_cast<int>(size.cx), S(200));
+    int text = std::min(static_cast<int>(size.cx), S(favorite.pair ? 280 : 200));
     return S(8) + g.iconSize + S(6) + text + S(10);
 }
 
@@ -2904,7 +3094,8 @@ void LayoutFavoritesBar() {
     SelectObject(dc, oldFont);
     ReleaseDC(g.favoritesBar, dc);
 
-    // The Recent button comes first, then a thin line, then the favorites.
+    // The Recent and Save pair buttons come first, then a thin line, then the
+    // favorites.
     int x = S(8);
     if (!g.recentButton) {
         g.recentButton = CreateButton(
@@ -2914,7 +3105,16 @@ void LayoutFavoritesBar() {
     int recentWidth = LabelButtonWidth(g.recentButton);
     SetWindowPos(g.recentButton, nullptr, x, top, recentWidth, chipHeight,
                  SWP_NOZORDER | SWP_NOACTIVATE);
-    x += recentWidth + S(14);
+    x += recentWidth + S(4);
+    if (!g.pairButton) {
+        g.pairButton = CreateButton(g.favoritesBar, ID_PAIR, kGlyphPair,
+                                    L"Save pair", kSavePairTip);
+        UpdatePairButton();  // The panes may have opened their folders already
+    }
+    int pairWidth = LabelButtonWidth(g.pairButton);
+    SetWindowPos(g.pairButton, nullptr, x, top, pairWidth, chipHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    x += pairWidth + S(14);
     g_bar.firstX = x;
 
     int available = rc.right - S(8);
@@ -2948,10 +3148,14 @@ void LayoutFavoritesBar() {
     g_bar.tooltipCount = g_bar.visibleCount;
     for (int i = 0; i < g_bar.visibleCount; i++) {
         const Favorite& favorite = g_favorites[i];
-        std::wstring tip =
-            favorite.pidl
-                ? PidlName(favorite.pidl.Get(), SIGDN_DESKTOPABSOLUTEEDITING)
-                : favorite.path + L" (not found)";
+        auto describe = [](const Pidl& pidl, const std::wstring& path) {
+            return pidl ? PidlName(pidl.Get(), SIGDN_DESKTOPABSOLUTEEDITING)
+                        : path + L" (not found)";
+        };
+        std::wstring tip = describe(favorite.pidl, favorite.path);
+        if (favorite.pair) {
+            tip += L"  |  " + describe(favorite.rightPidl, favorite.rightPath);
+        }
         TTTOOLINFOW ti = {};
         ti.cbSize = sizeof(ti);
         ti.uFlags = TTF_SUBCLASS;
@@ -3013,7 +3217,7 @@ void PaintFavoritesBar(HDC dc) {
     SetBkMode(dc, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(dc, g.textFont);
 
-    // A thin line between the Recent button and the favorites.
+    // A thin line between the buttons and the favorites.
     if (g_bar.firstX > 0) {
         RECT line = {g_bar.firstX - S(8), rc.top + S(9),
                      g_bar.firstX - S(8) + std::max(1, S(1)), rc.bottom - S(9)};
@@ -3027,8 +3231,8 @@ void PaintFavoritesBar(HDC dc) {
         hint.left = g_bar.firstX + S(6);
         SetTextColor(dc, g.colors.subtle);
         PCWSTR text =
-            L"No favorites yet. Click the star in a pane (Ctrl+D), or drag a "
-            L"folder here.";
+            L"No favorites yet. Click the star in a pane (Ctrl+D), drag a "
+            L"folder here, or save the two open folders as a pair.";
         DrawTextW(dc, text, -1, &hint,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                       DT_NOPREFIX);
@@ -3044,14 +3248,18 @@ void PaintFavoritesBar(HDC dc) {
         }
         int x = chip.left + S(8);
         int height = chip.bottom - chip.top;
-        if (g.smallImages && favorite.icon >= 0) {
+        if (favorite.pair) {
+            RECT icon = {x, chip.top, x + g.iconSize, chip.bottom};
+            DrawGlyph(dc, kGlyphPair, g.smallIconFont, icon,
+                      favorite.Found() ? g.colors.accent : g.colors.subtle);
+        } else if (g.smallImages && favorite.icon >= 0) {
             ImageList_Draw(g.smallImages, favorite.icon, dc, x,
                            chip.top + (height - g.iconSize) / 2,
                            favorite.pidl ? ILD_TRANSPARENT : ILD_BLEND50);
         }
         RECT text = {x + g.iconSize + S(6), chip.top, chip.right - S(10),
                      chip.bottom};
-        SetTextColor(dc, favorite.pidl ? g.colors.text : g.colors.subtle);
+        SetTextColor(dc, favorite.Found() ? g.colors.text : g.colors.subtle);
         DrawTextW(dc, favorite.name.c_str(),
                   static_cast<int>(favorite.name.size()), &text,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
@@ -3107,11 +3315,25 @@ void ShowFavoriteContextMenu(int index, POINT screenPoint) {
         kRemove,
         kAddCurrent,
         kHideBar,
+        kRename,
+        kUseOpen,
     };
     HMENU menu = CreatePopupMenu();
     if (index >= 0) {
-        AppendMenuW(menu, MF_STRING, kOpenLeft, L"Open in left pane");
-        AppendMenuW(menu, MF_STRING, kOpenRight, L"Open in right pane");
+        bool pair = g_favorites[index].pair;
+        if (pair) {
+            bool possible = false;
+            bool saved = FindOpenPair(&possible) >= 0;
+            AppendMenuW(menu, MF_STRING, kOpen, L"Open both folders");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, kRename, L"Rename...");
+            AppendMenuW(menu,
+                        MF_STRING | (possible && !saved ? 0 : MF_GRAYED),
+                        kUseOpen, L"Change to the folders open now");
+        } else {
+            AppendMenuW(menu, MF_STRING, kOpenLeft, L"Open in left pane");
+            AppendMenuW(menu, MF_STRING, kOpenRight, L"Open in right pane");
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (index == 0 ? MF_GRAYED : 0), kMoveLeft,
                     L"Move left");
@@ -3121,7 +3343,8 @@ void ShowFavoriteContextMenu(int index, POINT screenPoint) {
                                      : 0),
                     kMoveRight, L"Move right");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kRemove, L"Remove from favorites");
+        AppendMenuW(menu, MF_STRING, kRemove,
+                    pair ? L"Remove this pair" : L"Remove from favorites");
     } else {
         Pidl folder = GetPaneFolder(ActivePane());
         bool canAdd = folder && CanBeFavorite(folder.Get()) &&
@@ -3140,6 +3363,28 @@ void ShowFavoriteContextMenu(int index, POINT screenPoint) {
     DestroyMenu(menu);
 
     switch (command) {
+        case kOpen:
+            OpenFavorite(index, ActivePane());
+            break;
+        case kRename: {
+            std::wstring name = g_favorites[index].name;
+            if (AskName(L"Rename this pair",
+                        L"Leave it empty to use the names of the folders.",
+                        name)) {
+                Favorite& favorite = g_favorites[index];
+                if (name != favorite.name || !favorite.givenName.empty()) {
+                    favorite.givenName = name;
+                }
+                ResolveFavorite(favorite);
+                OnFavoritesChanged();
+            }
+            break;
+        }
+        case kUseOpen:
+            if (SetPairFolders(g_favorites[index])) {
+                OnFavoritesChanged();
+            }
+            break;
         case kOpenLeft:
         case kOpenRight:
             OpenFavorite(index, g.panes[command == kOpenLeft ? 0 : 1]);
@@ -3320,6 +3565,11 @@ LRESULT CALLBACK FavoritesWndProc(HWND hWnd,
             if (LOWORD(wParam) == ID_RECENT && HIWORD(wParam) == BN_CLICKED) {
                 ShowRecentFiles(IsKeyDown(VK_CONTROL) ? OtherPane()
                                                       : ActivePane());
+                return 0;
+            }
+            if (LOWORD(wParam) == ID_PAIR && HIWORD(wParam) == BN_CLICKED) {
+                TogglePair();
+                FocusView(ActivePane());
                 return 0;
             }
             break;
@@ -5113,8 +5363,11 @@ struct MessageDialog {
     int defaultButton = 0;
     int width = 480;
     std::function<void(HWND)> start;  // Called once the dialog is showing
+    std::wstring* text = nullptr;     // Asks for this, if set
 
     HWND window = nullptr;
+    HWND textBox = nullptr;
+    RECT textRect = {};
     std::vector<HWND> buttonWindows;
     HFONT headingFont = nullptr;
     RECT headingRect = {};
@@ -5122,6 +5375,10 @@ struct MessageDialog {
     int result = -1;
     bool done = false;
 };
+
+void PaintTextBox(HDC dc, RECT box);
+HWND CreateTextBox(HWND parent, int id, PCWSTR cue, DWORD extraStyle);
+void PlaceTextBox(HWND edit, RECT box);
 
 LRESULT CALLBACK MessageWndProc(HWND hWnd,
                                 UINT uMsg,
@@ -5158,8 +5415,18 @@ LRESULT CALLBACK MessageWndProc(HWND hWnd,
             DrawTextW(dc, dialog->body.c_str(), -1, &body,
                       DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(dc, oldFont);
+            if (dialog->textBox) {
+                PaintTextBox(dc, dialog->textRect);
+            }
             EndPaint(hWnd, &ps);
             return 0;
+        }
+
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, g.colors.text);
+            SetBkColor(dc, g.colors.editBackground);
+            return reinterpret_cast<LRESULT>(g.editBrush);
         }
 
         case WM_DRAWITEM:
@@ -5224,7 +5491,13 @@ int ShowMessageDialog(MessageDialog& dialog) {
     }
     int bodyHeight = MeasureTextHeight(g.textFont, longest, textWidth);
     dialog.bodyRect = {margin, y, margin + textWidth, y + bodyHeight};
-    y += bodyHeight + S(22);
+    if (dialog.text) {
+        y += bodyHeight + S(12);
+        dialog.textRect = {margin, y, margin + textWidth, y + S(34)};
+        y += S(34) + S(22);
+    } else {
+        y += bodyHeight + S(22);
+    }
     int buttonsTop = y;
     y += S(34) + margin;
 
@@ -5249,6 +5522,15 @@ int ShowMessageDialog(MessageDialog& dialog) {
     BOOL dark = g.dark;
     DwmSetWindowAttribute(dialog.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
                           sizeof(dark));
+
+    if (dialog.text) {
+        constexpr int kTextBox = 100;
+        dialog.textBox = CreateTextBox(dialog.window, kTextBox, nullptr, 0);
+        PlaceTextBox(dialog.textBox, dialog.textRect);
+        SendMessageW(dialog.textBox, EM_SETLIMITTEXT, 100, 0);
+        SetWindowTextW(dialog.textBox, dialog.text->c_str());
+        SendMessageW(dialog.textBox, EM_SETSEL, 0, -1);
+    }
 
     // Buttons, right-aligned, in order.
     std::vector<int> widths;
@@ -5277,7 +5559,9 @@ int ShowMessageDialog(MessageDialog& dialog) {
 
     EnableWindow(g.main, FALSE);
     ShowWindow(dialog.window, SW_SHOW);
-    if (dialog.defaultButton >= 0 &&
+    if (dialog.textBox) {
+        SetFocus(dialog.textBox);
+    } else if (dialog.defaultButton >= 0 &&
         dialog.defaultButton < static_cast<int>(dialog.buttonWindows.size())) {
         SetFocus(dialog.buttonWindows[dialog.defaultButton]);
     }
@@ -5299,7 +5583,10 @@ int ShowMessageDialog(MessageDialog& dialog) {
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
             IsChild(dialog.window, msg.hwnd)) {
-            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            SendMessageW(msg.hwnd == dialog.textBox
+                             ? dialog.buttonWindows[dialog.defaultButton]
+                             : msg.hwnd,
+                         BM_CLICK, 0, 0);
             continue;
         }
         if (IsDialogMessageW(dialog.window, &msg)) {
@@ -5309,6 +5596,11 @@ int ShowMessageDialog(MessageDialog& dialog) {
         DispatchMessageW(&msg);
     }
 
+    if (dialog.textBox) {
+        WCHAR text[128];
+        GetWindowTextW(dialog.textBox, text, ARRAYSIZE(text));
+        *dialog.text = text;
+    }
     EnableWindow(g.main, TRUE);
     DestroyWindow(dialog.window);
     DeleteObject(dialog.headingFont);
@@ -5345,6 +5637,24 @@ constexpr WCHAR kGlyphDownload = 0xE896;
 constexpr WCHAR kGlyphGlobe = 0xE774;
 constexpr WCHAR kGlyphCheck = 0xE73E;
 constexpr WCHAR kGlyphClose = 0xE711;
+
+// Asks for a name, starting with the one given. False if cancelled.
+bool AskName(const std::wstring& heading,
+             const std::wstring& body,
+             std::wstring& name) {
+    std::wstring text = name;
+    MessageDialog dialog;
+    dialog.heading = heading;
+    dialog.body = body;
+    dialog.text = &text;
+    dialog.buttons = {{kGlyphCheck, L"Rename"}, {kGlyphClose, L"Cancel"}};
+    if (ShowMessageDialog(dialog) != 0) {
+        return false;
+    }
+    StrTrimW(text.data(), L" \t");
+    name = text.c_str();
+    return true;
+}
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -8372,6 +8682,9 @@ void UpdateSuggestions(Pane* pane) {
         }
     }
     for (const Favorite& favorite : g_favorites) {
+        if (favorite.pair) {
+            continue;
+        }
         std::wstring path = PidlName(favorite.pidl.Get(), SIGDN_FILESYSPATH);
         if (path.empty()) {
             continue;
@@ -22046,6 +22359,10 @@ bool HandleAppKeys(const MSG& msg) {
     }
     if (ctrl && shift && !alt && key >= '1' && key <= '8') {
         SetViewMode(static_cast<int>(key - '1'));
+        return true;
+    }
+    if (ctrl && !alt && shift && key == 'D') {
+        TogglePair();
         return true;
     }
     if (ctrl && !alt && !shift && key == 'D') {

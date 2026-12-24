@@ -91,6 +91,21 @@ The favorites bar under the toolbar holds your pinned folders.
 * Your favorites are also at the top of the path bar's first **›** menu.
 * To hide the bar, use **View > Favorites bar**.
 
+#### Saved pairs
+
+A saved pair remembers both open folders, so one click opens the two of them.
+
+* **Save one:** open the two folders and click **Save pair** at the left end of
+  the favorites bar (or press Ctrl+Shift+D). It's added to the bar, named after
+  the folders, like **Downloads | Pictures**.
+* **Open one:** click it. The first folder opens on the left and the second on
+  the right.
+* **Change one:** right-click it to rename it, to change it to the folders that
+  are open now, to move it, or to remove it. While a saved pair is open, the
+  button says **Pair saved**; click that to remove it.
+
+Pairs count as favorites, so dragging and Ctrl+1 to Ctrl+9 work for them too.
+
 A favorite on a drive that isn't connected, such as a USB stick, is greyed out
 until the drive is back.
 
@@ -561,7 +576,7 @@ version as the program name.
 DualPane keeps its settings in `DualPane.ini` next to the .exe. If that folder
 can't be written to, it uses `%APPDATA%\DualPane\DualPane.ini` instead. It
 remembers each pane's folder, the window position and size, the divider
-position, the active pane, your favorites, recent folders, the Quick
+position, the active pane, your favorites and pairs, recent folders, the Quick
 Share button's folder, the terminal Ctrl+` opens and the Convert to choices.
 
 To show a navigation pane (the folder tree) in each pane, choose
