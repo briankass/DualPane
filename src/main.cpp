@@ -444,6 +444,8 @@ void ShowMoreMenu();
 void OfferUpdate();
 void OnStartupUpdateCheck();
 void HookPaneView(Pane* pane);
+void FinishPaneDrop();
+bool IsFolderPath(const std::wstring& path);
 void CopySelectedPaths(Pane* pane);
 void RememberFolder(PCIDLIST_ABSOLUTE pidl);
 void SaveRecentFolders();
@@ -463,6 +465,7 @@ void TidyAfterUndo();
 bool HandleTerminalCommand(UINT command, const std::wstring& folder);
 std::wstring TerminalFolder(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
+constexpr UINT kPaneDrop = WM_APP + 15;
 constexpr UINT kPreviewReady = WM_APP + 2;
 void LayoutMain();
 void SaveSettings();
@@ -1392,21 +1395,52 @@ void OfferWhatsUsing(const std::vector<std::wstring>& paths,
 bool FreeForMove(const std::vector<std::wstring>& paths,
                  std::set<std::wstring>& skip);
 
-// Copies or moves the active pane's selection into the other pane's folder,
-// with the usual Windows progress, conflict and undo handling.
-void TransferSelection(bool move) {
-    ComPtr<IFolderView2> folderView;
-    ComPtr<IShellItemArray> selection;
+// The folder a file or folder is in; empty for a drive.
+std::wstring ParentPath(std::wstring path) {
+    if (path.empty() || PathIsRootW(path.c_str())) {
+        return L"";
+    }
+    PathRemoveFileSpecW(path.data());
+    path.resize(wcslen(path.c_str()));
+    return path;
+}
+
+// The ones that exist, as shell items.
+ComPtr<IShellItemArray> ItemsFromPaths(const std::vector<std::wstring>& paths) {
+    std::vector<Pidl> pidls;
+    std::vector<PCIDLIST_ABSOLUTE> list;
+    for (const std::wstring& path : paths) {
+        Pidl pidl;
+        if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, pidl.Put(), 0,
+                                         nullptr))) {
+            list.push_back(pidl.Get());
+            pidls.push_back(std::move(pidl));
+        }
+    }
+    ComPtr<IShellItemArray> items;
+    if (!list.empty()) {
+        SHCreateShellItemArrayFromIDLists(static_cast<UINT>(list.size()),
+                                          list.data(), items.Put());
+    }
+    return items;
+}
+
+// Copies or moves items into a folder, with the usual Windows progress and
+// undo handling, and DualPane's own question when names clash. `result` gets
+// the names they have there.
+void TransferItems(IShellItemArray* selection,
+                   PCIDLIST_ABSOLUTE destinationFolder,
+                   const std::wstring& sourceName,
+                   bool move,
+                   std::vector<std::wstring>* result = nullptr) {
     DWORD count = 0;
-    if (FAILED(ActivePane()->browser->GetCurrentView(
-            IID_PPV_ARGS(folderView.Put()))) ||
-        FAILED(folderView->GetSelection(FALSE, selection.Put())) ||
-        !selection || FAILED(selection->GetCount(&count)) || count == 0) {
+    if (!selection || FAILED(selection->GetCount(&count)) || count == 0) {
         MessageBeep(MB_ICONINFORMATION);
         return;
     }
 
-    Pidl destinationPidl = GetPaneFolder(OtherPane());
+    Pidl destinationPidl =
+        destinationFolder ? ClonePidl(destinationFolder) : Pidl();
     ComPtr<IShellItem> destination;
     if (!destinationPidl ||
         FAILED(SHCreateItemFromIDList(destinationPidl.Get(),
@@ -1475,12 +1509,10 @@ void TransferSelection(bool move) {
         if (g.keepBothOnConflict) {
             choice = ConflictChoice::KeepBoth;
         } else {
-            Pidl sourceFolder = GetPaneFolder(ActivePane());
             std::wstring summary =
                 std::wstring(move ? L"Moving " : L"Copying ") +
                 std::to_wstring(count) + (count == 1 ? L" item" : L" items") +
-                L" from " + PidlName(sourceFolder.Get(), SIGDN_NORMALDISPLAY) +
-                L" to " +
+                L" from " + sourceName + L" to " +
                 PidlName(destinationPidl.Get(), SIGDN_NORMALDISPLAY);
             std::wstring message =
                 conflictCount == 1
@@ -1528,8 +1560,11 @@ void TransferSelection(bool move) {
 
     HRESULT hr = S_OK;
     if (conflictCount == 0 && sameFolderCount == 0 && inUse.empty()) {
-        hr = move ? operation->MoveItems(selection.Get(), destination.Get())
-                  : operation->CopyItems(selection.Get(), destination.Get());
+        hr = move ? operation->MoveItems(selection, destination.Get())
+                  : operation->CopyItems(selection, destination.Get());
+        if (result) {
+            *result = names;
+        }
     } else {
         // Names that stay as they are can't be used for numbered copies.
         std::set<std::wstring> taken;
@@ -1572,6 +1607,9 @@ void TransferSelection(bool move) {
                       : operation->CopyItem(item.Get(), destination.Get(),
                                             newNameOrNull, nullptr);
             any = true;
+            if (result) {
+                result->push_back(newName.empty() ? names[i] : newName);
+            }
         }
         if (!any) {
             return;
@@ -1588,11 +1626,26 @@ void TransferSelection(bool move) {
     std::erase_if(sources, [&](const std::wstring& path) {
         return path.empty() || inUse.count(path);
     });
-    int index = ActivePane()->index;
-    OfferWhatsUsing(sources, [index] {
-        SetActivePane(index);
-        TransferSelection(true);
+    auto folder = std::make_shared<Pidl>(std::move(destinationPidl));
+    OfferWhatsUsing(sources, [sources, folder, sourceName] {
+        ComPtr<IShellItemArray> left = ItemsFromPaths(sources);
+        if (left) {
+            TransferItems(left.Get(), folder->Get(), sourceName, true);
+        }
     });
+}
+
+// Copies or moves the active pane's selection into the other pane's folder.
+void TransferSelection(bool move) {
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IShellItemArray> selection;
+    if (SUCCEEDED(ActivePane()->browser->GetCurrentView(
+            IID_PPV_ARGS(folderView.Put())))) {
+        folderView->GetSelection(FALSE, selection.Put());
+    }
+    TransferItems(
+        selection.Get(), GetPaneFolder(OtherPane()).Get(),
+        PidlName(GetPaneFolder(ActivePane()).Get(), SIGDN_NORMALDISPLAY), move);
 }
 
 void FocusPathBox(Pane* pane) {
@@ -7839,9 +7892,248 @@ LRESULT CALLBACK ViewMenuSubclassProc(HWND hWnd,
         }
     }
     if (uMsg == WM_NCDESTROY) {
+        RemovePropW(hWnd, L"DualPaneDropTarget");
         RemoveWindowSubclass(hWnd, ViewMenuSubclassProc, 1);
     }
     return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+// Dragging files between the panes. Windows' own drop handling asks about
+// names that clash in its own way, so DualPane stands in front of it: files
+// from one of the panes are copied or moved like the buttons do it, and
+// everything else is passed on.
+
+struct PaneDrop {
+    std::vector<std::wstring> paths;
+    std::wstring folder;
+    bool move = false;
+};
+std::unique_ptr<PaneDrop> g_paneDrop;
+
+void FinishPaneDrop() {
+    std::unique_ptr<PaneDrop> drop = std::move(g_paneDrop);
+    if (!drop) {
+        return;
+    }
+    ComPtr<IShellItemArray> items = ItemsFromPaths(drop->paths);
+    Pidl folder;
+    SHParseDisplayName(drop->folder.c_str(), nullptr, folder.Put(), 0, nullptr);
+    if (!items || !folder) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    Pidl source;
+    SHParseDisplayName(ParentPath(drop->paths[0]).c_str(), nullptr,
+                       source.Put(), 0, nullptr);
+    std::vector<std::wstring> names;
+    TransferItems(items.Get(), folder.Get(),
+                  PidlName(source.Get(), SIGDN_NORMALDISPLAY), drop->move,
+                  &names);
+    // Select them where they are now, as Windows does.
+    for (Pane* pane : g.panes) {
+        std::wstring shown =
+            PidlName(GetPaneFolder(pane).Get(), SIGDN_FILESYSPATH);
+        if (!names.empty() &&
+            _wcsicmp(shown.c_str(), drop->folder.c_str()) == 0) {
+            pane->pendingSelect = names;
+            pane->pendingSelectFolder = shown;
+            pane->pendingSelectUntil = GetTickCount64() + 10000;
+        }
+    }
+}
+
+// What Windows says a drop would do: "Move to Music" has the name "Music".
+bool ReadDropDescription(IDataObject* data, DROPDESCRIPTION& description) {
+    static const CLIPFORMAT format =
+        static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"DropDescription"));
+    FORMATETC request = {format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM medium = {};
+    if (FAILED(data->GetData(&request, &medium))) {
+        return false;
+    }
+    bool read = false;
+    if (medium.tymed == TYMED_HGLOBAL &&
+        GlobalSize(medium.hGlobal) >= sizeof(description)) {
+        if (void* memory = GlobalLock(medium.hGlobal)) {
+            memcpy(&description, memory, sizeof(description));
+            GlobalUnlock(medium.hGlobal);
+            description.szInsert[MAX_PATH - 1] = 0;
+            read = true;
+        }
+    }
+    ReleaseStgMedium(&medium);
+    return read;
+}
+
+// The folder on disk a drop on this pane goes to: the open one, or one of the
+// folders in it. Empty if that isn't certain.
+std::wstring PaneDropFolder(Pane* pane, const std::wstring& name) {
+    Pidl open = GetPaneFolder(pane);
+    std::wstring path = PidlName(open.Get(), SIGDN_FILESYSPATH);
+    if (path.empty() || name.empty() || !IsFolderPath(path)) {
+        return L"";
+    }
+    std::wstring start = path.back() == L'\\' ? path : path + L"\\";
+    bool isOpen =
+        _wcsicmp(PidlName(open.Get(), SIGDN_NORMALDISPLAY).c_str(),
+                 name.c_str()) == 0;
+    if (name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) {
+        return isOpen ? path : L"";  // A drive, like "Windows (C:)"
+    }
+    // Zip files and shortcuts take files too, and can show the same name.
+    bool other = false;
+    WIN32_FIND_DATAW found = {};
+    HANDLE find = FindFirstFileW((start + name + L"*").c_str(), &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring file = found.cFileName;
+            size_t dot = file.rfind(L'.');
+            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                (_wcsicmp(file.c_str(), name.c_str()) == 0 ||
+                 (dot != std::wstring::npos &&
+                  _wcsicmp(file.substr(0, dot).c_str(), name.c_str()) == 0))) {
+                other = true;
+            }
+        } while (!other && FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    bool inside = IsFolderPath(start + name);
+    if (other || inside == isOpen) {
+        return L"";
+    }
+    return isOpen ? path : start + name;
+}
+
+class PaneDropTarget final : public IDropTarget {
+   public:
+    PaneDropTarget(int pane, IDropTarget* inner) : pane_(pane) {
+        inner->AddRef();
+        *inner_.Put() = inner;
+    }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG refs = --refs_;
+        if (refs == 0) {
+            delete this;
+        }
+        return refs;
+    }
+
+    IFACEMETHODIMP DragEnter(IDataObject* data,
+                             DWORD keys,
+                             POINTL pt,
+                             DWORD* effect) override {
+        // While DualPane itself is the source, one of its windows has the
+        // mouse. Dragging with the right button shows Windows' menu.
+        ours_ = GetCapture() && !(keys & MK_RBUTTON);
+        HRESULT hr = inner_->DragEnter(data, keys, pt, effect);
+        effect_ = *effect & ~DROPEFFECT_SCROLL;
+        return hr;
+    }
+    IFACEMETHODIMP DragOver(DWORD keys, POINTL pt, DWORD* effect) override {
+        HRESULT hr = inner_->DragOver(keys, pt, effect);
+        effect_ = *effect & ~DROPEFFECT_SCROLL;
+        return hr;
+    }
+    IFACEMETHODIMP DragLeave() override { return inner_->DragLeave(); }
+
+    IFACEMETHODIMP Drop(IDataObject* data,
+                        DWORD keys,
+                        POINTL pt,
+                        DWORD* effect) override {
+        auto drop = std::make_unique<PaneDrop>();
+        if (!ours_ || g_paneDrop || !Plan(data, *drop)) {
+            return inner_->Drop(data, keys, pt, effect);
+        }
+        inner_->DragLeave();
+        // The source mustn't delete anything, and it has to finish first.
+        *effect = DROPEFFECT_NONE;
+        g_paneDrop = std::move(drop);
+        PostMessageW(g.main, kPaneDrop, 0, 0);
+        return S_OK;
+    }
+
+   private:
+    // Only for files and folders on disk, going to a folder on disk.
+    bool Plan(IDataObject* data, PaneDrop& drop) const {
+        DROPDESCRIPTION description = {};
+        if ((effect_ != DROPEFFECT_COPY && effect_ != DROPEFFECT_MOVE) ||
+            !ReadDropDescription(data, description) ||
+            (description.type != DROPIMAGE_COPY &&
+             description.type != DROPIMAGE_MOVE)) {
+            return false;
+        }
+        drop.move = effect_ == DROPEFFECT_MOVE;
+        drop.folder = PaneDropFolder(g.panes[pane_], description.szInsert);
+        ComPtr<IShellItemArray> items;
+        DWORD count = 0;
+        if (drop.folder.empty() ||
+            FAILED(SHCreateShellItemArrayFromDataObject(
+                data, IID_PPV_ARGS(items.Put()))) ||
+            FAILED(items->GetCount(&count)) || count == 0) {
+            return false;
+        }
+        bool elsewhere = false;
+        for (DWORD i = 0; i < count; i++) {
+            ComPtr<IShellItem> item;
+            if (FAILED(items->GetItemAt(i, item.Put()))) {
+                return false;
+            }
+            std::wstring path = FileSystemPath(item.Get());
+            std::wstring parent = ParentPath(path);
+            size_t length = path.size();
+            if (parent.empty() ||
+                GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ||
+                // A folder into itself: Windows explains that.
+                (_wcsnicmp(drop.folder.c_str(), path.c_str(), length) == 0 &&
+                 (drop.folder.size() == length ||
+                  drop.folder[length] == L'\\'))) {
+                return false;
+            }
+            elsewhere |= _wcsicmp(parent.c_str(), drop.folder.c_str()) != 0;
+            drop.paths.push_back(path);
+        }
+        return elsewhere || !drop.move;
+    }
+
+    ULONG refs_ = 1;
+    int pane_;
+    ComPtr<IDropTarget> inner_;
+    bool ours_ = false;
+    DWORD effect_ = DROPEFFECT_NONE;
+};
+
+// Puts a PaneDropTarget in front of the window's own drop target. OLE keeps
+// that in a window property.
+void HookDropTarget(HWND window, Pane* pane) {
+    constexpr WCHAR kOleTarget[] = L"OleDropTargetInterface";
+    constexpr WCHAR kOurTarget[] = L"DualPaneDropTarget";
+    auto* target = static_cast<IDropTarget*>(GetPropW(window, kOleTarget));
+    if (!target || target == GetPropW(window, kOurTarget)) {
+        return;
+    }
+    auto* ours = new PaneDropTarget(pane->index, target);
+    ComPtr<IDropTarget> old;
+    target->AddRef();
+    *old.Put() = target;
+    if (SUCCEEDED(RevokeDragDrop(window))) {
+        if (SUCCEEDED(RegisterDragDrop(window, ours))) {
+            SetPropW(window, kOurTarget, GetPropW(window, kOleTarget));
+        } else {
+            RegisterDragDrop(window, old.Get());
+        }
+    }
+    ours->Release();
 }
 
 BOOL CALLBACK HookViewChild(HWND child, LPARAM lParam) {
@@ -7850,6 +8142,7 @@ BOOL CALLBACK HookViewChild(HWND child, LPARAM lParam) {
         IsWindowClass(child, L"SysListView32")) {
         SetWindowSubclass(child, ViewMenuSubclassProc, 1,
                           static_cast<DWORD_PTR>(lParam));
+        HookDropTarget(child, reinterpret_cast<Pane*>(lParam));
     }
     return TRUE;
 }
@@ -7867,6 +8160,7 @@ void HookPaneView(Pane* pane) {
     }
     SetWindowSubclass(viewWindow, ViewMenuSubclassProc, 1,
                       reinterpret_cast<DWORD_PTR>(pane));
+    HookDropTarget(viewWindow, pane);
     EnumChildWindows(viewWindow, HookViewChild,
                      reinterpret_cast<LPARAM>(pane));
 }
@@ -22123,6 +22417,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                 return 0;
             }
             break;
+
+        case kPaneDrop:
+            FinishPaneDrop();
+            return 0;
 
         case kStartupUpdateChecked:
             OnStartupUpdateCheck();

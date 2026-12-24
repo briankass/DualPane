@@ -111,9 +111,9 @@ until the drive is back.
 
 ### When names clash
 
-When you copy or move with F7/F8 or the toolbar buttons and a file with the
-same name is already in the other pane's folder, DualPane asks first, with a
-one-click **Keep both**: the new copy gets a number added to its name, like
+When you drag files from one pane to the other, or copy or move them with F7/F8
+or the toolbar buttons, and a file with the same name is already there,
+DualPane asks first, with a one-click **Keep both**: the new copy gets a number added to its name, like
 `Report (2).pdf`. You can also choose Replace, Skip, Windows' own **Compare
 info for both files**, or **Always keep both, and don't ask again**. To turn
 that back off, use **View > Always keep both when names match**.
@@ -121,8 +121,12 @@ that back off, use **View > Always keep both when names match**.
 If both panes show the same folder, copying makes a numbered copy right away,
 like `Report (2).pdf`, and moving does nothing, since the file is already there.
 
-Drag and drop is handled by Windows itself, so it still shows Windows' usual
-dialog.
+Dragging moves files on the same drive and copies them to another drive, as in
+File Explorer; hold Ctrl to copy or Shift to move. You can also drop on a folder
+in a pane to put them in there. Windows itself still handles, with its usual
+dialog, dragging with the right mouse button, dragging from other apps, dropping
+on zip files, and dropping on a folder that has the same name as a file next to
+it.
 
 Sort and View apply to the active pane. The **Show** options are Windows-wide
 settings, the same ones File Explorer's View > Show menu changes, so File
