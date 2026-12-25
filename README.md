@@ -111,12 +111,15 @@ until the drive is back.
 
 ### When names clash
 
-When you drag files into a pane from the other one or from File Explorer, or copy or move them with F7/F8
-or the toolbar buttons, and a file with the same name is already there,
-DualPane asks first, with a one-click **Keep both**: the new copy gets a number added to its name, like
-`Report (2).pdf`. You can also choose Replace, Skip, Windows' own **Compare
-info for both files**, or **Always keep both, and don't ask again**. To turn
-that back off, use **View > Always keep both when names match**.
+When you drag files into a pane from the other one or from File Explorer, or
+copy or move them with F7/F8 or the toolbar buttons, and a file with the same
+name is already there, DualPane asks first, in a slim bar near the bottom of its
+window. **Keep both** adds a number to the new copy's name, like
+`Report (2).pdf`. You can also choose **Replace**, **Skip**, **Compare**, which
+opens Windows' own dialog to compare both files, or **Always keep both**, which
+stops asking. To turn that back off, use **View > Always keep both when names
+match**. Enter keeps both, Esc cancels, and the arrow keys go from button to
+button. Drag the bar by its text if it's in the way.
 
 If both panes show the same folder, copying makes a numbered copy right away,
 like `Report (2).pdf`, and moving does nothing, since the file is already there.

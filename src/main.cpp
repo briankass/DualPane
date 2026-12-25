@@ -1113,7 +1113,8 @@ void ShowInOtherPane() {
 }
 
 // Asking what to do when names clash. Windows' own "Replace or Skip Files"
-// dialog needs two steps to keep both files, so DualPane asks first.
+// dialog needs two steps to keep both files, so DualPane asks first, in a slim
+// bar near the bottom of its window.
 
 enum class ConflictChoice { Cancel, KeepBoth, Replace, Skip, Compare, KeepBothAlways };
 
@@ -1122,7 +1123,13 @@ constexpr WCHAR kConflictClass[] = L"DualPaneConflictDialog";
 struct ConflictDialog {
     std::wstring summary;
     std::wstring message;
+    bool folder = false;
+    bool rounded = false;
     HFONT messageFont = nullptr;
+    HFONT glyphFont = nullptr;
+    HFONT badgeFont = nullptr;
+    HWND firstButton = nullptr;
+    RECT iconRect = {};
     RECT summaryRect = {};
     RECT messageRect = {};
     ConflictChoice result = ConflictChoice::Cancel;
@@ -1130,6 +1137,53 @@ struct ConflictDialog {
 };
 
 void SaveSettings();
+
+void DrawGlyph(HDC dc, WCHAR glyph, HFONT font, RECT rc, COLORREF color);
+
+// The buttons in the bar always have a background, and the first one is tinted
+// with the accent color.
+void DrawConflictButton(const DRAWITEMSTRUCT* dis) {
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool pressed = dis->itemState & ODS_SELECTED;
+    bool hot = GetPropW(dis->hwndItem, L"hot") != nullptr;
+    COLORREF fill = pressed || hot ? g.colors.pressed : g.colors.hover;
+    COLORREF line = g.colors.border;
+    if (dis->CtlID == 1) {
+        fill = MixColors(g.colors.bar, g.colors.accent,
+                         pressed ? 0.2 : hot ? 0.4 : 0.3);
+        line = MixColors(g.colors.bar, g.colors.accent, 0.5);
+    }
+    bool focus = (dis->itemState & ODS_FOCUS) &&
+                 !(dis->itemState & ODS_NOFOCUSRECT);
+
+    FillRect(dc, &rc, g.barBrush);
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_INSIDEFRAME, focus ? std::max(1, S(2)) : 1,
+                         focus ? g.colors.accent : line);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, S(10), S(10));
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+
+    auto glyph = static_cast<WCHAR>(
+        reinterpret_cast<UINT_PTR>(GetPropW(dis->hwndItem, L"glyph")));
+    if (glyph) {
+        DrawGlyph(dc, glyph, g.iconFont, rc, g.colors.text);
+        return;
+    }
+    WCHAR label[64];
+    int length = GetWindowTextW(dis->hwndItem, label, ARRAYSIZE(label));
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g.colors.text);
+    DrawTextW(dc, label, length, &rc,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
 
 LRESULT CALLBACK ConflictWndProc(HWND hWnd,
                                  UINT uMsg,
@@ -1157,29 +1211,58 @@ LRESULT CALLBACK ConflictWndProc(HWND hWnd,
             GetClientRect(hWnd, &rc);
             FillRect(dc, &rc, g.barBrush);
             SetBkMode(dc, TRANSPARENT);
+            // An outline, so the bar stands out from the panes behind it
+            HPEN line = CreatePen(
+                PS_INSIDEFRAME, 1,
+                MixColors(g.colors.bar, g.colors.text, g.dark ? 0.3 : 0.25));
+            HGDIOBJ oldPen = SelectObject(dc, line);
+            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            int corner = dialog->rounded ? S(16) : 0;
+            RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, corner, corner);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(line);
+            // The file or folder, with a warning sign on its corner
+            RECT icon = dialog->iconRect;
+            DrawGlyph(dc, dialog->folder ? 0xE8B7 : 0xE8A5, dialog->glyphFont,
+                      icon, g.colors.subtle);
+            RECT badge = {icon.right - S(15), icon.bottom - S(15), icon.right,
+                          icon.bottom};
+            FillRect(dc, &badge, g.barBrush);
+            DrawGlyph(dc, 0xE7BA, dialog->badgeFont, badge,
+                      g.dark ? RGB(255, 185, 60) : RGB(157, 93, 0));
             HGDIOBJ oldFont = SelectObject(dc, g.textFont);
-            SetTextColor(dc, g.colors.text);
+            SetTextColor(dc, g.colors.subtle);
             DrawTextW(dc, dialog->summary.c_str(), -1, &dialog->summaryRect,
                       DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(dc, dialog->messageFont);
+            SetTextColor(dc, g.colors.text);
             DrawTextW(dc, dialog->message.c_str(), -1, &dialog->messageRect,
-                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                      DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
             SelectObject(dc, oldFont);
             EndPaint(hWnd, &ps);
             return 0;
         }
 
         case WM_DRAWITEM:
-            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            DrawConflictButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
+
+        case WM_NCHITTEST:
+            return HTCAPTION;  // It can be dragged out of the way
+
+        case WM_SETFOCUS:
+            // Back from another program
+            SetFocus(dialog->firstButton);
+            return 0;
 
         case WM_COMMAND:
             if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) >= 1 &&
-                LOWORD(wParam) <= 5) {
+                LOWORD(wParam) <= 6) {
                 static const ConflictChoice choices[] = {
                     ConflictChoice::KeepBoth, ConflictChoice::Replace,
                     ConflictChoice::Skip, ConflictChoice::Compare,
-                    ConflictChoice::KeepBothAlways};
+                    ConflictChoice::KeepBothAlways, ConflictChoice::Cancel};
                 dialog->result = choices[LOWORD(wParam) - 1];
                 dialog->done = true;
                 return 0;
@@ -1205,87 +1288,182 @@ int MeasureTextHeight(HFONT font, const std::wstring& text, int width) {
     return rc.bottom;
 }
 
+SIZE MeasureLine(HFONT font, const std::wstring& text) {
+    HDC dc = GetDC(g.main);
+    HGDIOBJ old = SelectObject(dc, font);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()),
+                          &size);
+    SelectObject(dc, old);
+    ReleaseDC(g.main, dc);
+    return size;
+}
+
+// Leaves out the middle of a very long name, so its end can still be read.
+std::wstring ShortName(const std::wstring& name) {
+    constexpr size_t kStart = 32, kEnd = 16;
+    if (name.size() <= kStart + kEnd + 1) {
+        return name;
+    }
+    return name.substr(0, kStart) + L"\x2026" + name.substr(name.size() - kEnd);
+}
+
 ConflictChoice AskAboutConflicts(const std::wstring& summary,
                                  const std::wstring& message,
-                                 bool plural) {
+                                 bool plural,
+                                 bool folder) {
     ConflictDialog dialog;
     dialog.summary = summary;
     dialog.message = message;
+    dialog.folder = folder;
 
-    LOGFONTW messageFont = {};
-    GetObjectW(g.textFont, sizeof(messageFont), &messageFont);
-    messageFont.lfHeight = messageFont.lfHeight * 4 / 3;
-    dialog.messageFont = CreateFontIndirectW(&messageFont);
-
-    int margin = S(20);
-    int width = S(500);
-    int textWidth = width - 2 * margin;
-    int y = margin;
-    int summaryHeight = MeasureTextHeight(g.textFont, summary, textWidth);
-    dialog.summaryRect = {margin, y, margin + textWidth, y + summaryHeight};
-    y += summaryHeight + S(10);
-    int messageHeight =
-        MeasureTextHeight(dialog.messageFont, message, textWidth);
-    dialog.messageRect = {margin, y, margin + textWidth, y + messageHeight};
-    y += messageHeight + S(16);
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfHeight = font.lfHeight * 7 / 6;
+    dialog.messageFont = CreateFontIndirectW(&font);
+    GetObjectW(g.iconFont, sizeof(font), &font);
+    font.lfHeight = -S(26);
+    dialog.glyphFont = CreateFontIndirectW(&font);
+    font.lfHeight = -S(14);
+    dialog.badgeFont = CreateFontIndirectW(&font);
 
     struct Option {
-        WCHAR glyph;
         PCWSTR label;
+        PCWSTR tooltip;
     };
     const Option options[] = {
-        {kGlyphCopy, plural ? L"Keep both (add a number to the new names)"
-                            : L"Keep both (add a number to the new name)"},
-        {0xE73E, plural ? L"Replace the files in the destination"
-                        : L"Replace the file in the destination"},
-        {0xE7A7, plural ? L"Skip these files" : L"Skip this file"},
-        {0xE946, L"Compare info for both files"},
-        {kGlyphCopy, L"Always keep both, and don't ask again"},
+        {L"Keep both", plural ? L"Add a number to the new names"
+                              : L"Add a number to the new name"},
+        {L"Replace", plural ? L"Replace the ones in the destination"
+                            : L"Replace the one in the destination"},
+        {L"Skip", plural ? L"Leave these where they are"
+                         : L"Leave this one where it is"},
+        {L"Compare", L"Compare size and date before you decide"},
+        {L"Always keep both", L"Keep both from now on, without asking. To turn it off, use View."},
     };
-    int buttonHeight = S(40);
-    int buttonsTop = y;
-    y += static_cast<int>(ARRAYSIZE(options)) * (buttonHeight + S(4)) +
-         margin - S(4);
+    constexpr int kOptions = static_cast<int>(ARRAYSIZE(options));
 
-    RECT frame = {0, 0, width, y};
-    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
-                             WS_EX_DLGMODALFRAME, g.dpi);
-    int frameWidth = frame.right - frame.left;
-    int frameHeight = frame.bottom - frame.top;
-    RECT owner;
-    GetWindowRect(g.main, &owner);
-    int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
-    int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
+    // Everything in one line if there's room for it, or else the buttons go
+    // below the text.
+    RECT area;
+    GetClientRect(g.main, &area);
+    MapWindowPoints(g.main, nullptr, reinterpret_cast<POINT*>(&area), 2);
+    int margin = S(16);
+    int gap = S(8);
+    int iconSize = S(32);
+    int buttonHeight = S(34);
+    int closeSize = buttonHeight;
+    int maxWidth = std::max<int>(area.right - area.left - 2 * S(20), S(340));
+    int widths[kOptions];
+    int buttonsWidth = -gap;
+    for (int i = 0; i < kOptions; i++) {
+        widths[i] = MeasureLine(g.textFont, options[i].label).cx + 2 * S(13);
+        buttonsWidth += widths[i] + gap;
+    }
+    int textLeft = margin + iconSize + S(14);
+    int lineWidth =
+        std::max(MeasureLine(g.textFont, summary).cx,
+                 MeasureLine(dialog.messageFont, message).cx) + S(2);
+    int fixed = textLeft + S(20) + buttonsWidth + gap + closeSize + margin;
+    bool oneLine = fixed + std::min(lineWidth, S(260)) <= maxWidth;
+    int width, textWidth;
+    if (oneLine) {
+        textWidth = std::min({lineWidth, S(460), maxWidth - fixed});
+        width = fixed + textWidth;
+    } else {
+        int around = textLeft + gap + closeSize + margin;
+        width = std::min(maxWidth, std::max(around + std::min(lineWidth, S(460)),
+                                            2 * margin + buttonsWidth));
+        textWidth = width - around;
+    }
+
+    int summaryHeight = MeasureTextHeight(g.textFont, summary, textWidth);
+    int messageHeight =
+        MeasureTextHeight(dialog.messageFont, message, textWidth);
+    int textHeight = summaryHeight + S(3) + messageHeight;
+    int rowHeight = std::max({textHeight, iconSize, buttonHeight});
+    int textTop = margin + (rowHeight - textHeight) / 2;
+    dialog.summaryRect = {textLeft, textTop, textLeft + textWidth,
+                          textTop + summaryHeight};
+    dialog.messageRect = {textLeft, textTop + summaryHeight + S(3),
+                          textLeft + textWidth, textTop + textHeight};
+    int iconTop = margin + (rowHeight - iconSize) / 2;
+    dialog.iconRect = {margin, iconTop, margin + iconSize, iconTop + iconSize};
+
+    POINT places[kOptions];
+    int height = margin + rowHeight + margin;
+    int x = oneLine ? textLeft + textWidth + S(20) : margin;
+    int y = oneLine ? margin + (rowHeight - buttonHeight) / 2
+                    : margin + rowHeight + S(12);
+    for (int i = 0; i < kOptions; i++) {
+        if (!oneLine && x > margin && x + widths[i] > width - margin) {
+            x = margin;
+            y += buttonHeight + gap;
+        }
+        places[i] = {x, y};
+        x += widths[i] + gap;
+    }
+    if (!oneLine) {
+        height = y + buttonHeight + margin;
+    }
+
+    int left = area.left + (area.right - area.left - width) / 2;
+    int top = area.bottom - S(44) - height;
+    MONITORINFO monitor = {sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+        const RECT& work = monitor.rcWork;
+        left = std::max<int>(work.left, std::min<int>(left, work.right - width));
+        top = std::max<int>(work.top, std::min<int>(top, work.bottom - height));
+    }
 
     HWND window = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, kConflictClass, L"Replace or Skip Files",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, top,
-        frameWidth, frameHeight, g.main, nullptr, g.instance, &dialog);
-    if (!window) {
+        0, kConflictClass, L"Replace or Skip Files", WS_POPUP | WS_CLIPCHILDREN,
+        left, top, width, height, g.main, nullptr, g.instance, &dialog);
+    auto deleteFonts = [&] {
         DeleteObject(dialog.messageFont);
+        DeleteObject(dialog.glyphFont);
+        DeleteObject(dialog.badgeFont);
+    };
+    if (!window) {
+        deleteFonts();
         return ConflictChoice::Compare;
     }
     BOOL dark = g.dark;
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
                           sizeof(dark));
+    // Rounded corners with a shadow. Windows 10 doesn't have them.
+    int corners = 2;  // DWMWCP_ROUND
+    dialog.rounded = SUCCEEDED(DwmSetWindowAttribute(
+        window, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corners,
+        sizeof(corners)));
+    COLORREF noBorder = 0xFFFFFFFE;  // DWMWA_COLOR_NONE: it draws its own
+    DwmSetWindowAttribute(window, 34 /* DWMWA_BORDER_COLOR */, &noBorder,
+                          sizeof(noBorder));
 
-    HWND firstButton = nullptr;
-    for (int i = 0; i < static_cast<int>(ARRAYSIZE(options)); i++) {
-        HWND button = CreateButton(window, i + 1, options[i].glyph,
-                                   options[i].label, nullptr);
+    for (int i = 0; i <= kOptions; i++) {
+        bool close = i == kOptions;
+        HWND button = CreateButton(window, i + 1, close ? 0xE711 : 0,
+                                   close ? L"" : options[i].label,
+                                   close ? L"Cancel (Esc)" : options[i].tooltip);
         SetWindowLongPtrW(button, GWL_STYLE,
                           GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
-        SetWindowPos(button, nullptr, margin,
-                     buttonsTop + i * (buttonHeight + S(4)), textWidth,
-                     buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-        if (!firstButton) {
-            firstButton = button;
+        if (close) {
+            SetWindowPos(button, nullptr, width - margin - closeSize,
+                         oneLine ? places[0].y : margin, closeSize, closeSize,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            SetWindowPos(button, nullptr, places[i].x, places[i].y, widths[i],
+                         buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (i == 0) {
+            dialog.firstButton = button;
         }
     }
 
     EnableWindow(g.main, FALSE);
     ShowWindow(window, SW_SHOW);
-    SetFocus(firstButton);
+    SetFocus(dialog.firstButton);
 
     MSG msg;
     bool quit = false;
@@ -1313,7 +1491,7 @@ ConflictChoice AskAboutConflicts(const std::wstring& summary,
 
     EnableWindow(g.main, TRUE);
     DestroyWindow(window);
-    DeleteObject(dialog.messageFont);
+    deleteFonts();
     SetActiveWindow(g.main);
     if (quit) {
         PostQuitMessage(static_cast<int>(msg.wParam));
@@ -1490,7 +1668,7 @@ void TransferItems(IShellItemArray* selection,
     int sameFolderCount = 0;
     std::vector<std::wstring> sources(count);
     std::wstring firstConflictName;
-    bool firstConflictIsFolder = false;
+    int conflictFolders = 0;
     for (DWORD i = 0; i < count && !destinationPath.empty(); i++) {
         ComPtr<IShellItem> item;
         if (FAILED(selection->GetItemAt(i, item.Put()))) {
@@ -1523,8 +1701,9 @@ void TransferItems(IShellItemArray* selection,
             conflicts[i] = true;
             if (conflictCount++ == 0) {
                 firstConflictName = name;
-                firstConflictIsFolder =
-                    (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            }
+            if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+                conflictFolders++;
             }
         }
     }
@@ -1541,17 +1720,18 @@ void TransferItems(IShellItemArray* selection,
             std::wstring summary =
                 std::wstring(move ? L"Moving " : L"Copying ") +
                 std::to_wstring(count) + (count == 1 ? L" item" : L" items") +
-                L" from " + sourceName + L" to " +
-                PidlName(destinationPidl.Get(), SIGDN_NORMALDISPLAY);
+                L" from " + sourceName;
+            std::wstring where =
+                L" in " + PidlName(destinationPidl.Get(), SIGDN_NORMALDISPLAY);
             std::wstring message =
                 conflictCount == 1
-                    ? std::wstring(L"The destination already has ") +
-                          (firstConflictIsFolder ? L"a folder" : L"a file") +
-                          L" named \"" + firstConflictName + L"\""
-                    : L"The destination already has " +
-                          std::to_wstring(conflictCount) +
-                          L" items with the same names";
-            choice = AskAboutConflicts(summary, message, conflictCount > 1);
+                    ? L"\"" + ShortName(firstConflictName) +
+                          L"\" already exists" + where
+                    : std::to_wstring(conflictCount) +
+                          (conflictFolders ? L" items" : L" files") +
+                          L" already exist" + where;
+            choice = AskAboutConflicts(summary, message, conflictCount > 1,
+                                       conflictFolders == conflictCount);
         }
     }
     if (choice == ConflictChoice::Cancel) {
