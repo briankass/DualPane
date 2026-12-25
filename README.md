@@ -178,7 +178,8 @@ Right-clicking files or folders shows a compact menu like File Explorer's in
 Windows 11. Windows only lets File Explorer use its own compact menu, so
 DualPane draws one that looks and works the same way:
 
-* A row of buttons: Cut, Copy, Move, Rename, Share, **Quick Share** (when
+* A row of icons, which show their names when you point at them: Cut, Copy,
+  Move, Rename, Share, **Quick Share** (when
   it's installed) and Delete. Copy puts the items on the clipboard;
   right-click it to copy them to the other pane instead. Move moves them to
   the other pane.
@@ -199,13 +200,14 @@ DualPane draws one that looks and works the same way:
 * **Properties.**
 * **App extensions:** what other apps add to the menu, such as Quick Share,
   NanaZip and Edit in Notepad.
-* **Customize menu:** show the classic menu, turn the Quick Share button or
-  NanaZip on the main menu off, or always use the classic menu.
+* **Customize menu:** show the classic menu, **Show button labels** (text under
+  the icons), turn the Quick Share button or NanaZip on the main menu off, or
+  always use the classic menu.
 
 Right-clicking an **empty spot** in a folder shows DualPane's menu for the
 folder:
 
-* A row of buttons: **New folder**, Paste, Undo and Refresh. New folder makes
+* A row of icons: **New folder**, Paste, Undo and Refresh. New folder makes
   the folder right there, ready for you to type its name. Paste and Undo are
   gray when there's nothing to paste or undo.
 * **View**, **Sort by** and **Group by**, with the same choices as the toolbar.

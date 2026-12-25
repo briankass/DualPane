@@ -270,6 +270,7 @@ struct App {
     HWND updateButton = nullptr;
     bool autoCheckUpdates = true;
     bool classicMenu = false;     // Right-click shows the classic menu
+    bool menuLabels = false;      // Text under the buttons on that menu
     bool menuQuickShare = true;   // Quick Share button on the right-click menu
     bool menuNanaZip = true;      // NanaZip on the right-click menu
     HWND inboxButton = nullptr;   // Quick Share
@@ -2009,6 +2010,7 @@ void SaveSettings() {
     WriteIniInt(L"ShowPreviewPane", g.showPreview ? 1 : 0);
     WriteIniInt(L"AutoCheckUpdates", g.autoCheckUpdates ? 1 : 0);
     WriteIniInt(L"ClassicContextMenu", g.classicMenu ? 1 : 0);
+    WriteIniInt(L"MenuButtonLabels", g.menuLabels ? 1 : 0);
     WriteIniInt(L"MenuQuickShare", g.menuQuickShare ? 1 : 0);
     WriteIniInt(L"MenuNanaZip", g.menuNanaZip ? 1 : 0);
     SaveInboxSettings();
@@ -7502,6 +7504,7 @@ enum : UINT {
     IDC_SORT_PHOTOS,
     IDC_FIND_SIMILAR,
     IDC_ROTATE_ROW,
+    IDC_BUTTON_LABELS,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -7568,6 +7571,7 @@ struct TopButton {
     HBITMAP bitmap = nullptr;
     UINT classicId = 0;  // The classic menu's command, if there is one
     bool disabled = false;
+    int width = 0;       // What it needs; see MeasureCompactItem
 };
 
 struct OpenWithApp {
@@ -7585,6 +7589,10 @@ struct CompactMenu {
     bool rightClick = false;      // The menu was closed with the right button
     HWND topRowWindow = nullptr;  // The menu window showing the top row
     RECT topRowRect = {};         // In that window's client coordinates
+    HWND tip = nullptr;           // Names the button without its label
+    int tipButton = -1;           // The one it's shown for
+    int tipWaiting = -1;          // The one it will be shown for soon
+    ULONGLONG tipSince = 0;
     // "Rotate left" and "Rotate right", next to each other on one row. Also
     // one menu item to Windows.
     std::vector<TopButton> rotate;
@@ -7955,17 +7963,42 @@ WCHAR GlyphForVerb(const std::wstring& verb) {
     return 0;
 }
 
-int CompactTopCellWidth(HDC dc) {
-    int width = S(60);
+// Works out how wide each button in the top row has to be: just the icon, or
+// its own label. Returns the total.
+int MeasureTopButtons(HDC dc) {
+    int total = 0;
     HGDIOBJ old = SelectObject(dc, g.textFont);
-    for (const TopButton& button : g_compact.buttons) {
-        SIZE size = {};
-        GetTextExtentPoint32W(dc, button.label.c_str(),
-                              static_cast<int>(button.label.size()), &size);
-        width = std::max(width, static_cast<int>(size.cx) + S(16));
+    for (TopButton& button : g_compact.buttons) {
+        button.width = S(40);
+        if (g.menuLabels) {
+            SIZE size = {};
+            GetTextExtentPoint32W(dc, button.label.c_str(),
+                                  static_cast<int>(button.label.size()), &size);
+            button.width = std::max(S(44), static_cast<int>(size.cx) + S(16));
+        }
+        total += button.width;
     }
     SelectObject(dc, old);
-    return width;
+    return total;
+}
+
+// A button's place in the row. Room that's left is shared between them.
+RECT TopCell(const RECT& row, int index) {
+    int count = static_cast<int>(g_compact.buttons.size());
+    int needed = 0;
+    int before = 0;
+    for (int i = 0; i < count; i++) {
+        if (i < index) {
+            before += g_compact.buttons[i].width;
+        }
+        needed += g_compact.buttons[i].width;
+    }
+    int spare = std::max<int>(0, row.right - row.left - S(8) - needed);
+    int left = row.left + S(4) + before + spare * index / count;
+    int right = row.left + S(4) + before + g_compact.buttons[index].width +
+                spare * (index + 1) / count;
+    RECT cell = {left, row.top + S(4), right, row.bottom - S(4)};
+    return cell;
 }
 
 void MeasureCompactItem(MEASUREITEMSTRUCT* measure) {
@@ -7980,9 +8013,8 @@ void MeasureCompactItem(MEASUREITEMSTRUCT* measure) {
     }
     HDC dc = GetDC(g.main);
     if (item->topRow) {
-        int cells = std::max<int>(1, static_cast<int>(g_compact.buttons.size()));
-        measure->itemWidth = CompactTopCellWidth(dc) * cells + S(8);
-        measure->itemHeight = S(64);
+        measure->itemWidth = MeasureTopButtons(dc) + S(8);
+        measure->itemHeight = g.menuLabels ? S(64) : S(44);
         ReleaseDC(g.main, dc);
         return;
     }
@@ -8032,12 +8064,10 @@ void DrawCompactTopRow(const DRAWITEMSTRUCT* draw) {
     if (count == 0) {
         return;
     }
-    int cellWidth = (rc.right - rc.left - S(8)) / count;
     SetBkMode(dc, TRANSPARENT);
     for (int i = 0; i < count; i++) {
         const TopButton& button = g_compact.buttons[i];
-        RECT cell = {rc.left + S(4) + i * cellWidth, rc.top + S(4),
-                     rc.left + S(4) + (i + 1) * cellWidth, rc.bottom - S(4)};
+        RECT cell = TopCell(rc, i);
         COLORREF color = button.disabled ? g.colors.subtle : g.colors.text;
         if (selected && i == g_compact.hot && !button.disabled) {
             RECT hot = cell;
@@ -8049,6 +8079,10 @@ void DrawCompactTopRow(const DRAWITEMSTRUCT* draw) {
         CompactMenuItem look;
         look.glyph = button.glyph;
         look.bitmap = button.bitmap;
+        if (!g.menuLabels) {
+            DrawItemPicture(dc, look, cell, color);
+            continue;
+        }
         DrawItemPicture(dc, look, picture, color);
         RECT label = {cell.left + S(2), cell.top + S(32), cell.right - S(2),
                       cell.bottom - S(2)};
@@ -8234,9 +8268,10 @@ LRESULT CALLBACK CompactMenuFilter(int code, WPARAM wParam, LPARAM lParam) {
             const RECT& rc = g_compact.topRowRect;
             int hot = -1;
             if (PtInRect(&rc, pt)) {
-                int cellWidth = std::max<int>(1, (rc.right - rc.left - S(8)) / count);
-                hot = std::clamp(static_cast<int>((pt.x - rc.left - S(4)) / cellWidth), 0,
-                                 count - 1);
+                hot = 0;
+                while (hot < count - 1 && pt.x >= TopCell(rc, hot).right) {
+                    hot++;
+                }
             }
             if (hot != g_compact.hot && (hot >= 0 || !g_compact.topRowSelected)) {
                 g_compact.hot = hot;
@@ -8443,6 +8478,121 @@ bool HandleDuplicatesCommand(UINT command,
 void AddFolderViewMenus(HMENU menu, IFolderView2* folderView);
 bool HandleFolderViewCommand(UINT command, IFolderView2* folderView);
 
+std::wstring TopButtonTip(const TopButton& button) {
+    switch (button.action) {
+        case TopAction::Cut: return L"Cut (Ctrl+X)";
+        case TopAction::Copy:
+            return L"Copy (Ctrl+C). Right-click to copy to the other pane";
+        case TopAction::Move: return L"Move to the other pane (F8)";
+        case TopAction::Rename: return L"Rename (F2)";
+        case TopAction::Delete: return L"Delete (Del)";
+        case TopAction::NewFolder: return L"New folder (Ctrl+Shift+N)";
+        case TopAction::Paste: return L"Paste (Ctrl+V)";
+        case TopAction::Undo: return L"Undo (Ctrl+Z)";
+        default: return button.label;
+    }
+}
+
+TOOLINFOW TopTipInfo() {
+    TOOLINFOW info = {};
+    info.cbSize = TTTOOLINFOW_V1_SIZE;
+    info.uFlags = TTF_TRACK | TTF_ABSOLUTE | TTF_TRANSPARENT;
+    info.hwnd = g.main;
+    info.uId = 1;
+    return info;
+}
+
+void ShowTopTip(int index) {
+    TOOLINFOW info = TopTipInfo();
+    std::wstring text = TopButtonTip(g_compact.buttons[index]);
+    info.lpszText = text.data();
+    SendMessageW(g_compact.tip, TTM_UPDATETIPTEXTW, 0,
+                 reinterpret_cast<LPARAM>(&info));
+    DWORD size = static_cast<DWORD>(SendMessageW(
+        g_compact.tip, TTM_GETBUBBLESIZE, 0, reinterpret_cast<LPARAM>(&info)));
+
+    // Above the menu, so it doesn't cover the rows. Below the buttons if
+    // there's no room.
+    RECT cell = TopCell(g_compact.topRowRect, index);
+    MapWindowPoints(g_compact.topRowWindow, nullptr,
+                    reinterpret_cast<POINT*>(&cell), 2);
+    RECT menu = {};
+    GetWindowRect(g_compact.topRowWindow, &menu);
+    MONITORINFO monitor = {sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromRect(&cell, MONITOR_DEFAULTTONEAREST), &monitor);
+    int x = (cell.left + cell.right - LOWORD(size)) / 2;
+    x = std::max<int>(monitor.rcWork.left,
+                      std::min<int>(x, monitor.rcWork.right - LOWORD(size)));
+    int y = menu.top - HIWORD(size) - S(4);
+    if (y < monitor.rcWork.top) {
+        y = cell.bottom + S(4);
+    }
+    SendMessageW(g_compact.tip, TTM_TRACKPOSITION, 0,
+                 MAKELPARAM(static_cast<WORD>(x), static_cast<WORD>(y)));
+    SendMessageW(g_compact.tip, TTM_TRACKACTIVATE, TRUE,
+                 reinterpret_cast<LPARAM>(&info));
+    SetWindowPos(g_compact.tip, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_compact.tipButton = index;
+}
+
+void HideTopTip() {
+    if (g_compact.tip && g_compact.tipButton >= 0) {
+        TOOLINFOW info = TopTipInfo();
+        SendMessageW(g_compact.tip, TTM_TRACKACTIVATE, FALSE,
+                     reinterpret_cast<LPARAM>(&info));
+    }
+    g_compact.tipButton = -1;
+}
+
+// Runs while the menu is open. The first tooltip takes a moment, the next
+// ones come right away, as on a toolbar.
+void CALLBACK TopTipTimer(HWND, UINT, UINT_PTR, DWORD) {
+    if (!g_compact.tip) {
+        return;
+    }
+    int wanted = g_compact.topRowSelected && g_compact.topRowWindow &&
+                         IsWindowVisible(g_compact.topRowWindow) &&
+                         g_compact.hot >= 0 &&
+                         g_compact.hot <
+                             static_cast<int>(g_compact.buttons.size())
+                     ? g_compact.hot
+                     : -1;
+    if (wanted != g_compact.tipWaiting) {
+        g_compact.tipWaiting = wanted;
+        g_compact.tipSince = GetTickCount64();
+    }
+    if (wanted < 0) {
+        HideTopTip();
+    } else if (wanted != g_compact.tipButton &&
+               (g_compact.tipButton >= 0 ||
+                GetTickCount64() - g_compact.tipSince >= 400)) {
+        ShowTopTip(wanted);
+    }
+}
+
+void CreateTopTip() {
+    if (g.menuLabels || g_compact.buttons.empty()) {
+        return;
+    }
+    g_compact.tip = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TRANSPARENT, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, g.main, nullptr,
+        g.instance, nullptr);
+    if (!g_compact.tip) {
+        return;
+    }
+    SetWindowTheme(g_compact.tip, g.dark ? L"DarkMode_Explorer" : nullptr,
+                   nullptr);
+    SendMessageW(g_compact.tip, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(g.textFont), FALSE);
+    TOOLINFOW info = TopTipInfo();
+    WCHAR empty[] = L"";
+    info.lpszText = empty;
+    SendMessageW(g_compact.tip, TTM_ADDTOOLW, 0,
+                 reinterpret_cast<LPARAM>(&info));
+}
+
 // Shows a menu made with the functions above. Returns the chosen command.
 // `stay` can run a command itself and return true to keep the menu open.
 UINT TrackCompactMenu(HMENU menu,
@@ -8451,6 +8601,9 @@ UINT TrackCompactMenu(HMENU menu,
     g_compact.active = true;
     UINT command = 0;
     UINT animation = 0;
+    CreateTopTip();
+    UINT_PTR tipTimer =
+        g_compact.tip ? SetTimer(nullptr, 0, 60, TopTipTimer) : 0;
     do {
         g_compact.rotateHot = -1;
         g_compact.rotateWindow = nullptr;
@@ -8467,8 +8620,17 @@ UINT TrackCompactMenu(HMENU menu,
             UnhookWindowsHookEx(g_compact.hook);
             g_compact.hook = nullptr;
         }
+        g_compact.topRowSelected = false;
+        HideTopTip();
         animation = TPM_NOANIMATION;
     } while (command && stay && stay(command));
+    if (tipTimer) {
+        KillTimer(nullptr, tipTimer);
+    }
+    if (g_compact.tip) {
+        DestroyWindow(g_compact.tip);
+        g_compact.tip = nullptr;
+    }
     g_compact.active = false;
     DestroyMenu(menu);
     for (auto& item : g_compact.items) {
@@ -8518,6 +8680,8 @@ void AddCustomizeMenu(HMENU menu, bool forItems) {
     AddCompactCommand(customize, IDC_SHOW_CLASSIC, L"Show classic menu",
                       kGlyphMore, L"Shift+right-click");
     AddCompactSeparator(customize);
+    AddCompactCommand(customize, IDC_BUTTON_LABELS, L"Show button labels", 0)
+        ->checked = g.menuLabels;
     if (forItems) {
         AddCompactCommand(customize, IDC_QUICK_SHARE_BUTTON,
                           L"Quick Share button", 0)
@@ -8540,6 +8704,9 @@ bool HandleCustomizeCommand(UINT command, HWND source, LPARAM lParam) {
         g_classicMenuWindow = source;
         g_classicMenuPoint = lParam;
         PostMessageW(g.main, kShowClassicMenu, 0, 0);
+    } else if (command == IDC_BUTTON_LABELS) {
+        g.menuLabels = !g.menuLabels;
+        SaveSettings();
     } else if (command == IDC_QUICK_SHARE_BUTTON) {
         g.menuQuickShare = !g.menuQuickShare;
         SaveSettings();
@@ -24574,6 +24741,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g.showPreview = ReadIniInt(L"ShowPreviewPane", 0) != 0;
     g.autoCheckUpdates = ReadIniInt(L"AutoCheckUpdates", 1) != 0;
     g.classicMenu = ReadIniInt(L"ClassicContextMenu", 0) != 0;
+    g.menuLabels = ReadIniInt(L"MenuButtonLabels", 0) != 0;
     g.menuQuickShare = ReadIniInt(L"MenuQuickShare", 1) != 0;
     g.menuNanaZip = ReadIniInt(L"MenuNanaZip", 1) != 0;
     g.showInbox = ReadIniInt(L"ShowQuickShareButton", 1) != 0;
