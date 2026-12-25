@@ -20,6 +20,9 @@
 #include <bcrypt.h>
 #include <uxtheme.h>
 #include <wincodec.h>
+#include <d2d1.h>
+#include <d2d1helper.h>
+#include <dwrite.h>
 
 #include <algorithm>
 #include <cmath>
@@ -462,6 +465,9 @@ void TogglePreview(Pane* pane);
 bool AllInBasket(const std::vector<std::wstring>& paths);
 void ToggleInBasket(const std::vector<std::wstring>& paths);
 void HideBasketPanel(bool activateMain = true);
+bool ShowViewer(Pane* pane);
+bool IsViewablePhoto(const std::wstring& path);
+bool ActivateViewer();
 void ShowSortMenu(HWND button);
 void ShowViewMenu(HWND button);
 void ShowSavedFoldersMenu(HWND button, bool pairs);
@@ -7709,6 +7715,7 @@ enum : UINT {
     IDC_FIND_SIMILAR,
     IDC_ROTATE_ROW,
     IDC_BUTTON_LABELS,
+    IDC_VIEW_PHOTO = 0x70F0,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -9477,6 +9484,12 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
 
     // What can be done with pictures, videos and documents.
     AddCompactSeparator(menu);
+    if (!filePaths.empty() && filePaths.size() == count &&
+        std::all_of(filePaths.begin(), filePaths.end(), IsViewablePhoto)) {
+        AddCompactCommand(menu, IDC_VIEW_PHOTO,
+                          count == 1 ? L"View photo" : L"View photos",
+                          kGlyphPicture, L"Space");
+    }
     const ClassicEntry* rotateLeft = nullptr;
     const ClassicEntry* rotateRight = nullptr;
     for (const ClassicEntry* entry : mainVerbs) {
@@ -9619,6 +9632,8 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         }
     } else if (command == IDC_OPEN_OTHER_PANE && firstPidl) {
         Navigate(g.panes[1 - pane->index], firstPidl.Get());
+    } else if (command == IDC_VIEW_PHOTO) {
+        ShowViewer(pane);
     } else if (command == IDC_COPY_PATH) {
         CopyItemPaths(items.Get());
     } else if (command == IDC_BASKET) {
@@ -26593,6 +26608,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             break;
 
         case WM_ACTIVATE:
+            // The photo viewer covers this window, so keys go to it.
+            if (LOWORD(wParam) != WA_INACTIVE && ActivateViewer()) {
+                return 0;
+            }
             // Put the keyboard focus back where it was when the window is
             // activated again.
             if (LOWORD(wParam) == WA_INACTIVE) {
@@ -26696,8 +26715,2736 @@ Pane* PaneFromWindow(HWND hWnd) {
     return nullptr;
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Photo viewer (Space)
+//
+// Shows the photos in a pane one at a time, over the whole screen. It's drawn
+// with Direct2D, so that zooming and dragging stay smooth. Photos are read in
+// the background: first at the size they're shown at, which is quick, then in
+// full for zooming in. The ones next to it are read ahead.
+
+constexpr UINT kViewerFit = WM_APP + 62;      // LPARAM: ViewerLoaded*
+constexpr UINT kViewerFull = WM_APP + 63;     // LPARAM: ViewerLoaded*
+constexpr UINT kViewerThumb = WM_APP + 64;    // LPARAM: ViewerLoaded*
+constexpr UINT kViewerRotated = WM_APP + 65;  // LPARAM: ViewerLoaded*
+constexpr UINT kViewerActivate = WM_APP + 66;
+constexpr UINT_PTR kViewerAnimateTimer = 1;
+constexpr UINT_PTR kViewerIdleTimer = 2;
+constexpr WCHAR kGlyphZoomOut = 0xE738;
+constexpr WCHAR kGlyphZoomIn = 0xE710;
+constexpr WCHAR kGlyphChevronLeft = 0xE76B;
+constexpr ULONGLONG kViewerIdle = 2500;  // Until the buttons fade away
+constexpr double kViewerMaxPixels = 100e6;
+
+struct ViewerPixels {
+    UINT width = 0;
+    UINT height = 0;
+    std::vector<BYTE> data;  // BGRX, nothing is see-through
+
+    explicit operator bool() const { return !data.empty(); }
+};
+
+struct ViewerLoaded {
+    std::wstring path;
+    int version = 0;
+    bool ok = false;
+    int width = 0;  // Of the whole photo, the right way up
+    int height = 0;
+    ViewerPixels fit;
+    ViewerPixels back;
+    std::vector<ViewerPixels> full;  // Each one half the size of the last
+    std::wstring details;
+};
+
+struct ViewerPicture {
+    ViewerPixels pixels;
+    ComPtr<ID2D1Bitmap> bitmap;  // Made when it's first drawn
+};
+
+struct ViewerPhoto {
+    bool failed = false;
+    bool stale = false;  // The file has changed; to be read again
+    int width = 0;
+    int height = 0;
+    ViewerPicture fit;
+    ViewerPicture back;
+    std::vector<std::unique_ptr<ViewerPicture>> full;
+    bool hasFull = false;
+    std::wstring details;
+};
+
+struct ViewerThumb {
+    ViewerPicture picture;
+    bool failed = false;
+};
+
+// Work for a background thread. The window replaces what's waiting whenever
+// something else becomes more urgent.
+struct ViewerJobs {
+    struct Job {
+        std::wstring key;
+        std::function<void()> run;
+    };
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Job> waiting;
+    std::wstring running;
+    bool stop = false;
+};
+
+struct ViewerTurn {
+    int wanted = 0;  // Quarter turns to the right that aren't saved yet
+    bool saving = false;
+};
+
+struct ViewerDone {
+    enum Kind { Deleted, Rotated, Copied } kind = Deleted;
+    std::wstring path;
+    int value = 0;  // Where it was in the list, or the way it was turned
+};
+
+enum ViewerButton : int {
+    VB_NONE,
+    VB_ROTATE_LEFT,
+    VB_ROTATE_RIGHT,
+    VB_ZOOM_OUT,
+    VB_FIT,
+    VB_ACTUAL,
+    VB_ZOOM_IN,
+    VB_BASKET,
+    VB_COPY,
+    VB_DELETE,
+    VB_CLOSE,
+    VB_PREVIOUS,
+    VB_NEXT,
+    VB_STRIP_LEFT,
+    VB_STRIP_RIGHT,
+    VB_THUMB,  // + index
+};
+
+struct Viewer {
+    HWND window = nullptr;
+    Pane* pane = nullptr;
+    bool busy = false;  // Asking something, copying or deleting
+
+    std::vector<std::wstring> paths;
+    int current = 0;
+    std::map<std::wstring, std::unique_ptr<ViewerPhoto>> photos;
+    std::map<std::wstring, std::unique_ptr<ViewerThumb>> thumbs;
+    std::map<std::wstring, int> versions;
+    std::map<std::wstring, ViewerTurn> turns;
+    std::vector<ViewerDone> done;  // For Ctrl+Z
+    std::wstring returning;        // Undo is bringing this one back
+    int returningIndex = 0;
+    ULONGLONG returningUntil = 0;
+    std::shared_ptr<ViewerJobs> photoJobs;
+    std::shared_ptr<ViewerJobs> thumbJobs;
+
+    std::wstring copyName;  // The other pane's folder
+    std::wstring copyPath;
+
+    int width = 0;
+    int height = 0;
+    // Zoom: how large a pixel of the photo is, and where its middle is
+    bool fitted = true;
+    double scale = 1;
+    double x = 0;
+    double y = 0;
+    bool dragging = false;
+    POINT dragFrom = {};
+
+    int hot = VB_NONE;
+    ULONGLONG hotSince = 0;
+    int pressed = VB_NONE;
+    POINT mouse = {-1, -1};
+    ULONGLONG lastMoved = 0;
+    float shown = 1;  // The buttons and the strip, from 0 to 1
+    double strip = 0;
+    double stripTarget = 0;
+    std::wstring message;
+    ULONGLONG messageUntil = 0;
+    std::wstring backFrom;  // Whose background is fading out
+    std::wstring backOf;
+    ULONGLONG backSince = 0;
+    bool animating = false;
+
+    std::vector<std::pair<int, RECT>> hits;
+    RECT photoArea = {};
+
+    ComPtr<ID2D1Factory> factory;
+    ComPtr<IDWriteFactory> write;
+    ComPtr<ID2D1HwndRenderTarget> target;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> text;
+    ComPtr<IDWriteTextFormat> bold;
+    ComPtr<IDWriteTextFormat> title;
+    ComPtr<IDWriteTextFormat> smallText;
+    ComPtr<IDWriteTextFormat> smallBold;
+    ComPtr<IDWriteTextFormat> icons;
+    ComPtr<IDWriteTextFormat> smallIcons;
+};
+std::unique_ptr<Viewer> g_viewer;
+
+bool IsViewablePhoto(const std::wstring& path) {
+    return photodates::KindOf(LowerText(PathFindExtensionW(path.c_str()))) ==
+           photodates::Kind::Picture;
+}
+
+// Files that are only online would have to be downloaded to be read.
+bool IsOnlineOnly(const std::wstring& path) {
+    constexpr DWORD kRecallOnOpen = 0x00040000;
+    constexpr DWORD kRecallOnDataAccess = 0x00400000;
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & (FILE_ATTRIBUTE_OFFLINE | kRecallOnOpen |
+                          kRecallOnDataAccess));
+}
+
+// The photo's own color profile, if it isn't the usual sRGB. Phones save
+// photos with more colors than that, which look dull without it.
+bool ReadColorProfile(IWICImagingFactory* factory,
+                      IWICBitmapFrameDecode* frame,
+                      ComPtr<IWICColorContext>& result) {
+    UINT count = 0;
+    if (FAILED(frame->GetColorContexts(0, nullptr, &count)) || count == 0 ||
+        count > 8) {
+        return false;
+    }
+    std::vector<ComPtr<IWICColorContext>> contexts(count);
+    std::vector<IWICColorContext*> raw;
+    for (auto& context : contexts) {
+        if (FAILED(factory->CreateColorContext(context.Put()))) {
+            return false;
+        }
+        raw.push_back(context.Get());
+    }
+    if (FAILED(frame->GetColorContexts(count, raw.data(), &count))) {
+        return false;
+    }
+    for (UINT i = 0; i < count && i < contexts.size(); i++) {
+        WICColorContextType type = WICColorContextUninitialized;
+        UINT size = 0;
+        if (FAILED(contexts[i]->GetType(&type)) ||
+            type != WICColorContextProfile ||
+            FAILED(contexts[i]->GetProfileBytes(0, nullptr, &size)) ||
+            size < 128 || size > 4 * 1024 * 1024) {
+            continue;
+        }
+        std::vector<BYTE> bytes(size);
+        if (FAILED(contexts[i]->GetProfileBytes(size, bytes.data(), &size))) {
+            continue;
+        }
+        if (memcmp(bytes.data() + 16, "RGB ", 4) != 0) {
+            return false;
+        }
+        for (const auto& name : {std::string("sRGB"),
+                                 std::string("s\0R\0G\0B", 7)}) {
+            if (std::search(bytes.begin(), bytes.end(), name.begin(),
+                            name.end()) != bytes.end()) {
+                return false;
+            }
+        }
+        result = std::move(contexts[i]);
+        return true;
+    }
+    return false;
+}
+
+// See-through parts become light gray, so that both black and white show.
+void FillSeeThrough(ViewerPixels& pixels) {
+    for (size_t i = 0; i < pixels.data.size(); i += 4) {
+        BYTE* p = &pixels.data[i];
+        if (p[3] != 255) {
+            int add = (255 - p[3]) * 0xD8 / 255;
+            for (int c = 0; c < 3; c++) {
+                p[c] = static_cast<BYTE>(std::min(255, p[c] + add));
+            }
+            p[3] = 255;
+        }
+    }
+}
+
+// Reads a photo the right way up, no larger than asked. `width` and `height`
+// get the size of the whole photo. If `details` is given it gets when the
+// photo was taken.
+bool ReadViewerPhoto(IWICImagingFactory* factory,
+                     const std::wstring& path,
+                     int maxWidth,
+                     int maxHeight,
+                     ViewerPixels& result,
+                     int& width,
+                     int& height,
+                     std::wstring* taken = nullptr) {
+    // Opened here so that others can still move or delete the file meanwhile.
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::unique_ptr<void, decltype(&CloseHandle)> closer(file, CloseHandle);
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT fileWidth = 0;
+    UINT fileHeight = 0;
+    if (FAILED(factory->CreateDecoderFromFileHandle(
+            reinterpret_cast<ULONG_PTR>(file), nullptr,
+            WICDecodeMetadataCacheOnDemand, decoder.Put())) ||
+        FAILED(decoder->GetFrame(0, frame.Put())) ||
+        FAILED(frame->GetSize(&fileWidth, &fileHeight)) || !fileWidth ||
+        !fileHeight) {
+        return false;
+    }
+    int orientation = PictureOrientation(frame.Get());
+    bool sideways = orientation >= 5 && orientation <= 8;
+    width = static_cast<int>(sideways ? fileHeight : fileWidth);
+    height = static_cast<int>(sideways ? fileWidth : fileHeight);
+    if (taken) {
+        *taken = PictureTaken(frame.Get());
+    }
+
+    double scale = std::min({1.0, static_cast<double>(maxWidth) / width,
+                             static_cast<double>(maxHeight) / height,
+                             std::sqrt(kViewerMaxPixels / fileWidth /
+                                       fileHeight)});
+    UINT newWidth = std::max(1u, static_cast<UINT>(fileWidth * scale + 0.5));
+    UINT newHeight = std::max(1u, static_cast<UINT>(fileHeight * scale + 0.5));
+
+    ComPtr<IWICBitmapSource> source;
+    frame->QueryInterface(IID_PPV_ARGS(source.Put()));
+    auto shrink = [&] {
+        if (scale >= 1) {
+            return true;
+        }
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(scaler.Put())) ||
+            FAILED(scaler->Initialize(source.Get(), newWidth, newHeight,
+                                      WICBitmapInterpolationModeFant))) {
+            return false;
+        }
+        source.Reset();
+        return SUCCEEDED(scaler->QueryInterface(IID_PPV_ARGS(source.Put())));
+    };
+    auto convert = [&](REFWICPixelFormatGUID format) {
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(factory->CreateFormatConverter(converter.Put())) ||
+            FAILED(converter->Initialize(source.Get(), format,
+                                         WICBitmapDitherTypeNone, nullptr, 0,
+                                         WICBitmapPaletteTypeCustom))) {
+            return false;
+        }
+        source.Reset();
+        return SUCCEEDED(converter->QueryInterface(IID_PPV_ARGS(source.Put())));
+    };
+    auto fixColors = [&] {
+        ComPtr<IWICColorContext> profile;
+        ComPtr<IWICColorContext> usual;
+        ComPtr<IWICColorTransform> transform;
+        WICPixelFormatGUID format = {};
+        source->GetPixelFormat(&format);
+        if (!ReadColorProfile(factory, frame.Get(), profile) ||
+            FAILED(factory->CreateColorContext(usual.Put())) ||
+            FAILED(usual->InitializeFromExifColorSpace(1)) ||
+            FAILED(factory->CreateColorTransformer(transform.Put())) ||
+            FAILED(transform->Initialize(source.Get(), profile.Get(),
+                                         usual.Get(), format))) {
+            return;
+        }
+        ComPtr<IWICBitmapSource> fixed;
+        if (SUCCEEDED(transform->QueryInterface(IID_PPV_ARGS(fixed.Put())))) {
+            source = std::move(fixed);
+        }
+    };
+    // JPEGs can be read at a smaller size, which is much faster, but only if
+    // they're made smaller first. Pictures with a palette need it after.
+    WICPixelFormatGUID format = {};
+    frame->GetPixelFormat(&format);
+    if (IsEqualGUID(format, GUID_WICPixelFormat24bppBGR)) {
+        if (!shrink()) {
+            return false;
+        }
+        fixColors();
+        if (!convert(GUID_WICPixelFormat32bppPBGRA)) {
+            return false;
+        }
+    } else {
+        if (!convert(GUID_WICPixelFormat32bppBGRA)) {
+            return false;
+        }
+        fixColors();
+        if (!convert(GUID_WICPixelFormat32bppPBGRA) || !shrink()) {
+            return false;
+        }
+    }
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(factory->CreateBitmapFromSource(
+            source.Get(), WICBitmapCacheOnLoad, bitmap.Put()))) {
+        return false;
+    }
+    TurnUpright(factory, orientation, bitmap);
+    bitmap->GetSize(&result.width, &result.height);
+    result.data.resize(static_cast<size_t>(result.width) * result.height * 4);
+    if (result.data.empty() ||
+        FAILED(bitmap->CopyPixels(nullptr, result.width * 4,
+                                  static_cast<UINT>(result.data.size()),
+                                  result.data.data()))) {
+        result = {};
+        return false;
+    }
+    FillSeeThrough(result);
+    return true;
+}
+
+// Half the size, each pixel the average of four.
+ViewerPixels HalfSize(const ViewerPixels& from) {
+    ViewerPixels to;
+    to.width = std::max(1u, from.width / 2);
+    to.height = std::max(1u, from.height / 2);
+    to.data.resize(static_cast<size_t>(to.width) * to.height * 4);
+    for (UINT y = 0; y < to.height; y++) {
+        const BYTE* a =
+            &from.data[static_cast<size_t>(std::min(y * 2, from.height - 1)) *
+                       from.width * 4];
+        const BYTE* b =
+            &from.data[static_cast<size_t>(
+                           std::min(y * 2 + 1, from.height - 1)) *
+                       from.width * 4];
+        BYTE* p = &to.data[static_cast<size_t>(y) * to.width * 4];
+        for (UINT x = 0; x < to.width; x++, p += 4) {
+            UINT left = std::min(x * 2, from.width - 1) * 4;
+            UINT right = std::min(x * 2 + 1, from.width - 1) * 4;
+            for (int c = 0; c < 3; c++) {
+                p[c] = static_cast<BYTE>(
+                    (a[left + c] + a[right + c] + b[left + c] + b[right + c] +
+                     2) / 4);
+            }
+            p[3] = 255;
+        }
+    }
+    return to;
+}
+
+// Turned a quarter to the right.
+ViewerPixels TurnedRight(const ViewerPixels& from) {
+    ViewerPixels to;
+    to.width = from.height;
+    to.height = from.width;
+    to.data.resize(from.data.size());
+    const DWORD* source = reinterpret_cast<const DWORD*>(from.data.data());
+    DWORD* target = reinterpret_cast<DWORD*>(to.data.data());
+    constexpr UINT kBlock = 32;  // Much faster than whole rows
+    for (UINT top = 0; top < from.height; top += kBlock) {
+        for (UINT left = 0; left < from.width; left += kBlock) {
+            for (UINT y = top; y < std::min(top + kBlock, from.height); y++) {
+                for (UINT x = left; x < std::min(left + kBlock, from.width);
+                     x++) {
+                    target[static_cast<size_t>(x) * to.width +
+                           (from.height - 1 - y)] =
+                        source[static_cast<size_t>(y) * from.width + x];
+                }
+            }
+        }
+    }
+    return to;
+}
+
+// A dark, very blurred version of the photo to put behind it, at half the
+// screen's size.
+ViewerPixels ViewerBackground(const ViewerPixels& photo, int width, int height) {
+    ViewerPixels result;
+    if (!photo || width < 2 || height < 2) {
+        return result;
+    }
+    constexpr int kAcross = 24;
+    int down = std::clamp(kAcross * height / width, 4, 64);
+    // The part of the photo that fills the screen
+    double scale = std::max(static_cast<double>(width) / photo.width,
+                            static_cast<double>(height) / photo.height);
+    double partWidth = width / scale;
+    double partHeight = height / scale;
+    double left = (photo.width - partWidth) / 2;
+    double top = (photo.height - partHeight) / 2;
+    std::vector<float> cells(static_cast<size_t>(kAcross) * down * 3);
+    for (int row = 0; row < down; row++) {
+        for (int column = 0; column < kAcross; column++) {
+            float* cell = &cells[(static_cast<size_t>(row) * kAcross + column) * 3];
+            constexpr int kSamples = 8;
+            for (int i = 0; i < kSamples * kSamples; i++) {
+                double x = left + partWidth *
+                    (column + (i % kSamples + 0.5) / kSamples) / kAcross;
+                double y = top + partHeight *
+                    (row + (i / kSamples + 0.5) / kSamples) / down;
+                UINT px = std::min(static_cast<UINT>(std::max(0.0, x)),
+                                   photo.width - 1);
+                UINT py = std::min(static_cast<UINT>(std::max(0.0, y)),
+                                   photo.height - 1);
+                const BYTE* p =
+                    &photo.data[(static_cast<size_t>(py) * photo.width + px) * 4];
+                for (int c = 0; c < 3; c++) {
+                    cell[c] += p[c] / static_cast<float>(kSamples * kSamples);
+                }
+            }
+        }
+    }
+    // Smooth curves between the cells: each pixel mixes four across and down.
+    struct Mix {
+        int cell[4];
+        float share[4];
+    };
+    auto mixes = [](int size, int count) {
+        std::vector<Mix> list(size);
+        for (int i = 0; i < size; i++) {
+            float at = (i + 0.5f) * count / size - 0.5f;
+            int first = static_cast<int>(std::floor(at));
+            float t = at - first;
+            Mix& mix = list[i];
+            mix.share[0] = (1 - t) * (1 - t) * (1 - t) / 6;
+            mix.share[1] = (3 * t * t * t - 6 * t * t + 4) / 6;
+            mix.share[2] = (-3 * t * t * t + 3 * t * t + 3 * t + 1) / 6;
+            mix.share[3] = t * t * t / 6;
+            for (int k = 0; k < 4; k++) {
+                mix.cell[k] = std::clamp(first - 1 + k, 0, count - 1);
+            }
+        }
+        return list;
+    };
+    result.width = width / 2;
+    result.height = height / 2;
+    result.data.resize(static_cast<size_t>(result.width) * result.height * 4);
+    std::vector<Mix> across = mixes(result.width, kAcross);
+    std::vector<Mix> downwards = mixes(result.height, down);
+    std::vector<float> line(kAcross * 3);
+    unsigned random = 1;
+    for (UINT y = 0; y < result.height; y++) {
+        const Mix& mix = downwards[y];
+        for (int i = 0; i < kAcross * 3; i++) {
+            line[i] = 0;
+            for (int k = 0; k < 4; k++) {
+                line[i] += mix.share[k] *
+                           cells[static_cast<size_t>(mix.cell[k]) * kAcross * 3 + i];
+            }
+        }
+        BYTE* p = &result.data[static_cast<size_t>(y) * result.width * 4];
+        for (UINT x = 0; x < result.width; x++, p += 4) {
+            const Mix& side = across[x];
+            random = random * 1664525 + 1013904223;
+            // A little noise hides the steps between dark shades.
+            float noise = (random >> 8) / 16777216.0f;
+            for (int c = 0; c < 3; c++) {
+                float value = 0;
+                for (int k = 0; k < 4; k++) {
+                    value += side.share[k] * line[side.cell[k] * 3 + c];
+                }
+                p[c] = static_cast<BYTE>(value * 0.26f + 14 + noise);
+            }
+            p[3] = 255;
+        }
+    }
+    return result;
+}
+
+// "Dec 22, 2026, 2:38 PM" in the way this PC writes dates
+std::wstring ViewerDate(const std::wstring& taken, const FILETIME& written) {
+    SYSTEMTIME time = {};
+    int v[6] = {};
+    if (swscanf(taken.c_str(), L"%d:%d:%d %d:%d:%d", &v[0], &v[1], &v[2],
+                &v[3], &v[4], &v[5]) == 6 && v[0] > 1900) {
+        time.wYear = static_cast<WORD>(v[0]);
+        time.wMonth = static_cast<WORD>(v[1]);
+        time.wDay = static_cast<WORD>(v[2]);
+        time.wHour = static_cast<WORD>(v[3]);
+        time.wMinute = static_cast<WORD>(v[4]);
+    } else {
+        SYSTEMTIME utc = {};
+        FileTimeToSystemTime(&written, &utc);
+        SystemTimeToTzSpecificLocalTime(nullptr, &utc, &time);
+    }
+    WCHAR date[80] = L"";
+    WCHAR clock[80] = L"";
+    WCHAR locale[LOCALE_NAME_MAX_LENGTH] = L"";
+    GetUserDefaultLocaleName(locale, ARRAYSIZE(locale));
+    bool american = wcscmp(locale, L"en-US") == 0;
+    if (!GetDateFormatEx(LOCALE_NAME_USER_DEFAULT,
+                         american ? 0 : DATE_SHORTDATE, &time,
+                         american ? L"MMM d, yyyy" : nullptr, date,
+                         ARRAYSIZE(date), nullptr) ||
+        !GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &time,
+                         nullptr, clock, ARRAYSIZE(clock))) {
+        return L"";
+    }
+    return std::wstring(date) + (american ? L", " : L" ") + clock;
+}
+
+void StartViewerJobs(const std::shared_ptr<ViewerJobs>& jobs) {
+    std::thread([jobs] {
+        HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        std::unique_lock lock(jobs->mutex);
+        for (;;) {
+            jobs->changed.wait(
+                lock, [&] { return jobs->stop || !jobs->waiting.empty(); });
+            if (jobs->stop) {
+                break;
+            }
+            ViewerJobs::Job job = std::move(jobs->waiting.front());
+            jobs->waiting.pop_front();
+            jobs->running = job.key;
+            lock.unlock();
+            job.run();
+            lock.lock();
+            jobs->running.clear();
+        }
+        lock.unlock();
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+    }).detach();
+}
+
+void SetViewerJobs(ViewerJobs& jobs, std::deque<ViewerJobs::Job> list) {
+    std::lock_guard lock(jobs.mutex);
+    std::erase_if(list, [&](const ViewerJobs::Job& job) {
+        return job.key == jobs.running;
+    });
+    jobs.waiting = std::move(list);
+    jobs.changed.notify_one();
+}
+
+void SendViewerResult(HWND window,
+                      UINT message,
+                      std::unique_ptr<ViewerLoaded> result) {
+    if (PostMessageW(window, message, 0,
+                     reinterpret_cast<LPARAM>(result.get()))) {
+        result.release();
+    }
+}
+
+ComPtr<IWICImagingFactory> ViewerPictureFactory() {
+    ComPtr<IWICImagingFactory> factory;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(factory.Put()));
+    return factory;
+}
+
+// The photo at the size it's shown at, with its background and details
+void LoadViewerFit(HWND window,
+                   const std::wstring& path,
+                   int version,
+                   SIZE area,
+                   SIZE screen) {
+    auto result = std::make_unique<ViewerLoaded>();
+    result->path = path;
+    result->version = version;
+    ComPtr<IWICImagingFactory> factory = ViewerPictureFactory();
+    std::wstring taken;
+    result->ok = factory && ReadViewerPhoto(factory.Get(), path, area.cx,
+                                            area.cy, result->fit,
+                                            result->width, result->height,
+                                            &taken);
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        result->details = ViewerDate(taken, data.ftLastWriteTime);
+        if (result->ok) {
+            result->details += L"  \u00B7  " + std::to_wstring(result->width) +
+                               L" \u00D7 " + std::to_wstring(result->height);
+        }
+        result->details +=
+            L"  \u00B7  " +
+            FormatBytes((static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) |
+                        data.nFileSizeLow);
+    }
+    result->back = ViewerBackground(result->fit, screen.cx, screen.cy);
+    SendViewerResult(window, kViewerFit, std::move(result));
+}
+
+// The whole photo, for zooming in, and smaller versions of it
+void LoadViewerFull(HWND window,
+                    const std::wstring& path,
+                    int version,
+                    int maxSide,
+                    SIZE area) {
+    auto result = std::make_unique<ViewerLoaded>();
+    result->path = path;
+    result->version = version;
+    ComPtr<IWICImagingFactory> factory = ViewerPictureFactory();
+    ViewerPixels pixels;
+    result->ok = factory && ReadViewerPhoto(factory.Get(), path, maxSide,
+                                            maxSide, pixels, result->width,
+                                            result->height);
+    if (result->ok) {
+        result->full.push_back(std::move(pixels));
+        while (result->full.back().width / 2 >= static_cast<UINT>(area.cx) ||
+               result->full.back().height / 2 >= static_cast<UINT>(area.cy)) {
+            result->full.push_back(HalfSize(result->full.back()));
+        }
+    }
+    SendViewerResult(window, kViewerFull, std::move(result));
+}
+
+void LoadViewerThumb(HWND window,
+                     const std::wstring& path,
+                     int version,
+                     int side) {
+    auto result = std::make_unique<ViewerLoaded>();
+    result->path = path;
+    result->version = version;
+    // The one Windows already has is quickest.
+    ComPtr<IShellItemImageFactory> images;
+    HBITMAP bitmap = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+                                              IID_PPV_ARGS(images.Put()))) &&
+        SUCCEEDED(images->GetImage({side, side},
+                                   SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT,
+                                   &bitmap)) &&
+        bitmap) {
+        BITMAP info = {};
+        GetObjectW(bitmap, sizeof(info), &info);
+        BITMAPINFO header = {};
+        header.bmiHeader.biSize = sizeof(header.bmiHeader);
+        header.bmiHeader.biWidth = info.bmWidth;
+        header.bmiHeader.biHeight = -info.bmHeight;
+        header.bmiHeader.biPlanes = 1;
+        header.bmiHeader.biBitCount = 32;
+        result->fit.width = info.bmWidth;
+        result->fit.height = info.bmHeight;
+        result->fit.data.resize(static_cast<size_t>(info.bmWidth) *
+                                info.bmHeight * 4);
+        HDC dc = GetDC(nullptr);
+        result->ok = GetDIBits(dc, bitmap, 0, info.bmHeight,
+                               result->fit.data.data(), &header,
+                               DIB_RGB_COLORS) != 0;
+        ReleaseDC(nullptr, dc);
+        DeleteObject(bitmap);
+        bool hasAlpha = false;
+        for (size_t i = 3; i < result->fit.data.size(); i += 4) {
+            hasAlpha = hasAlpha || result->fit.data[i] != 0;
+        }
+        if (hasAlpha) {
+            FillSeeThrough(result->fit);
+        } else {  // It just isn't filled in
+            for (size_t i = 3; i < result->fit.data.size(); i += 4) {
+                result->fit.data[i] = 255;
+            }
+        }
+    }
+    if (!result->ok && !IsOnlineOnly(path)) {
+        ComPtr<IWICImagingFactory> factory = ViewerPictureFactory();
+        result->ok = factory && ReadViewerPhoto(factory.Get(), path, side, side,
+                                                result->fit, result->width,
+                                                result->height);
+    }
+    SendViewerResult(window, kViewerThumb, std::move(result));
+}
+
+// Has Windows turn a photo and save it, as its own Rotate commands do. That
+// can carry on for a moment after the call. Runs in the background.
+bool RotatePhotoFile(const std::wstring& path, bool right) {
+    // The part of Windows that rotates photos; asking for the whole menu
+    // would start other apps' extensions too.
+    static const CLSID kRotator = {
+        0xffe2a43c, 0x56b9, 0x4bf5,
+        {0x9a, 0x79, 0xcc, 0x6d, 0x42, 0x85, 0x60, 0x8a}};
+    WIN32_FILE_ATTRIBUTE_DATA before = {};
+    ComPtr<IShellItem> item;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &before) ||
+        (before.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ||
+        FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+                                           IID_PPV_ARGS(item.Put())))) {
+        return false;
+    }
+    std::wstring wanted = right ? L"rotate90" : L"rotate270";
+    auto run = [&](IContextMenu* contextMenu) {
+        HMENU menu = CreatePopupMenu();
+        bool ran = false;
+        if (SUCCEEDED(contextMenu->QueryContextMenu(menu, 0, 1, 0x7FFF,
+                                                    CMF_NORMAL))) {
+            for (int i = 0; i < GetMenuItemCount(menu) && !ran; i++) {
+                UINT id = GetMenuItemID(menu, i);
+                WCHAR verb[64] = L"";
+                if (id == 0 || id > 0x7FFF ||
+                    FAILED(contextMenu->GetCommandString(
+                        id - 1, GCS_VERBW, nullptr,
+                        reinterpret_cast<LPSTR>(verb), ARRAYSIZE(verb))) ||
+                    wanted != verb ||
+                    (GetMenuState(menu, i, MF_BYPOSITION) &
+                     (MF_GRAYED | MF_DISABLED))) {
+                    continue;
+                }
+                CMINVOKECOMMANDINFO info = {sizeof(info)};
+                info.fMask = CMIC_MASK_FLAG_NO_UI | CMIC_MASK_NOASYNC;
+                info.lpVerb = MAKEINTRESOURCEA(id - 1);
+                info.nShow = SW_SHOWNORMAL;
+                ran = SUCCEEDED(contextMenu->InvokeCommand(&info));
+            }
+        }
+        DestroyMenu(menu);
+        return ran;
+    };
+    bool ran = false;
+    {
+        ComPtr<IContextMenu> contextMenu;
+        ComPtr<IShellExtInit> setup;
+        ComPtr<IDataObject> data;
+        if (SUCCEEDED(item->BindToHandler(nullptr, BHID_DataObject,
+                                          IID_PPV_ARGS(data.Put()))) &&
+            SUCCEEDED(CoCreateInstance(kRotator, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(setup.Put()))) &&
+            SUCCEEDED(setup->Initialize(nullptr, data.Get(), nullptr)) &&
+            SUCCEEDED(setup->QueryInterface(IID_PPV_ARGS(contextMenu.Put())))) {
+            ran = run(contextMenu.Get());
+        }
+    }
+    if (!ran) {
+        ComPtr<IContextMenu> contextMenu;
+        ran = SUCCEEDED(item->BindToHandler(nullptr, BHID_SFUIObject,
+                                            IID_PPV_ARGS(contextMenu.Put()))) &&
+              run(contextMenu.Get());
+    }
+    if (!ran) {
+        return false;
+    }
+    // It's done once the file has changed and isn't being written anymore.
+    for (int i = 0; i < 500; i++) {
+        WIN32_FILE_ATTRIBUTE_DATA now = {};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &now) &&
+            (CompareFileTime(&now.ftLastWriteTime, &before.ftLastWriteTime) ||
+             now.nFileSizeLow != before.nFileSizeLow ||
+             now.nFileSizeHigh != before.nFileSizeHigh)) {
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, 0, nullptr);
+            if (file != INVALID_HANDLE_VALUE) {
+                CloseHandle(file);
+                return true;
+            }
+        }
+        // The rotator may need this thread's messages.
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            DispatchMessageW(&msg);
+        }
+        Sleep(20);
+    }
+    return false;
+}
+
+const std::wstring& ViewerPath() {
+    static const std::wstring none;
+    return g_viewer->paths.empty() ? none : g_viewer->paths[g_viewer->current];
+}
+
+ViewerPhoto* FindViewerPhoto(const std::wstring& path) {
+    auto found = g_viewer->photos.find(path);
+    return found == g_viewer->photos.end() ? nullptr : found->second.get();
+}
+
+void RedrawViewer() {
+    InvalidateRect(g_viewer->window, nullptr, FALSE);
+}
+
+void AnimateViewer() {
+    if (!g_viewer->animating) {
+        g_viewer->animating = true;
+        SetTimer(g_viewer->window, kViewerAnimateTimer, 10, nullptr);
+    }
+    RedrawViewer();
+}
+
+void SayInViewer(const std::wstring& message) {
+    g_viewer->message = message;
+    g_viewer->messageUntil = GetTickCount64() + 2200;
+    RedrawViewer();
+}
+
+// How large the photo is when all of it shows. Small ones stay their size.
+double ViewerFitScale(const ViewerPhoto& photo) {
+    const RECT& area = g_viewer->photoArea;
+    if (!photo.width || !photo.height) {
+        return 1;
+    }
+    return std::min({1.0,
+                     static_cast<double>(area.right - area.left) / photo.width,
+                     static_cast<double>(area.bottom - area.top) /
+                         photo.height});
+}
+
+// Where the strip has to be for the current photo to be in the middle.
+int ViewerThumbStep() {
+    return S(104) + S(8);
+}
+
+int ViewerStripWidth() {
+    return g_viewer->width - 2 * S(86);
+}
+
+double ViewerStripMost() {
+    return std::max(0, static_cast<int>(g_viewer->paths.size()) *
+                               ViewerThumbStep() - S(8) + S(12) -
+                           ViewerStripWidth());
+}
+
+void CenterViewerStrip(bool now) {
+    Viewer& v = *g_viewer;
+    v.stripTarget = std::clamp(
+        v.current * ViewerThumbStep() + S(52) - ViewerStripWidth() / 2.0, 0.0,
+        ViewerStripMost());
+    if (now) {
+        v.strip = v.stripTarget;
+    } else {
+        AnimateViewer();
+    }
+}
+
+void LayoutViewer() {
+    Viewer& v = *g_viewer;
+    RECT rc;
+    GetClientRect(v.window, &rc);
+    v.width = std::max(1L, rc.right);
+    v.height = std::max(1L, rc.bottom);
+    int side = std::min(S(100), v.width / 8);
+    v.photoArea = {side, S(66), v.width - side,
+                   std::max(S(66) + S(60), v.height - S(227))};
+    if (v.target) {
+        v.target->Resize(D2D1::SizeU(v.width, v.height));
+    }
+}
+
+// Keeps a zoomed photo from being dragged off the screen.
+void ClampViewerPhoto() {
+    Viewer& v = *g_viewer;
+    ViewerPhoto* photo = FindViewerPhoto(ViewerPath());
+    if (!photo || !photo->width) {
+        return;
+    }
+    const RECT& area = v.photoArea;
+    double fit = ViewerFitScale(*photo);
+    double middleX = (area.left + area.right) / 2.0;
+    double middleY = (area.top + area.bottom) / 2.0;
+    if (v.fitted || v.scale <= fit * 1.0001) {
+        v.fitted = true;
+        v.scale = fit;
+        v.x = middleX;
+        v.y = middleY;
+        return;
+    }
+    double width = photo->width * v.scale;
+    double height = photo->height * v.scale;
+    v.x = width <= v.width
+              ? middleX
+              : std::clamp(v.x, v.width - width / 2, width / 2);
+    v.y = height <= area.bottom - area.top
+              ? middleY
+              : std::clamp(v.y, area.bottom - height / 2,
+                           area.top + height / 2);
+}
+
+// Asks for what's needed next, the most urgent first.
+void RequestViewerPhotos() {
+    Viewer& v = *g_viewer;
+    if (v.paths.empty()) {
+        return;
+    }
+    int count = static_cast<int>(v.paths.size());
+    SIZE area = {v.photoArea.right - v.photoArea.left,
+                 v.photoArea.bottom - v.photoArea.top};
+    SIZE screen = {v.width, v.height};
+    int maxSide = 8192;
+    if (v.target) {
+        maxSide = static_cast<int>(
+            std::min(16384u, v.target->GetMaximumBitmapSize()));
+    }
+    HWND window = v.window;
+    std::deque<ViewerJobs::Job> jobs;
+    std::set<std::wstring> keep;
+    for (int offset : {0, 1, -1, 2}) {
+        int index = v.current + offset;
+        if (index < 0 || index >= count) {
+            continue;
+        }
+        const std::wstring& path = v.paths[index];
+        keep.insert(path);
+        if (v.turns.count(path) || (offset != 0 && IsOnlineOnly(path))) {
+            continue;
+        }
+        int version = v.versions[path];
+        ViewerPhoto* photo = FindViewerPhoto(path);
+        std::wstring key = std::to_wstring(version) + path;
+        if (!photo || photo->stale) {
+            jobs.push_back({L"fit" + key, [=] {
+                LoadViewerFit(window, path, version, area, screen);
+            }});
+        }
+        bool needsFull =
+            !photo || photo->stale ||
+            (!photo->failed && !photo->hasFull &&
+             (static_cast<int>(photo->fit.pixels.width) < photo->width));
+        if (offset == 0 && needsFull) {
+            jobs.push_back({L"full" + key, [=] {
+                LoadViewerFull(window, path, version, maxSide, area);
+            }});
+        }
+    }
+    std::erase_if(v.photos, [&](const auto& entry) {
+        return !keep.count(entry.first) && entry.first != v.backFrom;
+    });
+    for (auto& entry : v.photos) {
+        if (entry.first != ViewerPath() && !v.turns.count(entry.first)) {
+            // The whole photo is only kept for the one that's shown.
+            if (entry.second->fit.pixels) {
+                entry.second->full.clear();
+                entry.second->hasFull = false;
+            }
+        }
+    }
+    SetViewerJobs(*v.photoJobs, std::move(jobs));
+
+    // The strip, from the middle of what shows outwards
+    std::deque<ViewerJobs::Job> thumbs;
+    int step = ViewerThumbStep();
+    int middle = static_cast<int>((v.stripTarget + ViewerStripWidth() / 2.0) /
+                                  step);
+    int reach = ViewerStripWidth() / step / 2 + 4;
+    int size = S(200);
+    for (int i = 0; i <= reach * 2; i++) {
+        int index = middle + (i % 2 ? (i + 1) / 2 : -i / 2);
+        if (index < 0 || index >= count) {
+            continue;
+        }
+        const std::wstring& path = v.paths[index];
+        if (v.thumbs.count(path)) {
+            continue;
+        }
+        int version = v.versions[path];
+        thumbs.push_back({std::to_wstring(version) + path, [=] {
+            LoadViewerThumb(window, path, version, size);
+        }});
+    }
+    if (v.thumbs.size() > 300) {
+        std::set<std::wstring> nearby;
+        for (int i = std::max(0, middle - 60); i < std::min(count, middle + 60);
+             i++) {
+            nearby.insert(v.paths[i]);
+        }
+        std::erase_if(v.thumbs, [&](const auto& entry) {
+            return !nearby.count(entry.first);
+        });
+    }
+    SetViewerJobs(*v.thumbJobs, std::move(thumbs));
+}
+
+void ShowViewerPhoto(int index) {
+    Viewer& v = *g_viewer;
+    index = std::clamp(index, 0, static_cast<int>(v.paths.size()) - 1);
+    // Where it's zoomed to, so that the same spot shows in the next photo
+    ViewerPhoto* last = FindViewerPhoto(ViewerPath());
+    double spotX = 0.5;
+    double spotY = 0.5;
+    if (!v.fitted && last && last->width) {
+        spotX = 0.5 + (v.width / 2.0 - v.x) / (last->width * v.scale);
+        spotY = 0.5 + (v.height / 2.0 - v.y) / (last->height * v.scale);
+    }
+    v.current = index;
+    v.dragging = false;
+    ViewerPhoto* photo = FindViewerPhoto(ViewerPath());
+    if (!v.fitted) {
+        // One that isn't read yet is likely the same size.
+        int width = photo && photo->width ? photo->width
+                                          : last ? last->width : 0;
+        int height = photo && photo->height ? photo->height
+                                            : last ? last->height : 0;
+        v.x = v.width / 2.0 + (0.5 - spotX) * width * v.scale;
+        v.y = v.height / 2.0 + (0.5 - spotY) * height * v.scale;
+    }
+    ClampViewerPhoto();
+    CenterViewerStrip(false);
+    RequestViewerPhotos();
+    AnimateViewer();
+}
+
+void StepViewer(int by) {
+    Viewer& v = *g_viewer;
+    int index = std::clamp(v.current + by, 0,
+                           static_cast<int>(v.paths.size()) - 1);
+    if (index != v.current) {
+        ShowViewerPhoto(index);
+    } else if (abs(by) == 1) {
+        SayInViewer(by > 0 ? L"That's the last photo"
+                           : L"That's the first photo");
+    }
+}
+
+void ZoomViewer(double scale, POINT at) {
+    Viewer& v = *g_viewer;
+    ViewerPhoto* photo = FindViewerPhoto(ViewerPath());
+    if (!photo || !photo->width) {
+        return;
+    }
+    double fit = ViewerFitScale(*photo);
+    double most = std::max(8.0, fit);
+    scale = std::clamp(scale, fit, most);
+    if (scale < fit * 1.02) {
+        v.fitted = true;
+    } else {
+        v.fitted = false;
+        v.x = at.x + (v.x - at.x) * scale / v.scale;
+        v.y = at.y + (v.y - at.y) * scale / v.scale;
+        v.scale = scale;
+    }
+    ClampViewerPhoto();
+    SayInViewer(std::to_wstring(std::lround(v.scale * 100)) + L"%");
+}
+
+POINT ViewerMiddle() {
+    const RECT& area = g_viewer->photoArea;
+    return {(area.left + area.right) / 2, (area.top + area.bottom) / 2};
+}
+
+void ToggleActualSize(POINT at) {
+    Viewer& v = *g_viewer;
+    ViewerPhoto* photo = FindViewerPhoto(ViewerPath());
+    if (!photo || !photo->width) {
+        return;
+    }
+    double fit = ViewerFitScale(*photo);
+    if (v.fitted && fit >= 1) {
+        SayInViewer(L"100%");  // It already is
+    } else {
+        ZoomViewer(v.fitted ? 1 : fit, at);
+    }
+}
+
+// While Windows or DualPane asks something, the viewer waits behind it.
+struct ViewerBusy {
+    ViewerBusy() {
+        g_viewer->busy = true;
+        EnableWindow(g_viewer->window, FALSE);
+    }
+    ~ViewerBusy() {
+        g_viewer->busy = false;
+        EnableWindow(g_viewer->window, TRUE);
+        SetForegroundWindow(g_viewer->window);
+        SetFocus(g_viewer->window);
+        g_viewer->lastMoved = GetTickCount64();
+        RedrawViewer();
+    }
+};
+
+void ForgetViewerPhoto(const std::wstring& path) {
+    g_viewer->photos.erase(path);
+    g_viewer->thumbs.erase(path);
+    g_viewer->versions[path]++;
+}
+
+void SaveViewerTurn(const std::wstring& path) {
+    ViewerTurn& turn = g_viewer->turns[path];
+    turn.wanted = ((turn.wanted % 4) + 4) % 4;
+    if (turn.wanted == 0) {
+        g_viewer->turns.erase(path);
+        return;
+    }
+    turn.saving = true;
+    bool right = turn.wanted != 3;
+    turn.wanted += right ? -1 : 1;
+    if (g_viewer->pane) {
+        WatchPreviewFile(g_viewer->pane, path);
+    }
+    // A thread of its own, to finish even if the viewer is closed.
+    std::thread([path, right, window = g_viewer->window] {
+        HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        auto result = std::make_unique<ViewerLoaded>();
+        result->path = path;
+        result->ok = RotatePhotoFile(path, right);
+        SendViewerResult(window, kViewerRotated, std::move(result));
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+    }).detach();
+}
+
+void TurnPicture(ViewerPicture& picture, bool right) {
+    if (!picture.pixels) {
+        return;
+    }
+    for (int i = 0; i < (right ? 1 : 3); i++) {
+        picture.pixels = TurnedRight(picture.pixels);
+    }
+    picture.bitmap.Reset();
+}
+
+// Turns it on the screen right away; saving it takes a moment longer.
+void TurnViewerPhoto(bool right, bool undo = false) {
+    Viewer& v = *g_viewer;
+    std::wstring path = ViewerPath();
+    ViewerPhoto* photo = FindViewerPhoto(path);
+    if (!photo || photo->failed || !photo->fit.pixels) {
+        return;
+    }
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_READONLY)) {
+        SayInViewer(L"This photo is read-only, so it can't be rotated");
+        return;
+    }
+    TurnPicture(photo->fit, right);
+    photo->back.pixels =
+        ViewerBackground(photo->fit.pixels, v.width, v.height);
+    photo->back.bitmap.Reset();
+    for (auto& level : photo->full) {
+        TurnPicture(*level, right);
+    }
+    std::swap(photo->width, photo->height);
+    auto thumb = v.thumbs.find(path);
+    if (thumb != v.thumbs.end()) {
+        TurnPicture(thumb->second->picture, right);
+    }
+    v.versions[path]++;  // What's being read now is out of date
+    v.fitted = true;
+    ClampViewerPhoto();
+    if (!undo) {
+        v.done.push_back({ViewerDone::Rotated, path, right ? 1 : -1});
+    }
+    ViewerTurn& turn = v.turns[path];
+    turn.wanted += right ? 1 : -1;
+    if (!turn.saving) {
+        SaveViewerTurn(path);
+    }
+    RedrawViewer();
+}
+
+void OnViewerRotated(const ViewerLoaded& result) {
+    Viewer& v = *g_viewer;
+    auto turn = v.turns.find(result.path);
+    if (turn == v.turns.end()) {
+        return;
+    }
+    turn->second.saving = false;
+    if (!result.ok) {
+        v.turns.erase(turn);
+        std::erase_if(v.done, [&](const ViewerDone& done) {
+            return done.kind == ViewerDone::Rotated && done.path == result.path;
+        });
+        ForgetViewerPhoto(result.path);
+        SayInViewer(L"This photo couldn't be rotated");
+        RequestViewerPhotos();
+        return;
+    }
+    SaveViewerTurn(result.path);  // The next turn, if there is one
+    if (!v.turns.count(result.path)) {
+        if (ViewerPhoto* photo = FindViewerPhoto(result.path)) {
+            photo->stale = true;
+        }
+        v.versions[result.path]++;
+        RequestViewerPhotos();
+    }
+}
+
+void CloseViewer() {
+    if (g_viewer && !g_viewer->busy) {
+        DestroyWindow(g_viewer->window);
+    }
+}
+
+void DeleteViewerPhoto() {
+    Viewer& v = *g_viewer;
+    std::wstring path = ViewerPath();
+    if (v.turns.count(path)) {
+        SayInViewer(L"Still saving this photo. Try again in a moment");
+        return;
+    }
+    {
+        ViewerBusy busy;
+        ComPtr<IFileOperation> operation;
+        ComPtr<IShellItem> item;
+        if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
+                                    IID_PPV_ARGS(operation.Put()))) ||
+            FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+                                               IID_PPV_ARGS(item.Put())))) {
+            MessageBeep(MB_ICONWARNING);
+            return;
+        }
+        // No question for the Recycle Bin, but one where there is none.
+        constexpr DWORD kFofxRecycleOnDelete = 0x00080000;
+        operation->SetOwnerWindow(v.window);
+        operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION |
+                                     FOF_WANTNUKEWARNING |
+                                     kFofxAddUndoRecord | kFofxRecycleOnDelete);
+        operation->DeleteItem(item.Get(), nullptr);
+        operation->PerformOperations();
+    }
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    v.done.push_back({ViewerDone::Deleted, path, v.current});
+    ForgetViewerPhoto(path);
+    v.paths.erase(v.paths.begin() + v.current);
+    if (v.paths.empty()) {
+        CloseViewer();
+        return;
+    }
+    ShowViewerPhoto(v.current);
+    SayInViewer(L"Deleted. Ctrl+Z brings it back");
+}
+
+void CopyViewerPhoto() {
+    Viewer& v = *g_viewer;
+    if (v.copyPath.empty()) {
+        SayInViewer(L"The other pane has to show a folder to copy to");
+        return;
+    }
+    std::wstring path = ViewerPath();
+    if (v.turns.count(path)) {
+        SayInViewer(L"Still saving this photo. Try again in a moment");
+        return;
+    }
+    Pidl source;
+    Pidl folder;
+    SHParseDisplayName(ParentPath(path).c_str(), nullptr, source.Put(), 0,
+                       nullptr);
+    SHParseDisplayName(v.copyPath.c_str(), nullptr, folder.Put(), 0, nullptr);
+    std::vector<std::wstring> names;
+    {
+        ViewerBusy busy;
+        TransferItems(ItemsFromPaths({path}).Get(), folder.Get(),
+                      PidlName(source.Get(), SIGDN_NORMALDISPLAY), false,
+                      &names);
+    }
+    if (names.empty()) {
+        return;
+    }
+    std::wstring copy = v.copyPath +
+                        (v.copyPath.back() == L'\\' ? L"" : L"\\") + names[0];
+    if (GetFileAttributesW(copy.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        v.done.push_back({ViewerDone::Copied, copy, 0});
+        SayInViewer(L"Copied to " + v.copyName);
+    }
+}
+
+void ToggleViewerBasket() {
+    ViewerBusy busy;  // It says so if the basket is full
+    bool had = FindInBasket(ViewerPath()) >= 0;
+    ToggleInBasket({ViewerPath()});
+    if ((FindInBasket(ViewerPath()) >= 0) != had) {
+        SayInViewer(had ? L"Out of the basket" : L"In the basket");
+    }
+}
+
+// Undoes what was last done here. Deleting and copying are undone by Windows,
+// as with Ctrl+Z in the folder.
+void UndoInViewer() {
+    Viewer& v = *g_viewer;
+    if (v.done.empty() || !v.returning.empty()) {
+        SayInViewer(L"Nothing to undo");
+        return;
+    }
+    ViewerDone done = v.done.back();
+    if (done.kind == ViewerDone::Rotated) {
+        auto found = std::find(v.paths.begin(), v.paths.end(), done.path);
+        v.done.pop_back();
+        if (found != v.paths.end()) {
+            if (*found != ViewerPath()) {
+                ShowViewerPhoto(static_cast<int>(found - v.paths.begin()));
+            }
+            if (!FindViewerPhoto(done.path)) {
+                v.done.push_back(done);  // Not read yet
+                SayInViewer(L"Try again in a moment");
+                return;
+            }
+            TurnViewerPhoto(done.value < 0, true);
+        }
+        return;
+    }
+    v.done.pop_back();
+    ViewerBusy busy;
+    ComPtr<IShellView> view;
+    ComPtr<IContextMenu> contextMenu;
+    if (!v.pane->browser ||
+        FAILED(v.pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
+        FAILED(view->GetItemObject(SVGIO_BACKGROUND,
+                                   IID_PPV_ARGS(contextMenu.Put()))) ||
+        !contextMenu) {
+        return;
+    }
+    IUnknown_SetSite(contextMenu.Get(), view.Get());
+    HMENU classic = CreatePopupMenu();
+    if (SUCCEEDED(contextMenu->QueryContextMenu(classic, 0, kClassicFirst,
+                                                kClassicLast, CMF_NORMAL))) {
+        for (const ClassicEntry& entry :
+             ReadClassicMenu(contextMenu.Get(), classic)) {
+            if (entry.verb != L"undo" || entry.disabled) {
+                continue;
+            }
+            CMINVOKECOMMANDINFO info = {sizeof(info)};
+            info.hwnd = v.window;
+            info.lpVerb = MAKEINTRESOURCEA(entry.id - kClassicFirst);
+            info.nShow = SW_SHOWNORMAL;
+            bool ran = SUCCEEDED(contextMenu->InvokeCommand(&info));
+            if (ran && done.kind == ViewerDone::Copied) {
+                SayInViewer(L"Undoing the copy");
+            }
+            if (ran && done.kind == ViewerDone::Deleted) {
+                v.returning = done.path;
+                v.returningIndex = done.value;
+                v.returningUntil = GetTickCount64() + 10000;
+            }
+            break;
+        }
+    }
+    IUnknown_SetSite(contextMenu.Get(), nullptr);
+    DestroyMenu(classic);
+}
+
+// Runs a few times a second.
+void LookForReturningPhoto() {
+    Viewer& v = *g_viewer;
+    if (v.returning.empty()) {
+        return;
+    }
+    if (GetFileAttributesW(v.returning.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring path = std::move(v.returning);
+        v.returning.clear();
+        ForgetViewerPhoto(path);
+        int index = std::clamp(v.returningIndex, 0,
+                               static_cast<int>(v.paths.size()));
+        v.paths.insert(v.paths.begin() + index, path);
+        if (index <= v.current) {
+            v.current++;  // Still the same photo, until the next line
+        }
+        ShowViewerPhoto(index);
+        SayInViewer(L"It's back");
+    } else if (GetTickCount64() > v.returningUntil) {
+        v.returning.clear();
+        SayInViewer(L"It couldn't be brought back. It may still be in the "
+                    L"Recycle Bin");
+    }
+}
+
+// Drawing
+
+D2D1_COLOR_F ViewerColor(UINT rgb, float opacity = 1) {
+    return D2D1::ColorF(rgb, opacity);
+}
+
+D2D1_RECT_F ViewerRect(const RECT& rc) {
+    return D2D1::RectF(static_cast<float>(rc.left), static_cast<float>(rc.top),
+                       static_cast<float>(rc.right),
+                       static_cast<float>(rc.bottom));
+}
+
+ID2D1Bitmap* ViewerBitmap(ViewerPicture& picture) {
+    if (!picture.bitmap && picture.pixels) {
+        g_viewer->target->CreateBitmap(
+            D2D1::SizeU(picture.pixels.width, picture.pixels.height),
+            picture.pixels.data.data(), picture.pixels.width * 4,
+            D2D1::BitmapProperties(D2D1::PixelFormat(
+                DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)),
+            picture.bitmap.Put());
+    }
+    return picture.bitmap.Get();
+}
+
+void FillViewerBox(const RECT& rc, int radius, D2D1_COLOR_F fill) {
+    Viewer& v = *g_viewer;
+    v.brush->SetColor(fill);
+    v.target->FillRoundedRectangle(
+        D2D1::RoundedRect(ViewerRect(rc), static_cast<float>(radius),
+                          static_cast<float>(radius)),
+        v.brush.Get());
+}
+
+void OutlineViewerBox(const RECT& rc, int radius, D2D1_COLOR_F color, float width) {
+    Viewer& v = *g_viewer;
+    v.brush->SetColor(color);
+    D2D1_RECT_F box = ViewerRect(rc);
+    box.left += width / 2;
+    box.top += width / 2;
+    box.right -= width / 2;
+    box.bottom -= width / 2;
+    v.target->DrawRoundedRectangle(
+        D2D1::RoundedRect(box, static_cast<float>(radius),
+                          static_cast<float>(radius)),
+        v.brush.Get(), width);
+}
+
+int ViewerTextWidth(const std::wstring& text, IDWriteTextFormat* format) {
+    ComPtr<IDWriteTextLayout> layout;
+    DWRITE_TEXT_METRICS metrics = {};
+    if (FAILED(g_viewer->write->CreateTextLayout(
+            text.c_str(), static_cast<UINT32>(text.size()), format, 10000, 1000,
+            layout.Put())) ||
+        FAILED(layout->GetMetrics(&metrics))) {
+        return 0;
+    }
+    return static_cast<int>(
+        std::ceil(metrics.widthIncludingTrailingWhitespace));
+}
+
+void DrawViewerText(const std::wstring& text,
+                    IDWriteTextFormat* format,
+                    const RECT& rc,
+                    D2D1_COLOR_F color,
+                    DWRITE_TEXT_ALIGNMENT alignment =
+                        DWRITE_TEXT_ALIGNMENT_LEADING) {
+    Viewer& v = *g_viewer;
+    v.brush->SetColor(color);
+    format->SetTextAlignment(alignment);
+    v.target->DrawText(text.c_str(), static_cast<UINT32>(text.size()), format,
+                       ViewerRect(rc), v.brush.Get(),
+                       D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                       DWRITE_MEASURING_MODE_NATURAL);
+}
+
+void DrawViewerIcon(WCHAR glyph, const RECT& rc, D2D1_COLOR_F color,
+                    bool mirrored = false, bool smaller = false) {
+    Viewer& v = *g_viewer;
+    if (mirrored) {
+        v.target->SetTransform(D2D1::Matrix3x2F::Scale(
+            -1, 1, D2D1::Point2F((rc.left + rc.right) / 2.0f, 0)));
+    }
+    DrawViewerText(std::wstring(1, glyph),
+                   smaller ? v.smallIcons.Get() : v.icons.Get(), rc, color,
+                   DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (mirrored) {
+        v.target->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+}
+
+bool PrepareViewerDrawing() {
+    Viewer& v = *g_viewer;
+    if (!v.factory &&
+        FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                                 __uuidof(ID2D1Factory), nullptr,
+                                 reinterpret_cast<void**>(v.factory.Put())))) {
+        return false;
+    }
+    if (!v.write &&
+        FAILED(DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(v.write.Put())))) {
+        return false;
+    }
+    if (!v.text) {
+        LOGFONTW font = {};
+        GetObjectW(g.textFont, sizeof(font), &font);
+        LOGFONTW iconFont = {};
+        GetObjectW(g.iconFont, sizeof(iconFont), &iconFont);
+        auto make = [&](PCWSTR name, DWRITE_FONT_WEIGHT weight, int size,
+                        ComPtr<IDWriteTextFormat>& format) {
+            if (FAILED(v.write->CreateTextFormat(
+                    name, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(S(size)),
+                    L"", format.Put()))) {
+                return false;
+            }
+            format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            DWRITE_TRIMMING trimming = {DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                                        0, 0};
+            ComPtr<IDWriteInlineObject> dots;
+            if (SUCCEEDED(v.write->CreateEllipsisTrimmingSign(format.Get(),
+                                                              dots.Put()))) {
+                format->SetTrimming(&trimming, dots.Get());
+            }
+            return true;
+        };
+        if (!make(font.lfFaceName, DWRITE_FONT_WEIGHT_NORMAL, 14, v.text) ||
+            !make(font.lfFaceName, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14, v.bold) ||
+            !make(font.lfFaceName, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16, v.title) ||
+            !make(font.lfFaceName, DWRITE_FONT_WEIGHT_NORMAL, 12, v.smallText) ||
+            !make(font.lfFaceName, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11,
+                  v.smallBold) ||
+            !make(iconFont.lfFaceName, DWRITE_FONT_WEIGHT_NORMAL, 16,
+                  v.icons) ||
+            !make(iconFont.lfFaceName, DWRITE_FONT_WEIGHT_NORMAL, 10,
+                  v.smallIcons)) {
+            v.text.Reset();
+            return false;
+        }
+    }
+    if (!v.target) {
+        // 96 dots per inch: everything here is in pixels.
+        if (FAILED(v.factory->CreateHwndRenderTarget(
+                D2D1::RenderTargetProperties(
+                    D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN,
+                                      D2D1_ALPHA_MODE_UNKNOWN),
+                    96, 96),
+                D2D1::HwndRenderTargetProperties(
+                    v.window, D2D1::SizeU(v.width, v.height)),
+                v.target.Put()))) {
+            return false;
+        }
+        v.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        if (FAILED(v.target->CreateSolidColorBrush(
+                D2D1::ColorF(D2D1::ColorF::White), v.brush.Put()))) {
+            v.target.Reset();
+            return false;
+        }
+    }
+    return true;
+}
+
+// The graphics card can lose everything, such as when its driver is updated.
+void ForgetViewerDrawing() {
+    Viewer& v = *g_viewer;
+    for (auto& entry : v.photos) {
+        entry.second->fit.bitmap.Reset();
+        entry.second->back.bitmap.Reset();
+        for (auto& level : entry.second->full) {
+            level->bitmap.Reset();
+        }
+    }
+    for (auto& entry : v.thumbs) {
+        entry.second->picture.bitmap.Reset();
+    }
+    v.brush.Reset();
+    v.target.Reset();
+}
+
+void DrawViewerBackground() {
+    Viewer& v = *g_viewer;
+    v.target->Clear(ViewerColor(0x14151A));
+    D2D1_RECT_F all = D2D1::RectF(0, 0, static_cast<float>(v.width),
+                                  static_cast<float>(v.height));
+    ViewerPhoto* photo = FindViewerPhoto(ViewerPath());
+    if (photo && photo->back.pixels && v.backOf != ViewerPath()) {
+        v.backFrom = v.backOf;
+        v.backOf = ViewerPath();
+        v.backSince = GetTickCount64();
+    }
+    float t = std::min(1.0f, (GetTickCount64() - v.backSince) / 180.0f);
+    ViewerPhoto* from = t < 1 ? FindViewerPhoto(v.backFrom) : nullptr;
+    ViewerPhoto* to = FindViewerPhoto(v.backOf);
+    if (from && ViewerBitmap(from->back)) {
+        v.target->DrawBitmap(ViewerBitmap(from->back), all, 1,
+                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        AnimateViewer();
+    } else {
+        t = 1;
+    }
+    if (to && ViewerBitmap(to->back)) {
+        v.target->DrawBitmap(ViewerBitmap(to->back), all, t,
+                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+}
+
+void DrawViewerPhoto() {
+    Viewer& v = *g_viewer;
+    ViewerPhoto* photo = FindViewerPhoto(ViewerPath());
+    if (!photo || photo->failed || !photo->fit.pixels) {
+        if (photo) {
+            DrawViewerIcon(kGlyphPicture,
+                           {v.photoArea.left, ViewerMiddle().y - S(40),
+                            v.photoArea.right, ViewerMiddle().y - S(8)},
+                           ViewerColor(0xFFFFFF, 0.6f));
+            DrawViewerText(L"This picture can't be shown", v.text.Get(),
+                           {v.photoArea.left, ViewerMiddle().y - S(6),
+                            v.photoArea.right, ViewerMiddle().y + S(24)},
+                           ViewerColor(0xFFFFFF, 0.8f),
+                           DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        return;
+    }
+    double width = photo->width * v.scale;
+    double height = photo->height * v.scale;
+    // The smallest version that's sharp at this size, or else the largest
+    ViewerPicture* best = &photo->fit;
+    for (auto& level : photo->full) {
+        bool enough = best->pixels.width + 1 >= width;
+        if (enough ? level->pixels.width + 1 >= width &&
+                         level->pixels.width < best->pixels.width
+                   : level->pixels.width > best->pixels.width) {
+            best = level.get();
+        }
+    }
+    double left = std::floor(v.x - width / 2 + 0.5);
+    double top = std::floor(v.y - height / 2 + 0.5);
+    if (abs(width - best->pixels.width) < 1.5) {
+        width = best->pixels.width;  // Pixel for pixel
+        height = best->pixels.height;
+    }
+    D2D1_RECT_F place = D2D1::RectF(
+        static_cast<float>(left), static_cast<float>(top),
+        static_cast<float>(left + width), static_cast<float>(top + height));
+    ID2D1Bitmap* bitmap = ViewerBitmap(*best);
+    if (!bitmap && best != &photo->fit) {
+        bitmap = ViewerBitmap(photo->fit);  // Too large for the graphics card
+    }
+    if (bitmap) {
+        // Far zoomed in, the pixels themselves show.
+        v.target->DrawBitmap(bitmap, place, 1,
+                             v.scale >= 4
+                                 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                 : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+}
+
+void AddViewerHit(int button, const RECT& rc) {
+    g_viewer->hits.emplace_back(button, rc);
+}
+
+std::wstring ViewerFolderLabel() {
+    const std::wstring& name = g_viewer->copyName;
+    return name.size() > 26 ? name.substr(0, 25) + L"\u2026" : name;
+}
+
+void DrawViewerBar() {
+    Viewer& v = *g_viewer;
+    ViewerPhoto* photo = FindViewerPhoto(ViewerPath());
+    bool inBasket = FindInBasket(ViewerPath()) >= 0;
+    bool readable = photo && !photo->failed;
+    struct Part {
+        int button;
+        WCHAR glyph;
+        std::wstring label;
+        std::wstring strong;  // Follows the label, bold
+        int width = 0;
+    };
+    std::wstring basket = inBasket ? L"In basket" : L"Basket";
+    if (!g_basket.items.empty()) {
+        basket += L" (" + std::to_wstring(g_basket.items.size()) + L")";
+    }
+    std::vector<Part> parts = {
+        {VB_ROTATE_LEFT, kGlyphTurn, L"", L""},
+        {VB_ROTATE_RIGHT, kGlyphTurn, L"", L""},
+        {VB_NONE, 0, L"", L""},
+        {VB_ZOOM_OUT, kGlyphZoomOut, L"", L""},
+        {VB_FIT, 0, L"Fit", L""},
+        {VB_ACTUAL, 0, L"1:1", L""},
+        {VB_ZOOM_IN, kGlyphZoomIn, L"", L""},
+        {VB_NONE, 0, L"", L""},
+        {VB_BASKET, kGlyphBasket, basket, L""},
+        {VB_COPY, kGlyphCopy,
+         v.copyPath.empty() ? L"Copy to other pane" : L"Copy to ",
+         v.copyPath.empty() ? L"" : ViewerFolderLabel()},
+        {VB_NONE, 0, L"", L""},
+        {VB_DELETE, kGlyphDelete, L"Delete", L""},
+    };
+    bool labels = true;
+    int total = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        labels = attempt == 0;
+        total = S(8) * 2;
+        for (Part& part : parts) {
+            if (part.button == VB_NONE) {
+                part.width = S(13);
+            } else if (part.button == VB_FIT || part.button == VB_ACTUAL) {
+                part.width = ViewerTextWidth(part.label, v.text.Get()) + S(24);
+            } else if (part.label.empty() || !labels) {
+                part.width = S(46);
+            } else {
+                part.width = S(14) + S(16) + S(9) +
+                             ViewerTextWidth(part.label, v.text.Get()) +
+                             ViewerTextWidth(part.strong, v.bold.Get()) + S(14);
+            }
+            total += part.width + S(2);
+        }
+        if (total <= v.width - S(24)) {
+            break;
+        }
+    }
+    int top = v.height - S(207);
+    RECT bar = {(v.width - total) / 2, top, (v.width + total) / 2, top + S(56)};
+    FillViewerBox(bar, S(14), ViewerColor(0x24252A, 0.86f));
+    OutlineViewerBox(bar, S(14), ViewerColor(0xFFFFFF, 0.18f),
+                     static_cast<float>(std::max(1, S(1))));
+    AddViewerHit(-1, bar);
+
+    int x = bar.left + S(9);
+    for (const Part& part : parts) {
+        RECT rc = {x, bar.top + S(8), x + part.width, bar.bottom - S(8)};
+        x += part.width + S(2);
+        if (part.button == VB_NONE) {
+            int middle = (rc.left + rc.right) / 2;
+            v.brush->SetColor(ViewerColor(0xFFFFFF, 0.18f));
+            v.target->FillRectangle(
+                ViewerRect({middle, rc.top + S(8), middle + std::max(1, S(1)),
+                            rc.bottom - S(8)}),
+                v.brush.Get());
+            continue;
+        }
+        bool enabled = part.button == VB_BASKET || part.button == VB_DELETE ||
+                       (part.button == VB_COPY ? !v.copyPath.empty() : readable);
+        bool hot = v.hot == part.button && enabled;
+        bool pressed = hot && v.pressed == part.button;
+        AddViewerHit(part.button, rc);
+        bool choice = part.button == VB_FIT || part.button == VB_ACTUAL;
+        if (choice) {
+            // The two halves of one switch
+            RECT half = {rc.left, rc.top + S(3), rc.right, rc.bottom - S(3)};
+            if (part.button == VB_FIT) {
+                RECT both = {half.left - S(3), half.top,
+                             half.right + S(2) + parts[5].width + S(3),
+                             half.bottom};
+                FillViewerBox(both, S(8), ViewerColor(0xFFFFFF, 0.08f));
+            }
+            InflateRect(&half, 0, -S(3));
+            bool on = readable &&
+                      (part.button == VB_FIT
+                           ? v.fitted
+                           : !v.fitted && abs(v.scale - 1) < 0.001);
+            if (on || hot) {
+                FillViewerBox(half, S(6),
+                              ViewerColor(0xFFFFFF, on ? 0.20f : 0.10f));
+            }
+            DrawViewerText(part.label, v.text.Get(), rc,
+                           on ? ViewerColor(0xFFFFFF)
+                              : ViewerColor(0xB9BDC4, enabled ? 1 : 0.5f),
+                           DWRITE_TEXT_ALIGNMENT_CENTER);
+            continue;
+        }
+        D2D1_COLOR_F color = ViewerColor(0xFFFFFF, enabled ? 0.95f : 0.4f);
+        if (part.button == VB_BASKET && inBasket) {
+            FillViewerBox(rc, S(8), ViewerColor(0x4CC2FF, hot ? 0.28f : 0.18f));
+            color = ViewerColor(0x6BCBFF);
+        } else if (hot) {
+            FillViewerBox(rc, S(8),
+                          ViewerColor(0xFFFFFF, pressed ? 0.08f : 0.13f));
+        }
+        RECT icon = rc;
+        if (!part.label.empty() && labels) {
+            icon.left += S(14);
+            icon.right = icon.left + S(16);
+            RECT text = {icon.right + S(9), rc.top, rc.right, rc.bottom};
+            DrawViewerText(part.label, v.text.Get(), text, color);
+            text.left += ViewerTextWidth(part.label, v.text.Get());
+            if (!part.strong.empty()) {
+                DrawViewerText(part.strong, v.bold.Get(), text, color);
+            }
+        }
+        InflateRect(&icon, S(4), 0);
+        DrawViewerIcon(part.glyph, icon, color, part.button == VB_ROTATE_LEFT);
+    }
+}
+
+void DrawViewerThumb(int index, const RECT& cell) {
+    Viewer& v = *g_viewer;
+    const std::wstring& path = v.paths[index];
+    auto found = v.thumbs.find(path);
+    bool current = index == v.current;
+    ID2D1Bitmap* bitmap =
+        found == v.thumbs.end() ? nullptr : ViewerBitmap(found->second->picture);
+    float strength = current ? 1 : v.hot == VB_THUMB + index ? 0.95f : 0.68f;
+    if (bitmap) {
+        // Fills the cell; what doesn't fit is left out.
+        const ViewerPixels& pixels = found->second->picture.pixels;
+        float width = static_cast<float>(cell.right - cell.left);
+        float height = static_cast<float>(cell.bottom - cell.top);
+        float scale = std::max(width / pixels.width, height / pixels.height);
+        ComPtr<ID2D1BitmapBrush> brush;
+        D2D1_MATRIX_3X2_F place =
+            D2D1::Matrix3x2F::Scale(scale, scale) *
+            D2D1::Matrix3x2F::Translation(
+                cell.left + (width - pixels.width * scale) / 2,
+                cell.top + (height - pixels.height * scale) / 2);
+        if (SUCCEEDED(v.target->CreateBitmapBrush(
+                bitmap,
+                D2D1::BitmapBrushProperties(
+                    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR),
+                D2D1::BrushProperties(strength, place), brush.Put()))) {
+            v.target->FillRoundedRectangle(
+                D2D1::RoundedRect(ViewerRect(cell), static_cast<float>(S(5)),
+                                  static_cast<float>(S(5))),
+                brush.Get());
+        }
+    } else {
+        FillViewerBox(cell, S(5), ViewerColor(0xFFFFFF, 0.07f));
+        if (found != v.thumbs.end()) {
+            DrawViewerIcon(kGlyphPicture, cell, ViewerColor(0xFFFFFF, 0.45f));
+        }
+    }
+    if (current) {
+        RECT frame = cell;
+        InflateRect(&frame, S(5), S(5));
+        OutlineViewerBox(frame, S(8), ViewerColor(0x4CC2FF),
+                         static_cast<float>(S(3)));
+    }
+    if (FindInBasket(path) >= 0) {
+        RECT mark = {cell.right - S(25), cell.top + S(5), cell.right - S(5),
+                     cell.top + S(25)};
+        FillViewerBox(mark, S(10), ViewerColor(0x4CC2FF));
+        DrawViewerIcon(kGlyphCheck, mark, ViewerColor(0x06263A), false, true);
+    }
+}
+
+void DrawViewerStrip() {
+    Viewer& v = *g_viewer;
+    int count = static_cast<int>(v.paths.size());
+    int step = ViewerThumbStep();
+    int top = v.height - S(130);
+    int left = S(86);
+    int width = ViewerStripWidth();
+    double most = ViewerStripMost();
+    bool before = most > 0 && v.strip > 1;
+    bool after = most > 0 && v.strip < most - 1;
+    // Few photos sit in the middle.
+    double origin = most > 0 ? left + S(6) - v.strip
+                             : (v.width - (count * step - S(8))) / 2.0;
+
+    ComPtr<ID2D1GradientStopCollection> stops;
+    ComPtr<ID2D1LinearGradientBrush> fade;
+    D2D1_GRADIENT_STOP list[4] = {
+        {0, ViewerColor(0, before ? 0.0f : 1.0f)},
+        {0.12f, ViewerColor(0, 1)},
+        {0.88f, ViewerColor(0, 1)},
+        {1, ViewerColor(0, after ? 0.0f : 1.0f)}};
+    RECT area = {left, top - S(6), left + width, top + S(76)};
+    bool layered = false;
+    if ((before || after) &&
+        SUCCEEDED(v.target->CreateGradientStopCollection(
+            list, 4, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, stops.Put())) &&
+        SUCCEEDED(v.target->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(static_cast<float>(left), 0),
+                D2D1::Point2F(static_cast<float>(left + width), 0)),
+            stops.Get(), fade.Put()))) {
+        D2D1_LAYER_PARAMETERS layer = D2D1::LayerParameters(ViewerRect(area));
+        layer.opacityBrush = fade.Get();
+        v.target->PushLayer(layer, nullptr);
+        layered = true;
+    }
+    for (int i = std::max(0, static_cast<int>((left - origin) / step) - 1);
+         i < count; i++) {
+        int x = static_cast<int>(std::lround(origin + i * step));
+        if (x > left + width) {
+            break;
+        }
+        RECT cell = {x, top, x + S(104), top + S(70)};
+        DrawViewerThumb(i, cell);
+        RECT hit;
+        if (IntersectRect(&hit, &cell, &area)) {
+            AddViewerHit(VB_THUMB + i, hit);
+        }
+    }
+    if (layered) {
+        v.target->PopLayer();
+    }
+    auto arrow = [&](int button, const RECT& rc, WCHAR glyph, int number) {
+        D2D1_COLOR_F color =
+            ViewerColor(0xFFFFFF, v.hot == button ? 1.0f : 0.78f);
+        if (v.hot == button) {
+            FillViewerBox(rc, S(8), ViewerColor(0xFFFFFF, 0.10f));
+        }
+        bool toLeft = button == VB_STRIP_LEFT;
+        RECT icon = toLeft ? RECT{rc.left + S(6), rc.top, rc.left + S(22), rc.bottom}
+                           : RECT{rc.right - S(22), rc.top, rc.right - S(6), rc.bottom};
+        RECT text = toLeft ? RECT{icon.right, rc.top, rc.right - S(4), rc.bottom}
+                           : RECT{rc.left + S(4), rc.top, icon.left, rc.bottom};
+        DrawViewerIcon(glyph, icon, color);
+        if (number > 0) {
+            DrawViewerText(std::to_wstring(number), v.text.Get(), text, color,
+                           DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        AddViewerHit(button, rc);
+    };
+    if (before) {
+        arrow(VB_STRIP_LEFT, {S(16), top + S(13), S(78), top + S(57)},
+              kGlyphChevronLeft, v.current);
+    }
+    if (after) {
+        arrow(VB_STRIP_RIGHT,
+              {v.width - S(78), top + S(13), v.width - S(16), top + S(57)},
+              kGlyphChevronRight, count - 1 - v.current);
+    }
+}
+
+void DrawViewerHints() {
+    Viewer& v = *g_viewer;
+    struct Hint {
+        std::vector<std::wstring> keys;
+        PCWSTR text;
+        int rank;  // The highest go first when there's no room
+    };
+    std::vector<Hint> hints = {
+        {{L"\u2190", L"\u2192"}, L"Next photo", 1},
+        {{L"R"}, L"Rotate right", 4},
+        {{L"Shift+R"}, L"Rotate left", 6},
+        {{L"1"}, L"Actual size", 5},
+        {{L"B"}, L"Basket", 3},
+        {{L"Del"}, L"Delete", 7},
+        {{L"Wheel"}, L"Zoom", 8},
+        {{L"Space", L"Esc"}, L"Close", 0},
+    };
+    auto keyWidth = [&](const std::wstring& key) {
+        return std::max(S(24), ViewerTextWidth(key, v.smallBold.Get()) + S(14));
+    };
+    auto width = [&](const Hint& hint) {
+        int total = ViewerTextWidth(hint.text, v.smallText.Get()) + S(3);
+        for (const std::wstring& key : hint.keys) {
+            total += keyWidth(key) + S(5);
+        }
+        return total;
+    };
+    int gap = S(18);
+    int total = 0;
+    for (;;) {
+        total = -gap;
+        for (const Hint& hint : hints) {
+            total += width(hint) + gap;
+        }
+        if (total <= v.width - S(40) || hints.size() <= 1) {
+            break;
+        }
+        hints.erase(std::max_element(hints.begin(), hints.end(),
+                                     [](const Hint& a, const Hint& b) {
+                                         return a.rank < b.rank;
+                                     }));
+    }
+    int x = (v.width - total) / 2;
+    int top = v.height - S(34);
+    for (const Hint& hint : hints) {
+        for (const std::wstring& key : hint.keys) {
+            RECT rc = {x, top, x + keyWidth(key), top + S(20)};
+            OutlineViewerBox(rc, S(4), ViewerColor(0xFFFFFF, 0.28f),
+                             static_cast<float>(std::max(1, S(1))));
+            DrawViewerText(key, v.smallBold.Get(), rc,
+                           ViewerColor(0xFFFFFF, 0.9f),
+                           DWRITE_TEXT_ALIGNMENT_CENTER);
+            x = rc.right + S(5);
+        }
+        int textWidth = ViewerTextWidth(hint.text, v.smallText.Get()) + S(3);
+        DrawViewerText(hint.text, v.smallText.Get(),
+                       {x, top, x + textWidth, top + S(20)},
+                       ViewerColor(0xAEB3BB));
+        x += textWidth + gap;
+    }
+}
+
+// A small box with text; `middle` is where its middle goes.
+void DrawViewerTip(const std::wstring& text, const std::wstring& key,
+                   int middle, int top) {
+    Viewer& v = *g_viewer;
+    int textWidth =
+        std::min(ViewerTextWidth(text, v.smallText.Get()), v.width - S(100));
+    int keyWidth = key.empty() ? 0 : ViewerTextWidth(key, v.smallText.Get()) + S(8);
+    int total = textWidth + keyWidth + S(24);
+    int left = std::clamp(middle - total / 2, S(8),
+                          std::max(S(8), v.width - S(8) - total));
+    RECT rc = {left, top, left + total, top + S(32)};
+    FillViewerBox(rc, S(7), ViewerColor(0x2B2D32, 0.97f));
+    OutlineViewerBox(rc, S(7), ViewerColor(0xFFFFFF, 0.2f),
+                     static_cast<float>(std::max(1, S(1))));
+    RECT place = {rc.left + S(12), rc.top, rc.left + S(12) + textWidth + 1,
+                  rc.bottom};
+    DrawViewerText(text, v.smallText.Get(), place, ViewerColor(0xFFFFFF, 0.95f));
+    if (!key.empty()) {
+        DrawViewerText(key, v.smallText.Get(),
+                       {place.right + S(7), rc.top, rc.right, rc.bottom},
+                       ViewerColor(0xAEB3BB));
+    }
+}
+
+void DrawViewerHoverTip() {
+    Viewer& v = *g_viewer;
+    if (v.hot == VB_NONE || v.pressed != VB_NONE ||
+        GetTickCount64() - v.hotSince < 450) {
+        return;
+    }
+    RECT rc = {};
+    for (const auto& hit : v.hits) {
+        if (hit.first == v.hot) {
+            rc = hit.second;
+        }
+    }
+    std::wstring text;
+    std::wstring key;
+    switch (v.hot) {
+        case VB_ROTATE_LEFT: text = L"Rotate left"; key = L"Shift+R"; break;
+        case VB_ROTATE_RIGHT: text = L"Rotate right"; key = L"R"; break;
+        case VB_ZOOM_OUT: text = L"Zoom out"; key = L"\u2212"; break;
+        case VB_ZOOM_IN: text = L"Zoom in"; key = L"+"; break;
+        case VB_FIT: text = L"Show the whole photo"; key = L"0"; break;
+        case VB_ACTUAL:
+            text = L"Actual size, or double-click the photo";
+            key = L"1";
+            break;
+        case VB_BASKET:
+            text = FindInBasket(ViewerPath()) >= 0 ? L"Take out of the basket"
+                                                   : L"Put in the basket";
+            key = L"B";
+            break;
+        case VB_COPY:
+            text = v.copyPath.empty()
+                       ? L"The other pane has to show a folder to copy to"
+                       : L"Copy to " + v.copyPath;
+            key = v.copyPath.empty() ? L"" : L"F7";
+            break;
+        case VB_DELETE: text = L"Move to the Recycle Bin"; key = L"Del"; break;
+        default:
+            if (v.hot < VB_THUMB ||
+                v.hot - VB_THUMB >= static_cast<int>(v.paths.size())) {
+                return;
+            }
+            text = PathFindFileNameW(v.paths[v.hot - VB_THUMB].c_str());
+            break;
+    }
+    DrawViewerTip(text, key, (rc.left + rc.right) / 2,
+                  (v.hot >= VB_THUMB ? rc.top - S(6) : v.height - S(207)) -
+                      S(38));
+}
+
+void DrawViewerControls() {
+    Viewer& v = *g_viewer;
+    int count = static_cast<int>(v.paths.size());
+    ViewerPhoto* photo = FindViewerPhoto(ViewerPath());
+
+    // Over a zoomed photo, the text needs something dark behind it.
+    if (!v.fitted) {
+        v.brush->SetColor(ViewerColor(0x101114, 0.62f));
+        v.target->FillRectangle(ViewerRect({0, 0, v.width, S(60)}),
+                                v.brush.Get());
+        v.target->FillRectangle(
+            ViewerRect({0, v.height - S(145), v.width, v.height}),
+            v.brush.Get());
+        AddViewerHit(-1, {0, 0, v.width, S(60)});
+        AddViewerHit(-1, {0, v.height - S(145), v.width, v.height});
+    }
+
+    // The name, which one it is, and the details
+    RECT close = {v.width - S(52), S(10), v.width - S(12), S(50)};
+    std::wstring name = PathFindFileNameW(ViewerPath().c_str());
+    std::wstring number =
+        std::to_wstring(v.current + 1) + L" of " + std::to_wstring(count);
+    std::wstring details = photo ? photo->details : L"";
+    int detailsWidth = ViewerTextWidth(details, v.text.Get());
+    int numberWidth = ViewerTextWidth(number, v.text.Get()) + S(4);
+    int left = S(22);
+    int room = close.left - S(16) - left - numberWidth - S(16);
+    if (detailsWidth + S(24) + S(140) > room) {
+        detailsWidth = 0;
+    }
+    int nameWidth = std::min(ViewerTextWidth(name, v.title.Get()) + 1,
+                             room - (detailsWidth ? detailsWidth + S(24) : 0));
+    DrawViewerText(name, v.title.Get(), {left, S(10), left + nameWidth, S(50)},
+                   ViewerColor(0xFFFFFF));
+    int x = left + nameWidth + S(14);
+    DrawViewerText(number, v.text.Get(), {x, S(10), x + numberWidth, S(50)},
+                   ViewerColor(0xB9BDC4));
+    if (detailsWidth) {
+        DrawViewerText(details, v.text.Get(),
+                       {close.left - S(16) - detailsWidth - 1, S(10),
+                        close.left - S(16), S(50)},
+                       ViewerColor(0xB9BDC4), DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+    if (v.hot == VB_CLOSE) {
+        FillViewerBox(close, S(8), ViewerColor(0xFFFFFF, 0.13f));
+    }
+    DrawViewerIcon(kGlyphClose, close, ViewerColor(0xFFFFFF, 0.9f));
+    AddViewerHit(VB_CLOSE, close);
+
+    // Round buttons at the sides
+    auto round = [&](int button, int middle, WCHAR glyph) {
+        int y = ViewerMiddle().y;
+        RECT rc = {middle - S(26), y - S(26), middle + S(26), y + S(26)};
+        FillViewerBox(rc, S(26),
+                      ViewerColor(v.hot == button ? 0x55575E : 0x33353B, 0.8f));
+        OutlineViewerBox(rc, S(26), ViewerColor(0xFFFFFF, 0.2f),
+                         static_cast<float>(std::max(1, S(1))));
+        DrawViewerIcon(glyph, rc, ViewerColor(0xFFFFFF, 0.95f));
+        AddViewerHit(button, rc);
+    };
+    int side = std::min(S(62), v.width / 12);
+    if (v.current > 0) {
+        round(VB_PREVIOUS, side, kGlyphChevronLeft);
+    }
+    if (v.current < count - 1) {
+        round(VB_NEXT, v.width - side, kGlyphChevronRight);
+    }
+    DrawViewerBar();
+    DrawViewerStrip();
+    DrawViewerHints();
+    DrawViewerHoverTip();
+}
+
+void PaintViewer() {
+    Viewer& v = *g_viewer;
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(v.window, &ps);
+    if (!PrepareViewerDrawing()) {
+        FillRect(dc, &ps.rcPaint,
+                 static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        EndPaint(v.window, &ps);
+        return;
+    }
+    v.target->BeginDraw();
+    v.target->SetTransform(D2D1::Matrix3x2F::Identity());
+    DrawViewerBackground();
+    DrawViewerPhoto();
+    v.hits.clear();
+    if (v.shown > 0) {
+        bool fading = v.shown < 1;
+        if (fading) {
+            D2D1_LAYER_PARAMETERS layer = D2D1::LayerParameters();
+            layer.opacity = v.shown;
+            v.target->PushLayer(layer, nullptr);
+        }
+        DrawViewerControls();
+        if (fading) {
+            v.target->PopLayer();
+        }
+    }
+    if (!v.message.empty()) {
+        DrawViewerTip(v.message, L"", v.width / 2, v.photoArea.top + S(12));
+    }
+    if (v.target->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+        ForgetViewerDrawing();
+        RedrawViewer();
+    }
+    EndPaint(v.window, &ps);
+}
+
+bool ViewerControlsWanted() {
+    Viewer& v = *g_viewer;
+    return v.busy || v.hot != VB_NONE || v.dragging ||
+           GetTickCount64() - v.lastMoved < kViewerIdle;
+}
+
+void AnimateViewerStep() {
+    Viewer& v = *g_viewer;
+    bool more = false;
+    float wanted = ViewerControlsWanted() ? 1.0f : 0.0f;
+    if (v.shown != wanted) {
+        v.shown = wanted > v.shown ? std::min(1.0f, v.shown + 0.2f)
+                                   : std::max(0.0f, v.shown - 0.07f);
+        more = true;
+    }
+    if (abs(v.strip - v.stripTarget) > 0.6) {
+        v.strip += (v.stripTarget - v.strip) * 0.28;
+        more = true;
+    } else if (v.strip != v.stripTarget) {
+        v.strip = v.stripTarget;
+        more = true;
+    }
+    if (GetTickCount64() - v.backSince < 200) {
+        more = true;
+    }
+    if (!more) {
+        v.animating = false;
+        KillTimer(v.window, kViewerAnimateTimer);
+    }
+    RedrawViewer();
+}
+
+int ViewerHit(POINT pt) {
+    Viewer& v = *g_viewer;
+    if (v.shown < 0.3f) {
+        return VB_NONE;
+    }
+    for (size_t i = v.hits.size(); i-- > 0;) {
+        if (PtInRect(&v.hits[i].second, pt)) {
+            return v.hits[i].first;
+        }
+    }
+    return VB_NONE;
+}
+
+void SetViewerHot(int hot) {
+    Viewer& v = *g_viewer;
+    if (v.hot != hot) {
+        v.hot = hot;
+        v.hotSince = GetTickCount64();
+        RedrawViewer();
+    }
+}
+
+void RunViewerButton(int button) {
+    Viewer& v = *g_viewer;
+    switch (button) {
+        case VB_ROTATE_LEFT: TurnViewerPhoto(false); break;
+        case VB_ROTATE_RIGHT: TurnViewerPhoto(true); break;
+        case VB_ZOOM_OUT: ZoomViewer(v.scale / 1.4, ViewerMiddle()); break;
+        case VB_ZOOM_IN: ZoomViewer(v.scale * 1.4, ViewerMiddle()); break;
+        case VB_FIT: ZoomViewer(0, ViewerMiddle()); break;
+        case VB_ACTUAL:
+            if (v.fitted || abs(v.scale - 1) > 0.001) {
+                ZoomViewer(1, ViewerMiddle());
+            } else {
+                ZoomViewer(0, ViewerMiddle());
+            }
+            break;
+        case VB_BASKET: ToggleViewerBasket(); break;
+        case VB_COPY: CopyViewerPhoto(); break;
+        case VB_DELETE: DeleteViewerPhoto(); break;
+        case VB_CLOSE: CloseViewer(); break;
+        case VB_PREVIOUS: StepViewer(-1); break;
+        case VB_NEXT: StepViewer(1); break;
+        case VB_STRIP_LEFT:
+        case VB_STRIP_RIGHT: {
+            // By as much as shows, less the faded ends
+            double by = ViewerStripWidth() * 0.75;
+            v.stripTarget = std::clamp(
+                v.stripTarget + (button == VB_STRIP_LEFT ? -by : by), 0.0,
+                ViewerStripMost());
+            RequestViewerPhotos();
+            AnimateViewer();
+            break;
+        }
+        default:
+            if (button >= VB_THUMB &&
+                button - VB_THUMB < static_cast<int>(v.paths.size())) {
+                ShowViewerPhoto(button - VB_THUMB);
+            }
+    }
+}
+
+bool OnViewerKey(WPARAM key, bool repeated) {
+    Viewer& v = *g_viewer;
+    bool ctrl = IsKeyDown(VK_CONTROL);
+    bool shift = IsKeyDown(VK_SHIFT);
+    if (IsKeyDown(VK_MENU)) {
+        return false;
+    }
+    if (ctrl) {
+        if (key == 'Z' && !shift && !repeated) {
+            UndoInViewer();
+            return true;
+        }
+        return false;
+    }
+    switch (key) {
+        case VK_LEFT:
+        case VK_UP: StepViewer(-1); return true;
+        case VK_RIGHT:
+        case VK_DOWN: StepViewer(1); return true;
+        case VK_PRIOR: StepViewer(-10); return true;
+        case VK_NEXT: StepViewer(10); return true;
+        case VK_HOME: ShowViewerPhoto(0); return true;
+        case VK_END:
+            ShowViewerPhoto(static_cast<int>(v.paths.size()) - 1);
+            return true;
+        case VK_ADD:
+        case VK_OEM_PLUS: RunViewerButton(VB_ZOOM_IN); return true;
+        case VK_SUBTRACT:
+        case VK_OEM_MINUS: RunViewerButton(VB_ZOOM_OUT); return true;
+    }
+    if (repeated) {
+        return false;  // Once for each press
+    }
+    switch (key) {
+        case VK_SPACE:
+        case VK_ESCAPE: CloseViewer(); return true;
+        case 'R': TurnViewerPhoto(!shift); return true;
+        case '1':
+        case VK_NUMPAD1: RunViewerButton(VB_ACTUAL); return true;
+        case '0':
+        case VK_NUMPAD0: RunViewerButton(VB_FIT); return true;
+        case 'B': ToggleViewerBasket(); return true;
+        case VK_F7: CopyViewerPhoto(); return true;
+        case VK_DELETE:
+            if (!shift) {
+                DeleteViewerPhoto();
+            }
+            return true;
+    }
+    return false;
+}
+
+void TakeViewerResult(UINT message, std::unique_ptr<ViewerLoaded> result) {
+    Viewer& v = *g_viewer;
+    if (message == kViewerRotated) {
+        OnViewerRotated(*result);
+        return;
+    }
+    if (result->version != v.versions[result->path]) {
+        return;  // The file has changed since
+    }
+    if (message == kViewerThumb) {
+        auto thumb = std::make_unique<ViewerThumb>();
+        thumb->failed = !result->ok;
+        if (result->ok) {
+            thumb->picture.pixels = std::move(result->fit);
+        }
+        v.thumbs[result->path] = std::move(thumb);
+        RedrawViewer();
+        return;
+    }
+    bool current = result->path == ViewerPath();
+    if (message == kViewerFull) {
+        ViewerPhoto* photo = FindViewerPhoto(result->path);
+        if (!photo || !current || photo->stale) {
+            return;
+        }
+        photo->hasFull = true;
+        photo->full.clear();
+        for (ViewerPixels& pixels : result->full) {
+            auto level = std::make_unique<ViewerPicture>();
+            level->pixels = std::move(pixels);
+            photo->full.push_back(std::move(level));
+        }
+        RedrawViewer();
+        return;
+    }
+    auto photo = std::make_unique<ViewerPhoto>();
+    photo->failed = !result->ok;
+    photo->width = result->width;
+    photo->height = result->height;
+    photo->details = std::move(result->details);
+    photo->fit.pixels = std::move(result->fit);
+    photo->back.pixels = std::move(result->back);
+    v.photos[result->path] = std::move(photo);
+    if (current) {
+        ClampViewerPhoto();
+    }
+    RequestViewerPhotos();
+    RedrawViewer();
+}
+
+// Selects the photo the viewer stopped on in the pane.
+void SelectAfterViewer(Pane* pane, const std::wstring& path, int expected) {
+    ComPtr<IShellView> view;
+    ComPtr<IFolderView2> folderView;
+    int count = 0;
+    if (path.empty() || !pane->browser ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
+        FAILED(view->QueryInterface(IID_PPV_ARGS(folderView.Put()))) ||
+        FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count))) {
+        return;
+    }
+    auto isIt = [&](int index) {
+        ComPtr<IShellItem> item;
+        return index >= 0 && index < count &&
+               SUCCEEDED(folderView->GetItem(index, IID_PPV_ARGS(item.Put()))) &&
+               _wcsicmp(FileSystemPath(item.Get()).c_str(), path.c_str()) == 0;
+    };
+    int found = isIt(expected) ? expected : -1;
+    for (int i = 0; i < count && found < 0; i++) {
+        if (isIt(i)) {
+            found = i;
+        }
+    }
+    if (found >= 0) {
+        folderView->SelectItem(found, SVSI_SELECT | SVSI_DESELECTOTHERS |
+                                          SVSI_ENSUREVISIBLE | SVSI_FOCUSED);
+    }
+}
+
+LRESULT CALLBACK ViewerWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (uMsg >= kViewerFit && uMsg <= kViewerRotated) {
+        std::unique_ptr<ViewerLoaded> result(
+            reinterpret_cast<ViewerLoaded*>(lParam));
+        if (g_viewer && g_viewer->window == hWnd) {
+            TakeViewerResult(uMsg, std::move(result));
+        }
+        return 0;
+    }
+    if (!g_viewer || g_viewer->window != hWnd) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    Viewer& v = *g_viewer;
+    switch (uMsg) {
+        case WM_PAINT:
+            PaintViewer();
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case kViewerActivate:
+            SetActiveWindow(hWnd);
+            SetFocus(hWnd);
+            return 0;
+
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED) {
+                LayoutViewer();
+                ClampViewerPhoto();
+                CenterViewerStrip(true);
+                RedrawViewer();
+            }
+            return 0;
+
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
+            PostMessageW(hWnd, WM_CLOSE, 0, 0);
+            return 0;
+
+        case WM_TIMER:
+            if (wParam == kViewerAnimateTimer) {
+                AnimateViewerStep();
+            } else if (wParam == kViewerIdleTimer && !v.busy) {
+                if ((v.shown > 0) != ViewerControlsWanted()) {
+                    AnimateViewer();
+                }
+                if (!v.message.empty() && GetTickCount64() > v.messageUntil) {
+                    v.message.clear();
+                    RedrawViewer();
+                }
+                if (v.hot != VB_NONE &&
+                    GetTickCount64() - v.hotSince < 1000) {
+                    RedrawViewer();  // Its tip may be due
+                }
+                if (v.shown == 0 && GetForegroundWindow() == hWnd) {
+                    SetCursor(nullptr);
+                }
+                LookForReturningPhoto();
+            }
+            return 0;
+
+        case WM_MOUSEMOVE: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            // Windows also sends this when nothing moved.
+            if (pt.x == v.mouse.x && pt.y == v.mouse.y) {
+                return 0;
+            }
+            v.mouse = pt;
+            v.lastMoved = GetTickCount64();
+            if (v.dragging) {
+                v.x += pt.x - v.dragFrom.x;
+                v.y += pt.y - v.dragFrom.y;
+                v.dragFrom = pt;
+                ClampViewerPhoto();
+                RedrawViewer();
+                return 0;
+            }
+            if (v.shown < 1) {
+                AnimateViewer();
+            }
+            int hit = ViewerHit(pt);
+            SetViewerHot(hit < 0 ? VB_NONE : hit);
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hWnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            SetViewerHot(VB_NONE);
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                PCWSTR cursor = v.dragging           ? IDC_SIZEALL
+                                : v.hot != VB_NONE   ? IDC_HAND
+                                : !v.fitted          ? IDC_SIZEALL
+                                                     : IDC_ARROW;
+                SetCursor(v.shown == 0 && !ViewerControlsWanted()
+                              ? nullptr
+                              : LoadCursorW(nullptr, cursor));
+                return TRUE;
+            }
+            break;
+
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            v.lastMoved = GetTickCount64();
+            int hit = ViewerHit(pt);
+            if (hit != VB_NONE) {
+                v.pressed = hit;
+                SetCapture(hWnd);
+                RedrawViewer();
+            } else if (uMsg == WM_LBUTTONDBLCLK) {
+                ToggleActualSize(pt);
+            } else if (!v.fitted) {
+                v.dragging = true;
+                v.dragFrom = pt;
+                SetCapture(hWnd);
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            int pressed = v.pressed;
+            v.pressed = VB_NONE;
+            v.dragging = false;
+            if (GetCapture() == hWnd) {
+                ReleaseCapture();
+            }
+            if (pressed > VB_NONE && ViewerHit(pt) == pressed) {
+                RunViewerButton(pressed);  // It may be closed after this
+            } else {
+                RedrawViewer();
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED:
+            v.dragging = false;
+            return 0;
+
+        case WM_XBUTTONUP:
+            StepViewer(GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? -1 : 1);
+            return TRUE;
+
+        case WM_MOUSEWHEEL: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hWnd, &pt);
+            v.lastMoved = GetTickCount64();
+            double turns = GET_WHEEL_DELTA_WPARAM(wParam) /
+                           static_cast<double>(WHEEL_DELTA);
+            ZoomViewer(v.scale * std::pow(1.2, turns), pt);
+            return 0;
+        }
+
+        case WM_KEYDOWN:
+            if (OnViewerKey(wParam, lParam & 0x40000000)) {
+                return 0;
+            }
+            break;
+
+        case WM_CLOSE:
+            CloseViewer();
+            return 0;
+
+        case WM_DESTROY: {
+            KillTimer(hWnd, kViewerAnimateTimer);
+            KillTimer(hWnd, kViewerIdleTimer);
+            for (auto& jobs : {v.photoJobs, v.thumbJobs}) {
+                std::lock_guard lock(jobs->mutex);
+                jobs->stop = true;
+                jobs->changed.notify_one();
+            }
+            std::wstring path = ViewerPath();
+            int expected = v.current;
+            Pane* pane = v.pane;
+            g_viewer.reset();
+            if (IsWindow(pane->hwnd)) {
+                SelectAfterViewer(pane, path, expected);
+                SetActiveWindow(g.main);
+                FocusView(pane);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows the selected photo and lets you go through the others in the pane, or
+// only through the selected ones if there are several. Returns false if no
+// photo is selected.
+bool ShowViewer(Pane* pane) {
+    ComPtr<IFolderView2> folderView;
+    int count = 0;
+    if (g_viewer || !pane || !pane->browser ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put()))) ||
+        FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count))) {
+        return false;
+    }
+    std::vector<std::wstring> selected = SelectedPaths(pane);
+    if (selected.empty() || !std::all_of(selected.begin(), selected.end(),
+                                         IsViewablePhoto)) {
+        return false;
+    }
+    std::set<std::wstring> only(selected.begin(), selected.end());
+    auto viewer = std::make_unique<Viewer>();
+    viewer->pane = pane;
+    int first = -1;
+    for (int i = 0; i < count; i++) {
+        ComPtr<IShellItem> item;
+        if (FAILED(folderView->GetItem(i, IID_PPV_ARGS(item.Put())))) {
+            continue;
+        }
+        std::wstring path = FileSystemPath(item.Get());
+        bool isSelected = only.count(path) != 0;
+        if (path.empty() || !IsViewablePhoto(path) ||
+            (selected.size() > 1 && !isSelected) || IsFolderPath(path)) {
+            continue;
+        }
+        if (isSelected && first < 0) {
+            first = static_cast<int>(viewer->paths.size());
+        }
+        viewer->paths.push_back(std::move(path));
+    }
+    if (first < 0) {
+        return false;
+    }
+    viewer->current = first;
+
+    Pane* other = g.panes[1 - pane->index];
+    Pidl folder = GetPaneFolder(other);
+    if (!other->inSearchResults) {
+        viewer->copyPath = SaveFolderPath(folder.Get());
+        viewer->copyName = PidlName(folder.Get(), SIGDN_NORMALDISPLAY);
+    }
+
+    static bool registered = [] {
+        WNDCLASSEXW wc = {sizeof(wc)};
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = ViewerWndProc;
+        wc.hInstance = g.instance;
+        wc.lpszClassName = L"DualPaneViewer";
+        return RegisterClassExW(&wc) != 0;
+    }();
+    MONITORINFO monitor = {sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST),
+                    &monitor);
+    const RECT& rc = monitor.rcMonitor;
+    HWND window = registered
+        ? CreateWindowExW(0, L"DualPaneViewer", L"DualPane photo viewer",
+                          WS_POPUP, rc.left, rc.top, rc.right - rc.left,
+                          rc.bottom - rc.top, g.main, nullptr, g.instance,
+                          nullptr)
+        : nullptr;
+    if (!window) {
+        return false;
+    }
+    viewer->window = window;
+    viewer->photoJobs = std::make_shared<ViewerJobs>();
+    viewer->thumbJobs = std::make_shared<ViewerJobs>();
+    viewer->lastMoved = GetTickCount64();
+    g_viewer = std::move(viewer);
+    HideSuggestions();
+    StartViewerJobs(g_viewer->photoJobs);
+    StartViewerJobs(g_viewer->thumbJobs);
+    LayoutViewer();
+    CenterViewerStrip(true);
+    PrepareViewerDrawing();
+    RequestViewerPhotos();
+    SetTimer(window, kViewerIdleTimer, 150, nullptr);
+    ShowWindow(window, SW_SHOW);
+    SetFocus(window);
+    return true;
+}
+
+bool ActivateViewer() {
+    if (!g_viewer || g_viewer->busy) {
+        return false;
+    }
+    PostMessageW(g_viewer->window, kViewerActivate, 0, 0);
+    return true;
+}
+
+// Space on a photo in a pane. While typing the start of a file's name, a
+// space is part of the name.
+bool HandleViewerKeys(const MSG& msg) {
+    static ULONGLONG typedAt = 0;
+    if (msg.message != WM_KEYDOWN || g_viewer) {
+        return false;
+    }
+    if (msg.wParam != VK_SPACE) {
+        if ((msg.wParam >= '0' && msg.wParam <= 'Z') ||
+            (msg.wParam >= VK_NUMPAD0 && msg.wParam <= VK_DIVIDE) ||
+            msg.wParam >= VK_OEM_1) {
+            typedAt = IsKeyDown(VK_CONTROL) ? 0 : GetTickCount64();
+        }
+        return false;
+    }
+    if ((msg.lParam & 0x40000000) || IsKeyDown(VK_CONTROL) ||
+        IsKeyDown(VK_MENU) || IsKeyDown(VK_SHIFT) ||
+        GetTickCount64() - typedAt < 1000) {
+        return false;
+    }
+    Pane* pane = PaneFromWindow(msg.hwnd);
+    ComPtr<IShellView> view;
+    HWND viewWindow = nullptr;
+    if (!pane || !pane->browser || IsWindowClass(msg.hwnd, L"Edit") ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
+        FAILED(view->GetWindow(&viewWindow)) ||
+        (msg.hwnd != viewWindow && !IsChild(viewWindow, msg.hwnd))) {
+        return false;
+    }
+    return ShowViewer(pane);
+}
+
 // App-wide shortcuts. Returns true if the key was handled.
 bool HandleAppKeys(const MSG& msg) {
+    if (g_viewer && msg.hwnd == g_viewer->window) {
+        return false;  // It has its own
+    }
+    if (HandleViewerKeys(msg)) {
+        return true;
+    }
     if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN) {
         return false;
     }

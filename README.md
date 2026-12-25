@@ -351,6 +351,32 @@ menu). Type a new name pattern and see every new name before anything changes:
 
 With one item selected, F2 renames it in place as usual.
 
+## Photo viewer
+
+Select a photo and press **Space**, or choose **View photo** in the
+right-click menu. It fills the screen DualPane is on.
+
+* **Going through the folder:** the arrow keys, the round buttons at the sides,
+  or the strip at the bottom. The photos come in the same order as in the pane.
+  Page Up and Page Down skip ten, and Home and End go to the first and last. The
+  arrows at the ends of the strip scroll it without changing the photo.
+* **Only some photos:** select several before pressing Space.
+* **Zoom:** the mouse wheel, or + and -. **Fit** and **1:1** switch between the
+  whole photo and its actual size, and so do 1 and double-clicking the photo.
+  Drag a zoomed photo to move it. The zoom and the spot stay the same for the
+  next photo, to compare how sharp they are.
+* **Rotate:** R to the right, Shift+R to the left. The photo is saved that way,
+  as with the right-click menu's Rotate.
+* **Basket:** B adds the photo to the [basket](#basket) or takes it out. Photos
+  that are in it have a checkmark in the strip.
+* **Copy to** the other pane's folder: the button or F7.
+* **Delete** moves the photo to the Recycle Bin and shows the next one.
+* **Ctrl+Z** undoes the last rotation, deletion or copy.
+* **Space** or **Esc** closes the viewer and selects the photo you stopped on.
+
+The buttons fade away when the mouse is still. Videos are skipped. HEIC, AVIF
+and raw photos need Windows' own extensions for them, from the Microsoft Store.
+
 ## Converting files
 
 Right-click files and choose **Convert to**. The list shows only formats that
