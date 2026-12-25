@@ -8212,6 +8212,11 @@ bool IsTemporary(const std::wstring& path) {
            _wcsnicmp(path.c_str(), folder, wcslen(folder)) == 0;
 }
 
+// Windows adds flags to what a drop does, like DROPEFFECT_SCROLL. Newer
+// versions have ones that aren't documented, such as 0x20000000.
+constexpr DWORD kDropKinds =
+    DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+
 class PaneDropTarget final : public IDropTarget {
    public:
     PaneDropTarget(int pane, HWND view, IDropTarget* inner)
@@ -8247,12 +8252,12 @@ class PaneDropTarget final : public IDropTarget {
         ours_ = GetCapture() != nullptr;
         rightButton_ = keys & MK_RBUTTON;
         HRESULT hr = inner_->DragEnter(data, keys, pt, effect);
-        effect_ = *effect & ~DROPEFFECT_SCROLL;
+        effect_ = *effect & kDropKinds;
         return hr;
     }
     IFACEMETHODIMP DragOver(DWORD keys, POINTL pt, DWORD* effect) override {
         HRESULT hr = inner_->DragOver(keys, pt, effect);
-        effect_ = *effect & ~DROPEFFECT_SCROLL;
+        effect_ = *effect & kDropKinds;
         return hr;
     }
     IFACEMETHODIMP DragLeave() override { return inner_->DragLeave(); }
