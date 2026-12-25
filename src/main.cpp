@@ -1338,7 +1338,7 @@ ConflictChoice AskAboutConflicts(const std::wstring& summary,
                             : L"Replace the one in the destination"},
         {L"Skip", plural ? L"Leave these where they are"
                          : L"Leave this one where it is"},
-        {L"Compare", L"Compare size and date before you decide"},
+        {L"Compare", L"See both side by side"},
         {L"Always keep both", L"Keep both from now on, without asking. To turn it off, use View."},
     };
     constexpr int kOptions = static_cast<int>(ARRAYSIZE(options));
@@ -1427,7 +1427,7 @@ ConflictChoice AskAboutConflicts(const std::wstring& summary,
     };
     if (!window) {
         deleteFonts();
-        return ConflictChoice::Compare;
+        return ConflictChoice::Cancel;
     }
     BOOL dark = g.dark;
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
@@ -1605,6 +1605,17 @@ ComPtr<IShellItemArray> ItemsFromPaths(const std::vector<std::wstring>& paths) {
     return items;
 }
 
+// Something to copy or move, and what has the same name there.
+struct Clash {
+    std::wstring source;
+    std::wstring destination;
+};
+
+bool CompareClashes(const std::vector<Clash>& clashes,
+                    const std::wstring& destinationName,
+                    bool move,
+                    std::vector<ConflictChoice>& choices);
+
 // Where files put in this folder go on disk. For a library, like Pictures,
 // that's one of the folders in it. Empty if it isn't on disk.
 std::wstring SaveFolderPath(PCIDLIST_ABSOLUTE pidl) {
@@ -1712,17 +1723,16 @@ void TransferItems(IShellItemArray* selection,
         return;
     }
 
-    ConflictChoice choice = ConflictChoice::Compare;
+    std::vector<ConflictChoice> choices(count, ConflictChoice::KeepBoth);
     if (conflictCount > 0) {
-        if (g.keepBothOnConflict) {
-            choice = ConflictChoice::KeepBoth;
-        } else {
+        if (!g.keepBothOnConflict) {
             std::wstring summary =
                 std::wstring(move ? L"Moving " : L"Copying ") +
                 std::to_wstring(count) + (count == 1 ? L" item" : L" items") +
                 L" from " + sourceName;
-            std::wstring where =
-                L" in " + PidlName(destinationPidl.Get(), SIGDN_NORMALDISPLAY);
+            std::wstring destinationName =
+                PidlName(destinationPidl.Get(), SIGDN_NORMALDISPLAY);
+            std::wstring where = L" in " + destinationName;
             std::wstring message =
                 conflictCount == 1
                     ? L"\"" + ShortName(firstConflictName) +
@@ -1730,19 +1740,44 @@ void TransferItems(IShellItemArray* selection,
                     : std::to_wstring(conflictCount) +
                           (conflictFolders ? L" items" : L" files") +
                           L" already exist" + where;
-            choice = AskAboutConflicts(summary, message, conflictCount > 1,
-                                       conflictFolders == conflictCount);
+            for (;;) {
+                ConflictChoice choice =
+                    AskAboutConflicts(summary, message, conflictCount > 1,
+                                      conflictFolders == conflictCount);
+                if (choice == ConflictChoice::Cancel) {
+                    return;
+                }
+                if (choice != ConflictChoice::Compare) {
+                    choices.assign(count, choice);
+                    break;
+                }
+                std::vector<Clash> clashes;
+                for (DWORD i = 0; i < count; i++) {
+                    if (conflicts[i]) {
+                        clashes.push_back(
+                            {sources[i], destinationPath + L"\\" + names[i]});
+                    }
+                }
+                std::vector<ConflictChoice> compared;
+                if (CompareClashes(clashes, destinationName, move, compared)) {
+                    size_t next = 0;
+                    for (DWORD i = 0; i < count; i++) {
+                        if (conflicts[i]) {
+                            choices[i] = compared[next++];
+                        }
+                    }
+                    break;
+                }
+                // Back to the question
+            }
         }
-    }
-    if (choice == ConflictChoice::Cancel) {
-        return;
     }
 
     std::unique_ptr<PreviewPause> pause;
     std::set<std::wstring> inUse;  // To leave behind
     if (move) {
         for (DWORD i = 0; i < count; i++) {
-            if (conflicts[i] && choice == ConflictChoice::Skip) {
+            if (conflicts[i] && choices[i] == ConflictChoice::Skip) {
                 sources[i].clear();  // It's meant to stay behind
             }
         }
@@ -1762,8 +1797,10 @@ void TransferItems(IShellItemArray* selection,
     }
     operation->SetOwnerWindow(g.main);
     DWORD flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | kFofxAddUndoRecord;
-    if (choice == ConflictChoice::Replace) {
-        flags |= FOF_NOCONFIRMATION;
+    for (DWORD i = 0; i < count; i++) {
+        if (conflicts[i] && choices[i] == ConflictChoice::Replace) {
+            flags |= FOF_NOCONFIRMATION;
+        }
     }
     operation->SetOperationFlags(flags);
 
@@ -1797,14 +1834,14 @@ void TransferItems(IShellItemArray* selection,
                 newName =
                     NumberedName(destinationPath, names[i], isFolder[i], taken);
             } else if (conflicts[i]) {
-                if (choice == ConflictChoice::Skip) {
+                if (choices[i] == ConflictChoice::Skip) {
                     continue;
                 }
-                if (choice == ConflictChoice::KeepBoth) {
+                if (choices[i] == ConflictChoice::KeepBoth) {
                     newName = NumberedName(destinationPath, names[i],
                                            isFolder[i], taken);
                 }
-                // Replace and Compare keep the name; Windows handles it.
+                // Replacing keeps the name.
             }
             ComPtr<IShellItem> item;
             if (FAILED(selection->GetItemAt(i, item.Put()))) {
@@ -5093,8 +5130,10 @@ void FixBitmapAlpha(HBITMAP bitmap) {
     }
 }
 
+// `basics` are the type, size and dates, which every file has.
 void ReadPreviewDetails(IShellItem2* item,
-                        std::vector<std::pair<std::wstring, std::wstring>>& out) {
+                        std::vector<std::pair<std::wstring, std::wstring>>& out,
+                        bool basics = true) {
     ComPtr<IPropertyStore> store;
     if (FAILED(item->GetPropertyStore(GPS_BESTEFFORT,
                                       IID_PPV_ARGS(store.Put())))) {
@@ -5110,7 +5149,9 @@ void ReadPreviewDetails(IShellItem2* item,
         L"System.Audio.EncodingBitrate", L"System.Title",
         L"System.Author",           L"System.Document.PageCount",
     };
-    for (PCWSTR name : kProperties) {
+    constexpr size_t kBasics = 4;
+    for (size_t i = basics ? 0 : kBasics; i < ARRAYSIZE(kProperties); i++) {
+        PCWSTR name = kProperties[i];
         if (wcscmp(name, L"*VideoDimensions") == 0) {
             PROPERTYKEY widthKey;
             PROPERTYKEY heightKey;
@@ -5601,6 +5642,803 @@ void TogglePreview() {
         }
     }
     SaveSettings();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Comparing two files with the same name, side by side
+
+constexpr WCHAR kCompareClass[] = L"DualPaneCompare";
+constexpr UINT kCompareLoaded = WM_APP + 1;   // lParam: CompareSide*
+constexpr UINT kCompareChecked = WM_APP + 2;  // wParam: generation, lParam:
+                                              // filecheck::Compared
+constexpr int kCompareRows = 7;
+
+enum : int {
+    ID_COMPARE_KEEP_BOTH = 1,
+    ID_COMPARE_REPLACE,
+    ID_COMPARE_SKIP,
+    ID_COMPARE_ALL,
+    ID_COMPARE_BACK,
+};
+
+using DetailList = std::vector<std::pair<std::wstring, std::wstring>>;
+
+struct CompareSide {
+    UINT generation = 0;
+    int index = 0;
+    HBITMAP bitmap = nullptr;
+    std::wstring text;
+    DetailList details;
+    bool loaded = false;
+
+    ~CompareSide() {
+        if (bitmap) {
+            DeleteObject(bitmap);
+        }
+    }
+};
+
+bool ReadSmallPicture(IWICImagingFactory* factory,
+                      const std::wstring& path,
+                      int maxSide,
+                      std::vector<BYTE>& pixels,
+                      SIZE& size,
+                      UINT& width,
+                      UINT& height);
+bool IsComparablePhoto(const std::wstring& path);
+
+// A photo itself, also where Windows only shows icons. None if it isn't one
+// that can be read.
+HBITMAP ReadPhotoBitmap(const std::wstring& path, int maxSide) {
+    ComPtr<IWICImagingFactory> factory;
+    std::vector<BYTE> pixels;
+    SIZE size = {};
+    UINT width = 0;
+    UINT height = 0;
+    if (!IsComparablePhoto(path) ||
+        FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.Put()))) ||
+        !ReadSmallPicture(factory.Get(), path, maxSide, pixels, size, width,
+                          height)) {
+        return nullptr;
+    }
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size.cx;
+    info.bmiHeader.biHeight = -size.cy;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bitmap =
+        CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bitmap) {
+        for (size_t i = 3; i < pixels.size(); i += 4) {
+            pixels[i] = 255;  // Nothing is see-through
+        }
+        memcpy(bits, pixels.data(), pixels.size());
+    }
+    return bitmap;
+}
+
+// Reading files for the window happens in the background. This tells when
+// it's done, because a file that's being read can't be moved.
+struct CompareWork {
+    std::atomic<bool> cancel{false};
+    std::atomic<int> running{0};
+};
+
+struct CompareRow {
+    std::wstring label;
+    std::wstring value[2];
+    int badge = -1;  // Which side has one
+    std::wstring badgeText;
+};
+
+struct CompareDialog {
+    const std::vector<Clash>* clashes = nullptr;
+    std::vector<ConflictChoice>* choices = nullptr;
+    std::wstring destinationName;
+    bool move = false;
+
+    HWND window = nullptr;
+    HWND keepBoth = nullptr;
+    HWND all = nullptr;
+    HWND back = nullptr;
+    HFONT nameFont = nullptr;
+    size_t current = 0;
+    bool forAll = false;
+    UINT generation = 0;
+    std::shared_ptr<CompareWork> work;
+    std::unique_ptr<CompareSide> sides[2];
+    WIN32_FILE_ATTRIBUTE_DATA info[2] = {};
+    std::wstring type[2];
+    bool folder[2] = {};
+    std::wstring verdict;
+    std::vector<CompareRow> rows;
+    int previewSize = 0;
+    bool accepted = false;
+    bool done = false;
+};
+
+ULONGLONG CompareSize(const CompareDialog& dialog, int side) {
+    return (static_cast<ULONGLONG>(dialog.info[side].nFileSizeHigh) << 32) |
+           dialog.info[side].nFileSizeLow;
+}
+
+ULONGLONG CompareTime(const CompareDialog& dialog, int side) {
+    const FILETIME& time = dialog.info[side].ftLastWriteTime;
+    return (static_cast<ULONGLONG>(time.dwHighDateTime) << 32) |
+           time.dwLowDateTime;
+}
+
+// 0 for the left one, 1 for the right one, -1 for neither.
+int CompareNewer(const CompareDialog& dialog) {
+    // USB sticks keep times to 2 seconds.
+    constexpr ULONGLONG kClose = 2 * 10000000ULL;
+    ULONGLONG left = CompareTime(dialog, 0);
+    ULONGLONG right = CompareTime(dialog, 1);
+    return left > right + kClose ? 0 : right > left + kClose ? 1 : -1;
+}
+
+int CompareLarger(const CompareDialog& dialog) {
+    ULONGLONG left = CompareSize(dialog, 0);
+    ULONGLONG right = CompareSize(dialog, 1);
+    return left > right ? 0 : right > left ? 1 : -1;
+}
+
+void BuildCompareRows(CompareDialog& dialog) {
+    dialog.rows.clear();
+    bool folders = dialog.folder[0] || dialog.folder[1];
+    dialog.rows.push_back({L"Type", {dialog.type[0], dialog.type[1]}, -1, L""});
+    if (!folders) {
+        CompareRow size = {L"Size",
+                           {FormatBytes(CompareSize(dialog, 0)),
+                            FormatBytes(CompareSize(dialog, 1))},
+                           CompareLarger(dialog),
+                           L"Larger"};
+        if (size.badge >= 0 && size.value[0] == size.value[1]) {
+            // Too close to tell from the rounded sizes
+            ULONGLONG gap = CompareSize(dialog, size.badge) -
+                            CompareSize(dialog, 1 - size.badge);
+            size.value[size.badge] += L" (+" + FormatBytes(gap) + L")";
+        }
+        dialog.rows.push_back(std::move(size));
+    }
+    dialog.rows.push_back({L"Modified",
+                           {FormatFileTime(CompareTime(dialog, 0)),
+                            FormatFileTime(CompareTime(dialog, 1))},
+                           CompareNewer(dialog),
+                           L"Newer"});
+    // The other details, like dimensions, next to each other
+    for (int side = 0; side < 2; side++) {
+        if (!dialog.sides[side]) {
+            continue;
+        }
+        for (const auto& [label, value] : dialog.sides[side]->details) {
+            auto row = std::find_if(
+                dialog.rows.begin(), dialog.rows.end(),
+                [&](const CompareRow& r) { return r.label == label; });
+            if (row != dialog.rows.end()) {
+                if (row->value[side].empty()) {
+                    row->value[side] = value;
+                }
+                continue;
+            }
+            CompareRow added;
+            added.label = label;
+            added.value[side] = value;
+            dialog.rows.push_back(std::move(added));
+        }
+    }
+    if (dialog.rows.size() > kCompareRows) {
+        dialog.rows.resize(kCompareRows);
+    }
+}
+
+// Has to be downloaded before it can be read, like some files in OneDrive.
+bool IsOnlineOnly(DWORD attributes) {
+    constexpr DWORD kRecallOnOpen = 0x00040000;
+    constexpr DWORD kRecallOnDataAccess = 0x00400000;
+    return attributes &
+           (FILE_ATTRIBUTE_OFFLINE | kRecallOnOpen | kRecallOnDataAccess);
+}
+
+std::wstring CompareDifference(const CompareDialog& dialog) {
+    int newer = CompareNewer(dialog);
+    int larger = CompareLarger(dialog);
+    if (newer < 0 && larger < 0) {
+        return L"";
+    }
+    int side = newer >= 0 ? newer : larger;
+    std::wstring text = side == 0 ? L" The one on the left is "
+                                  : L" The one on the right is ";
+    if (newer >= 0) {
+        text += L"newer";
+        if (larger >= 0) {
+            text += larger == newer ? L" and larger" : L" but smaller";
+        }
+    } else {
+        text += L"larger";
+    }
+    return text + L".";
+}
+
+void StopCompareWork(CompareDialog& dialog) {
+    if (!dialog.work) {
+        return;
+    }
+    dialog.work->cancel = true;
+    // Making a picture of a large video can take a moment. Don't wait forever.
+    HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    for (int i = 0; dialog.work->running > 0 && i < 300; i++) {
+        Sleep(10);
+    }
+    SetCursor(old);
+    dialog.work.reset();
+}
+
+// Shows a pair of files and starts reading them.
+void ShowClash(CompareDialog& dialog, size_t index) {
+    if (dialog.work) {
+        dialog.work->cancel = true;
+    }
+    dialog.current = index;
+    dialog.generation++;
+    const Clash& clash = (*dialog.clashes)[index];
+    const std::wstring paths[2] = {clash.source, clash.destination};
+    bool readable = true;
+    for (int side = 0; side < 2; side++) {
+        dialog.sides[side].reset();
+        dialog.info[side] = {};
+        GetFileAttributesExW(paths[side].c_str(), GetFileExInfoStandard,
+                             &dialog.info[side]);
+        DWORD attributes = dialog.info[side].dwFileAttributes;
+        dialog.folder[side] = attributes & FILE_ATTRIBUTE_DIRECTORY;
+        readable = readable && !IsOnlineOnly(attributes);
+        SHFILEINFOW file = {};
+        SHGetFileInfoW(paths[side].c_str(), attributes, &file, sizeof(file),
+                       SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
+        dialog.type[side] = file.szTypeName;
+    }
+    BuildCompareRows(dialog);
+
+    bool check = false;
+    if (dialog.folder[0] && dialog.folder[1]) {
+        dialog.verdict =
+            L"Replace puts everything in one folder. Files in it with the same "
+            L"name are replaced.";
+    } else if (dialog.folder[0] != dialog.folder[1]) {
+        dialog.verdict = L"One is a folder and the other is a file.";
+    } else if (CompareSize(dialog, 0) != CompareSize(dialog, 1)) {
+        dialog.verdict = L"The files are different." + CompareDifference(dialog);
+    } else if (!readable) {
+        dialog.verdict = L"They have the same size." + CompareDifference(dialog);
+    } else {
+        dialog.verdict = L"Checking if they're the same...";
+        check = true;
+    }
+
+    // Several at once can still be running, if someone clicks fast.
+    auto work = std::make_shared<CompareWork>();
+    if (dialog.work) {
+        StopCompareWork(dialog);
+    }
+    dialog.work = work;
+    HWND window = dialog.window;
+    UINT generation = dialog.generation;
+    int size = dialog.previewSize;
+    for (int side = 0; side < 2; side++) {
+        bool text = !dialog.folder[side] && readable &&
+                    LooksLikeTextFile(PathFindExtensionW(paths[side].c_str()));
+        bool photo = !dialog.folder[side] && readable;
+        work->running++;
+        std::thread([=, path = paths[side]] {
+            HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            auto result = std::make_unique<CompareSide>();
+            result->generation = generation;
+            result->index = side;
+            result->loaded = true;
+            {
+                ComPtr<IShellItem2> item;
+                ComPtr<IShellItemImageFactory> factory;
+                if (text && ReadTextPreview(path, result->text)) {
+                    result->text.resize(
+                        std::min<size_t>(result->text.size(), 6000));
+                } else {
+                    result->text.clear();
+                }
+                if (photo && !work->cancel) {
+                    result->bitmap = ReadPhotoBitmap(path, size);
+                }
+                if (SUCCEEDED(SHCreateItemFromParsingName(
+                        path.c_str(), nullptr, IID_PPV_ARGS(item.Put())))) {
+                    if (result->text.empty() && !result->bitmap &&
+                        !work->cancel &&
+                        SUCCEEDED(item->QueryInterface(
+                            IID_PPV_ARGS(factory.Put()))) &&
+                        SUCCEEDED(factory->GetImage(
+                            {size, size},
+                            SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+                            &result->bitmap))) {
+                        FixBitmapAlpha(result->bitmap);
+                    }
+                    if (!work->cancel) {
+                        ReadPreviewDetails(item.Get(), result->details, false);
+                    }
+                }
+            }
+            if (SUCCEEDED(init)) {
+                CoUninitialize();
+            }
+            if (!work->cancel &&
+                PostMessageW(window, kCompareLoaded, 0,
+                             reinterpret_cast<LPARAM>(result.get()))) {
+                result.release();
+            }
+            work->running--;
+        }).detach();
+    }
+    if (check) {
+        work->running++;
+        std::thread([=, a = paths[0], b = paths[1]] {
+            filecheck::Comparison c =
+                filecheck::CompareFiles(a, b, work->cancel, nullptr);
+            if (!work->cancel) {
+                PostMessageW(window, kCompareChecked, generation,
+                             static_cast<LPARAM>(c.result));
+            }
+            work->running--;
+        }).detach();
+    }
+
+    size_t left = dialog.clashes->size() - index - 1;
+    if (left > 0) {
+        std::wstring label =
+            left == 1 ? L"Do the same for the other one"
+                      : L"Do the same for the other " + std::to_wstring(left);
+        SetWindowTextW(dialog.all, label.c_str());
+    }
+    ShowWindow(dialog.all, left > 0 ? SW_SHOWNA : SW_HIDE);
+    InvalidateRect(dialog.window, nullptr, TRUE);
+    SetFocus(dialog.keepBoth);
+}
+
+void ChooseInCompare(CompareDialog& dialog, ConflictChoice choice) {
+    std::vector<ConflictChoice>& choices = *dialog.choices;
+    choices[dialog.current] = choice;
+    if (!dialog.forAll && dialog.current + 1 < choices.size()) {
+        ShowClash(dialog, dialog.current + 1);
+        return;
+    }
+    std::fill(choices.begin() + static_cast<ptrdiff_t>(dialog.current),
+              choices.end(), choice);
+    dialog.accepted = true;
+    dialog.done = true;
+}
+
+int CompareButtonsTop(const RECT& client) {
+    return client.bottom - S(18) - S(34);
+}
+
+void PaintCompareCard(CompareDialog& dialog, HDC dc, RECT card, int side) {
+    COLORREF inside = g.dark ? g.colors.window : g.colors.editBackground;
+    HBRUSH background = CreateSolidBrush(inside);
+    HPEN pen = CreatePen(PS_INSIDEFRAME, 1, g.colors.border);
+    HGDIOBJ oldBrush = SelectObject(dc, background);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    RoundRect(dc, card.left, card.top, card.right, card.bottom, S(12), S(12));
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(background);
+
+    int pad = S(14);
+    const Clash& clash = (*dialog.clashes)[dialog.current];
+    std::wstring heading;
+    if (side == 0) {
+        std::wstring parent = ParentPath(clash.source);
+        heading = std::wstring(dialog.move ? L"Moving from " : L"Copying from ") +
+                  PathFindFileNameW(parent.c_str());
+    } else {
+        heading = L"Already in " + dialog.destinationName;
+    }
+    RECT title = {card.left + pad, card.top + S(10), card.right - pad,
+                  card.top + S(10) + g.textHeight + S(4)};
+    HGDIOBJ oldFont = SelectObject(dc, g.boldFont);
+    SetTextColor(dc, g.colors.text);
+    DrawTextW(dc, heading.c_str(), -1, &title,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+    SelectObject(dc, g.textFont);
+
+    int rowHeight = g.textHeight + S(6);
+    int rowsTop = card.bottom - S(10) -
+                  std::max(4, static_cast<int>(dialog.rows.size())) * rowHeight;
+    RECT area = {card.left + pad, title.bottom + S(8), card.right - pad,
+                 rowsTop - S(10)};
+    const CompareSide* loaded = dialog.sides[side].get();
+    if (!loaded) {
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, L"Loading...", -1, &area,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (!loaded->text.empty()) {
+        SelectObject(dc, g.monoFont);
+        SetTextColor(dc, g.colors.text);
+        int saved = SaveDC(dc);
+        IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+        DrawTextW(dc, loaded->text.c_str(), -1, &area,
+                  DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS);
+        RestoreDC(dc, saved);
+        SelectObject(dc, g.textFont);
+    } else if (loaded->bitmap) {
+        BITMAP info = {};
+        GetObjectW(loaded->bitmap, sizeof(info), &info);
+        int width = info.bmWidth;
+        int height = std::abs(info.bmHeight);
+        int areaWidth = area.right - area.left;
+        int areaHeight = area.bottom - area.top;
+        if (width > 0 && height > 0 && areaWidth > 0 && areaHeight > 0) {
+            double scale = std::min({1.0, areaWidth / static_cast<double>(width),
+                                     areaHeight / static_cast<double>(height)});
+            int drawWidth = std::max(1, static_cast<int>(width * scale));
+            int drawHeight = std::max(1, static_cast<int>(height * scale));
+            HDC memory = CreateCompatibleDC(dc);
+            HGDIOBJ old = SelectObject(memory, loaded->bitmap);
+            SetStretchBltMode(dc, HALFTONE);
+            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            AlphaBlend(dc, area.left + (areaWidth - drawWidth) / 2,
+                       area.top + (areaHeight - drawHeight) / 2, drawWidth,
+                       drawHeight, memory, 0, 0, width, height, blend);
+            SelectObject(memory, old);
+            DeleteDC(memory);
+        }
+    }
+
+    int y = rowsTop;
+    int labelWidth = std::min<int>(S(110), (card.right - card.left) / 3);
+    for (const CompareRow& row : dialog.rows) {
+        RECT label = {card.left + pad, y, card.left + pad + labelWidth,
+                      y + rowHeight};
+        RECT value = {label.right + S(8), y, card.right - pad, y + rowHeight};
+        constexpr UINT kLine = DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                               DT_END_ELLIPSIS | DT_NOPREFIX;
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, row.label.c_str(), -1, &label, kLine);
+        SetTextColor(dc, g.colors.text);
+        bool badge = row.badge == side;
+        int badgeWidth = 0;
+        if (badge) {
+            badgeWidth = MeasureLine(g.textFont, row.badgeText).cx + S(14);
+            value.right -= badgeWidth + S(8);
+        }
+        std::wstring text = row.value[side].empty() ? L"\x2013" : row.value[side];
+        DrawTextW(dc, text.c_str(), -1, &value, kLine);
+        if (badge) {
+            int left = std::min<int>(
+                value.left + MeasureLine(g.textFont, text).cx + S(8),
+                value.right + S(8));
+            RECT chip = {left, y + S(1), left + badgeWidth, y + rowHeight - S(1)};
+            HBRUSH fill = CreateSolidBrush(
+                MixColors(inside, g.colors.accent, 0.25));
+            HGDIOBJ previousBrush = SelectObject(dc, fill);
+            HGDIOBJ previousPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            RoundRect(dc, chip.left, chip.top, chip.right + 1, chip.bottom + 1,
+                      S(8), S(8));
+            SelectObject(dc, previousPen);
+            SelectObject(dc, previousBrush);
+            DeleteObject(fill);
+            DrawTextW(dc, row.badgeText.c_str(), -1, &chip,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        y += rowHeight;
+    }
+    SelectObject(dc, oldFont);
+}
+
+// Where the cards go. The text above them takes two lines.
+void CompareCards(const RECT& client, RECT cards[2]) {
+    int margin = S(20);
+    int gap = S(14);
+    int top = S(16) + g.textHeight * 4 / 3 + S(8) + g.textHeight + S(16);
+    int bottom = CompareButtonsTop(client) - S(16);
+    int width = (client.right - 2 * margin - gap) / 2;
+    cards[0] = {margin, top, margin + width, bottom};
+    cards[1] = {client.right - margin - width, top, client.right - margin,
+                bottom};
+}
+
+void PaintCompare(CompareDialog& dialog, HDC target, const RECT& rc) {
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1L, rc.right),
+                                            std::max(1L, rc.bottom));
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+    FillRect(dc, &rc, g.barBrush);
+    SetBkMode(dc, TRANSPARENT);
+    int margin = S(20);
+    size_t count = dialog.clashes->size();
+    int nameHeight = g.textHeight * 4 / 3 + S(4);
+    RECT name = {margin, S(16), rc.right - margin, S(16) + nameHeight};
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    if (count > 1) {
+        std::wstring place = std::to_wstring(dialog.current + 1) + L" of " +
+                             std::to_wstring(count);
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, place.c_str(), -1, &name,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        name.right -= MeasureLine(g.textFont, place).cx + S(16);
+    }
+    SelectObject(dc, dialog.nameFont);
+    SetTextColor(dc, g.colors.text);
+    const Clash& clash = (*dialog.clashes)[dialog.current];
+    DrawTextW(dc, PathFindFileNameW(clash.source.c_str()), -1, &name,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+    SelectObject(dc, g.textFont);
+    RECT verdict = {margin, name.bottom + S(4), rc.right - margin,
+                    name.bottom + S(4) + g.textHeight + S(4)};
+    SetTextColor(dc, g.colors.subtle);
+    DrawTextW(dc, dialog.verdict.c_str(), -1, &verdict,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+    RECT cards[2];
+    CompareCards(rc, cards);
+    for (int side = 0; side < 2; side++) {
+        PaintCompareCard(dialog, dc, cards[side], side);
+    }
+    SelectObject(dc, oldFont);
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+LRESULT CALLBACK CompareWndProc(HWND hWnd,
+                                UINT uMsg,
+                                WPARAM wParam,
+                                LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog = reinterpret_cast<CompareDialog*>(
+        GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            PaintCompare(*dialog, dc, rc);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+
+        case WM_SETFOCUS:
+            // Back from another program
+            SetFocus(dialog->keepBoth);
+            return 0;
+
+        case kCompareLoaded: {
+            std::unique_ptr<CompareSide> side(
+                reinterpret_cast<CompareSide*>(lParam));
+            if (side->generation == dialog->generation) {
+                int index = side->index;
+                dialog->sides[index] = std::move(side);
+                BuildCompareRows(*dialog);
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case kCompareChecked:
+            if (wParam == dialog->generation) {
+                switch (static_cast<filecheck::Compared>(lParam)) {
+                    case filecheck::Compared::Same:
+                        dialog->verdict = L"These two files are exactly the same.";
+                        break;
+                    case filecheck::Compared::SameFile:
+                        dialog->verdict =
+                            L"These are two names for one and the same file.";
+                        break;
+                    case filecheck::Compared::Failed:
+                        dialog->verdict =
+                            L"Couldn't read them to check if they're the same.";
+                        break;
+                    default:
+                        dialog->verdict = L"The files are different." +
+                                          CompareDifference(*dialog);
+                }
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_COMMAND:
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            switch (LOWORD(wParam)) {
+                case ID_COMPARE_KEEP_BOTH:
+                    ChooseInCompare(*dialog, ConflictChoice::KeepBoth);
+                    return 0;
+                case ID_COMPARE_REPLACE:
+                    ChooseInCompare(*dialog, ConflictChoice::Replace);
+                    return 0;
+                case ID_COMPARE_SKIP:
+                    ChooseInCompare(*dialog, ConflictChoice::Skip);
+                    return 0;
+                case ID_COMPARE_ALL:
+                    dialog->forAll = !dialog->forAll;
+                    SetPropW(dialog->all, L"glyph",
+                             reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(
+                                 dialog->forAll ? 0xE73A : 0xE739)));
+                    InvalidateRect(dialog->all, nullptr, FALSE);
+                    return 0;
+                case ID_COMPARE_BACK:
+                    if (dialog->current > 0) {
+                        ShowClash(*dialog, dialog->current - 1);
+                    } else {
+                        dialog->done = true;
+                    }
+                    return 0;
+            }
+            break;
+
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows them side by side, one pair at a time, and asks what to do with each.
+// False to go back to the question before it.
+bool CompareClashes(const std::vector<Clash>& clashes,
+                    const std::wstring& destinationName,
+                    bool move,
+                    std::vector<ConflictChoice>& choices) {
+    if (clashes.empty()) {
+        return false;
+    }
+    choices.assign(clashes.size(), ConflictChoice::Skip);
+    CompareDialog dialog;
+    dialog.clashes = &clashes;
+    dialog.choices = &choices;
+    dialog.destinationName = destinationName;
+    dialog.move = move;
+
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfHeight = font.lfHeight * 4 / 3;
+    font.lfWeight = FW_SEMIBOLD;
+    dialog.nameFont = CreateFontIndirectW(&font);
+
+    // Large enough to see the pictures, but inside the screen
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    MONITORINFO monitor = {sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST),
+                    &monitor);
+    const RECT& work = monitor.rcWork;
+    int width = std::clamp<int>((owner.right - owner.left) * 7 / 10, S(760),
+                                S(1300));
+    int height = std::clamp<int>((owner.bottom - owner.top) * 8 / 10, S(560),
+                                 S(900));
+    width = std::min<int>(width, work.right - work.left);
+    height = std::min<int>(height, work.bottom - work.top);
+    int x = std::clamp<int>(
+        owner.left + (owner.right - owner.left - width) / 2, work.left,
+        work.right - width);
+    int y = std::clamp<int>(
+        owner.top + (owner.bottom - owner.top - height) / 2, work.top,
+        work.bottom - height);
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kCompareClass, L"Compare",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, y, width,
+        height, g.main, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        DeleteObject(dialog.nameFont);
+        return false;
+    }
+    BOOL dark = g.dark;
+    DwmSetWindowAttribute(dialog.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+
+    RECT client;
+    GetClientRect(dialog.window, &client);
+    int top = CompareButtonsTop(client);
+    auto add = [&](int id, WCHAR glyph, PCWSTR label, PCWSTR tooltip) {
+        HWND button = CreateButton(dialog.window, id, glyph, label, tooltip);
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+        return button;
+    };
+    dialog.keepBoth = add(ID_COMPARE_KEEP_BOTH, kGlyphCopy, L"Keep both",
+                          L"Add a number to the new one's name");
+    SetPropW(dialog.keepBoth, L"primary", reinterpret_cast<HANDLE>(1));
+    HWND replace = add(ID_COMPARE_REPLACE, 0xE73E, L"Replace",
+                       L"The left one takes the place of the right one");
+    HWND skip = add(ID_COMPARE_SKIP, 0xE7A7, L"Skip",
+                    L"Leave both where they are");
+    dialog.all = add(ID_COMPARE_ALL, 0xE739, L"Do the same for the other 9999",
+                     nullptr);
+    dialog.back = add(ID_COMPARE_BACK, kGlyphBack, L"Back", nullptr);
+    int right = client.right - S(20);
+    for (HWND button : {skip, replace, dialog.keepBoth}) {
+        int buttonWidth = std::max(LabelButtonWidth(button), S(96));
+        right -= buttonWidth;
+        SetWindowPos(button, nullptr, right, top, buttonWidth, S(34),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        right -= S(8);
+    }
+    int left = S(20);
+    for (HWND button : {dialog.back, dialog.all}) {
+        int buttonWidth = LabelButtonWidth(button);
+        SetWindowPos(button, nullptr, left, top, buttonWidth, S(34),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        left += buttonWidth + S(8);
+    }
+    RECT cards[2];
+    CompareCards(client, cards);
+    dialog.previewSize = std::clamp<int>(
+        std::max(cards[0].right - cards[0].left, cards[0].bottom - cards[0].top),
+        S(96), 1600);
+
+    EnableWindow(g.main, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    ShowClash(dialog, 0);
+
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            IsChild(dialog.window, msg.hwnd)) {
+            // Holding it down mustn't answer for one file after another.
+            if (!(HIWORD(msg.lParam) & KF_REPEAT)) {
+                SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            }
+            continue;
+        }
+        if (IsDialogMessageW(dialog.window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    StopCompareWork(dialog);
+    MSG late;
+    while (PeekMessageW(&late, dialog.window, kCompareLoaded, kCompareLoaded,
+                        PM_REMOVE)) {
+        delete reinterpret_cast<CompareSide*>(late.lParam);
+    }
+    EnableWindow(g.main, TRUE);
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.nameFont);
+    SetActiveWindow(g.main);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+        return false;
+    }
+    return dialog.accepted;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -23432,6 +24270,11 @@ bool RegisterClasses() {
     conflict.hInstance = g.instance;
     conflict.hCursor = LoadCursor(nullptr, IDC_ARROW);
     conflict.lpszClassName = kConflictClass;
+    if (!RegisterClassExW(&conflict)) {
+        return false;
+    }
+    conflict.lpfnWndProc = CompareWndProc;
+    conflict.lpszClassName = kCompareClass;
     return RegisterClassExW(&conflict) != 0;
 }
 
