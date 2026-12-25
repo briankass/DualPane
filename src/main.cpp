@@ -134,6 +134,7 @@ enum : UINT {
     IDM_JUMP,
     IDM_SHOW_INBOX,
     IDM_RECENT,
+    IDM_DROP_REPORT,
     IDM_DUPLICATES,
     IDM_SIMILAR,
     IDM_SIZES,
@@ -6335,6 +6336,7 @@ void ShowAbout() {
 }
 
 void AppendMenuItem(HMENU menu, UINT id, PCWSTR text, bool checked, bool radio);
+void ShowDropReport();
 
 void ShowMoreMenu() {
     HMENU menu = CreatePopupMenu();
@@ -6356,6 +6358,7 @@ void ShowMoreMenu() {
     AppendMenuItem(menu, IDM_CLASSIC_MENU, L"Use the classic right-click menu",
                    g.classicMenu, false);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_DROP_REPORT, L"Drag and drop report");
     AppendMenuW(menu, MF_STRING, IDM_GITHUB, L"DualPane on GitHub");
     AppendMenuW(menu, MF_STRING, IDM_ABOUT, L"About DualPane");
 
@@ -6384,6 +6387,9 @@ void ShowMoreMenu() {
             break;
         case IDM_JUMP:
             FocusSearchBox(ActivePane());
+            break;
+        case IDM_DROP_REPORT:
+            ShowDropReport();
             break;
         case IDM_RECENT:
             ShowRecentFiles(ActivePane());
@@ -7937,6 +7943,7 @@ struct PaneDrop {
     bool move = false;
 };
 std::unique_ptr<PaneDrop> g_paneDrop;
+std::wstring g_dropReport;  // What happened to the last one
 
 void FinishPaneDrop() {
     std::unique_ptr<PaneDrop> drop = std::move(g_paneDrop);
@@ -7969,8 +7976,10 @@ void FinishPaneDrop() {
     }
 }
 
-// Whether the mouse is certainly not on an item with this name.
-bool IsAwayFromItem(HWND view, POINT point, const std::wstring& name) {
+// The names of what's under the mouse in a folder view. False if that can't be
+// told. In a list with columns the mouse is on a cell, which is called like its
+// column. The row around it has the item's name.
+bool NamesUnderMouse(HWND view, POINT point, std::vector<std::wstring>& names) {
     using FromWindow = HRESULT(WINAPI*)(HWND, DWORD, REFIID, void**);
     static const auto fromWindow =
         reinterpret_cast<FromWindow>(reinterpret_cast<void*>(GetProcAddress(
@@ -7982,51 +7991,63 @@ bool IsAwayFromItem(HWND view, POINT point, const std::wstring& name) {
                           reinterpret_cast<void**>(at.Put())))) {
         return false;
     }
-    // From the whole view down to the smallest thing under the mouse. None of
-    // them may be the item.
-    for (int depth = 0; depth < 20; depth++) {
-        VARIANT child;
-        VariantInit(&child);
-        if (FAILED(at->accHitTest(point.x, point.y, &child))) {
+    // Down to the smallest thing under the mouse
+    long child = CHILDID_SELF;
+    for (int depth = 0;; depth++) {
+        VARIANT hit;
+        VariantInit(&hit);
+        if (depth == 20 || FAILED(at->accHitTest(point.x, point.y, &hit))) {
             return false;
         }
-        bool deeper = child.vt == VT_DISPATCH && child.pdispVal;
-        ComPtr<IAccessible> next;
-        if (deeper) {
-            child.pdispVal->QueryInterface(IID_IAccessible,
-                                           reinterpret_cast<void**>(next.Put()));
-            VariantClear(&child);
+        if (hit.vt == VT_DISPATCH && hit.pdispVal) {
+            ComPtr<IAccessible> next;
+            hit.pdispVal->QueryInterface(IID_IAccessible,
+                                         reinterpret_cast<void**>(next.Put()));
+            VariantClear(&hit);
             if (!next) {
                 return false;
             }
-        } else if (child.vt != VT_I4) {
-            VariantClear(&child);
-            return child.vt == VT_EMPTY && depth > 0;
-        } else if (child.lVal == CHILDID_SELF) {
-            return true;
+            at = std::move(next);
+            continue;
         }
-        VARIANT self;
-        self.vt = VT_I4;
-        self.lVal = deeper ? CHILDID_SELF : child.lVal;
-        BSTR found = nullptr;
-        VARIANT role;
-        VariantInit(&role);
-        IAccessible* object = deeper ? next.Get() : at.Get();
-        object->get_accRole(self, &role);
-        object->get_accName(self, &found);
-        bool same = found && role.vt == VT_I4 &&
-                    role.lVal != ROLE_SYSTEM_LIST &&
-                    role.lVal != ROLE_SYSTEM_PANE &&
-                    role.lVal != ROLE_SYSTEM_CLIENT &&
-                    role.lVal != ROLE_SYSTEM_WINDOW &&
-                    _wcsicmp(found, name.c_str()) == 0;
-        SysFreeString(found);
-        VariantClear(&role);
-        if (same) {
+        if (hit.vt != VT_I4) {
+            VariantClear(&hit);
             return false;
         }
-        if (!deeper) {
+        child = hit.lVal;
+        break;
+    }
+    // And back up to the list
+    for (int depth = 0; depth < 20; depth++) {
+        VARIANT self;
+        self.vt = VT_I4;
+        self.lVal = child;
+        VARIANT role;
+        VariantInit(&role);
+        if (FAILED(at->get_accRole(self, &role)) || role.vt != VT_I4) {
+            VariantClear(&role);
+            return false;
+        }
+        if (role.lVal == ROLE_SYSTEM_LIST || role.lVal == ROLE_SYSTEM_PANE ||
+            role.lVal == ROLE_SYSTEM_CLIENT ||
+            role.lVal == ROLE_SYSTEM_WINDOW) {
             return true;
+        }
+        BSTR text = nullptr;
+        if (at->get_accName(self, &text) == S_OK && text && *text) {
+            names.push_back(text);
+        }
+        SysFreeString(text);
+        if (child != CHILDID_SELF) {
+            child = CHILDID_SELF;
+            continue;
+        }
+        ComPtr<IDispatch> parent;
+        ComPtr<IAccessible> next;
+        if (at->get_accParent(parent.Put()) != S_OK || !parent.Get() ||
+            FAILED(parent->QueryInterface(
+                IID_IAccessible, reinterpret_cast<void**>(next.Put())))) {
+            return false;
         }
         at = std::move(next);
     }
@@ -8066,52 +8087,108 @@ bool ReadDropDescription(IDataObject* data, DROPDESCRIPTION& description) {
     return read;
 }
 
+// What in the folder shows this name and takes files that are dropped on it.
+// Zip files, shortcuts and programs do, and their extension may be hidden.
+struct DropMatches {
+    bool folder = false;
+    bool file = false;
+};
+
+DropMatches FindDropMatches(const std::wstring& start,
+                            const std::wstring& name) {
+    DropMatches matches;
+    if (name.empty() ||
+        name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) {
+        return matches;
+    }
+    matches.folder = IsFolderPath(start + name);
+    WIN32_FIND_DATAW found = {};
+    HANDLE find = FindFirstFileW((start + name + L"*").c_str(), &found);
+    if (find == INVALID_HANDLE_VALUE) {
+        return matches;
+    }
+    do {
+        std::wstring file = found.cFileName;
+        size_t dot = file.rfind(L'.');
+        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            (_wcsicmp(file.c_str(), name.c_str()) == 0 ||
+             (dot != std::wstring::npos &&
+              _wcsicmp(file.substr(0, dot).c_str(), name.c_str()) == 0)) &&
+            TakesDrops(start + file)) {
+            matches.file = true;
+        }
+    } while (!matches.file && FindNextFileW(find, &found));
+    FindClose(find);
+    return matches;
+}
+
+// Whether there's a file or folder whose path starts like this.
+bool StartsFileName(const std::wstring& path) {
+    WIN32_FIND_DATAW found = {};
+    HANDLE find = FindFirstFileW((path + L"*").c_str(), &found);
+    if (find == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    FindClose(find);
+    return true;
+}
+
 // The folder on disk a drop on this pane goes to: the open one, or one of the
-// folders in it. Empty if that isn't certain.
+// folders in it. Empty if that isn't certain. `name` is what Windows calls it,
+// if it said so. `why` gets how that was worked out, for the report.
 std::wstring PaneDropFolder(Pane* pane,
                             HWND view,
                             POINT point,
-                            const std::wstring& name) {
+                            const std::wstring& name,
+                            std::wstring& why) {
     Pidl open = GetPaneFolder(pane);
     std::wstring path = SaveFolderPath(open.Get());
-    if (path.empty() || name.empty() || !IsFolderPath(path)) {
+    if (path.empty() || !IsFolderPath(path)) {
+        why = L"the pane's folder isn't on disk";
         return L"";
     }
     bool library = PidlName(open.Get(), SIGDN_FILESYSPATH).empty();
     std::wstring start = path.back() == L'\\' ? path : path + L"\\";
-    bool isOpen =
-        _wcsicmp(PidlName(open.Get(), SIGDN_NORMALDISPLAY).c_str(),
-                 name.c_str()) == 0;
-    if (name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) {
-        return isOpen ? path : L"";  // A drive, like "Windows (C:)"
+    std::wstring openName = PidlName(open.Get(), SIGDN_NORMALDISPLAY);
+    bool isOpen = _wcsicmp(openName.c_str(), name.c_str()) == 0;
+    DropMatches matches = FindDropMatches(start, name);
+    if (isOpen && !matches.folder && !matches.file && !library) {
+        return path;
     }
-    // Zip files and shortcuts take files too, and can show the same name.
-    bool other = false;
-    WIN32_FIND_DATAW found = {};
-    HANDLE find = FindFirstFileW((start + name + L"*").c_str(), &found);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            std::wstring file = found.cFileName;
-            size_t dot = file.rfind(L'.');
-            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                (_wcsicmp(file.c_str(), name.c_str()) == 0 ||
-                 (dot != std::wstring::npos &&
-                  _wcsicmp(file.substr(0, dot).c_str(), name.c_str()) == 0)) &&
-                TakesDrops(start + file)) {
-                other = true;
-            }
-        } while (!other && FindNextFileW(find, &found));
-        FindClose(find);
+    if (!isOpen && matches.folder && !matches.file && !library) {
+        return start + name;
     }
-    bool inside = IsFolderPath(start + name);
-    if (isOpen) {
-        // Something in it with the same name is only a problem if the mouse
-        // may be on it.
-        bool certain = (!inside && !other && !library) ||
-                       IsAwayFromItem(view, point, name);
-        return certain ? path : L"";
+    // The name alone doesn't settle it, so see what the mouse is on.
+    if (library && !isOpen) {
+        why = L"a folder in a library";
+        return L"";
     }
-    return inside && !other && !library ? start + name : L"";
+    std::vector<std::wstring> under;
+    if (!NamesUnderMouse(view, point, under)) {
+        why = L"can't tell what's under the mouse";
+        return L"";
+    }
+    for (const std::wstring& item : under) {
+        bool blocked = false;
+        if (!name.empty()) {
+            // Something in the folder has that name, and the mouse is on it.
+            blocked = _wcsicmp(item.c_str(), name.c_str()) == 0;
+        } else {
+            // Anything that takes files, or that isn't known by this name on
+            // disk, like a folder with a translated name.
+            DropMatches on = FindDropMatches(start, item);
+            blocked = on.folder || on.file || !StartsFileName(start + item);
+        }
+        if (blocked) {
+            why = L"the mouse was on \"" + item + L"\"";
+            return L"";
+        }
+    }
+    if (!isOpen && matches.file) {
+        why = L"a file with that name";
+        return L"";
+    }
+    return path;
 }
 
 // Whether the drag comes from File Explorer or the like, with files that stay
@@ -8185,8 +8262,19 @@ class PaneDropTarget final : public IDropTarget {
                         POINTL pt,
                         DWORD* effect) override {
         auto drop = std::make_unique<PaneDrop>();
-        if (rightButton_ || g_paneDrop || !(ours_ || IsFromExplorer(data)) ||
-            !Plan(data, {pt.x, pt.y}, *drop)) {
+        std::wstring why;
+        if (rightButton_) {
+            why = L"right mouse button";
+        } else if (g_paneDrop) {
+            why = L"another drop is still going on";
+        } else if (!ours_ && !IsFromExplorer(data)) {
+            why = L"from another program";
+        } else if (Plan(data, {pt.x, pt.y}, *drop, why)) {
+            why.clear();
+        }
+        g_dropReport = why.empty() ? L"handled by DualPane"
+                                   : L"left to Windows: " + why;
+        if (!why.empty()) {
             return inner_->Drop(data, keys, pt, effect);
         }
         inner_->DragLeave();
@@ -8202,21 +8290,41 @@ class PaneDropTarget final : public IDropTarget {
 
    private:
     // Only for files and folders on disk, going to a folder on disk.
-    bool Plan(IDataObject* data, POINT point, PaneDrop& drop) const {
+    // `why` gets what went wrong otherwise.
+    bool Plan(IDataObject* data,
+              POINT point,
+              PaneDrop& drop,
+              std::wstring& why) const {
         DROPDESCRIPTION description = {};
-        if ((effect_ != DROPEFFECT_COPY && effect_ != DROPEFFECT_MOVE) ||
-            !ReadDropDescription(data, description) ||
-            (description.type != DROPIMAGE_COPY &&
-             description.type != DROPIMAGE_MOVE)) {
+        if (effect_ != DROPEFFECT_COPY && effect_ != DROPEFFECT_MOVE) {
+            why = L"neither copy nor move (" + std::to_wstring(effect_) + L")";
             return false;
         }
+        // Without a description, or with an unknown one, the place of the
+        // mouse has to do.
+        bool described = ReadDropDescription(data, description);
+        if (described && description.type != DROPIMAGE_COPY &&
+            description.type != DROPIMAGE_MOVE &&
+            description.type != DROPIMAGE_INVALID &&
+            description.type != DROPIMAGE_NOIMAGE) {
+            why = L"another kind of drop (" +
+                  std::to_wstring(static_cast<int>(description.type)) + L")";
+            return false;
+        }
+        std::wstring name = described ? description.szInsert : L"";
         drop.move = effect_ == DROPEFFECT_MOVE;
-        drop.folder = PaneDropFolder(g.panes[pane_], view_, point,
-                                     description.szInsert);
+        drop.folder =
+            PaneDropFolder(g.panes[pane_], view_, point, name, why);
+        if (!why.empty()) {
+            why += L"; Windows said \"" + name + L"\"";
+        }
         ComPtr<IShellItemArray> items;
         DWORD count = 0;
-        if (drop.folder.empty() ||
-            FAILED(SHCreateShellItemArrayFromDataObject(
+        if (drop.folder.empty()) {
+            return false;
+        }
+        why = L"not only files on disk";
+        if (FAILED(SHCreateShellItemArrayFromDataObject(
                 data, IID_PPV_ARGS(items.Put()))) ||
             FAILED(items->GetCount(&count)) || count == 0) {
             return false;
@@ -8242,6 +8350,7 @@ class PaneDropTarget final : public IDropTarget {
             elsewhere |= _wcsicmp(parent.c_str(), drop.folder.c_str()) != 0;
             drop.paths.push_back(path);
         }
+        why = L"already in that folder";
         return elsewhere || !drop.move;
     }
 
@@ -8255,35 +8364,49 @@ class PaneDropTarget final : public IDropTarget {
 };
 
 // Puts a PaneDropTarget in front of the window's own drop target. OLE keeps
-// that in a window property.
-void HookDropTarget(HWND window, Pane* pane) {
+// that in a window property. If it isn't there, the view itself is one.
+constexpr WCHAR kOurDropTarget[] = L"DualPaneDropTarget";
+
+void HookDropTarget(HWND window, Pane* pane, IShellView* view) {
     constexpr WCHAR kOleTarget[] = L"OleDropTargetInterface";
-    constexpr WCHAR kOurTarget[] = L"DualPaneDropTarget";
-    auto* target = static_cast<IDropTarget*>(GetPropW(window, kOleTarget));
-    if (!target || target == GetPropW(window, kOurTarget)) {
+    HANDLE known = GetPropW(window, kOurDropTarget);
+    ComPtr<IDropTarget> target;
+    if (auto* registered =
+            static_cast<IDropTarget*>(GetPropW(window, kOleTarget))) {
+        if (registered == known) {
+            return;
+        }
+        registered->AddRef();
+        *target.Put() = registered;
+    } else if (known || !IsWindowClass(window, L"DirectUIHWND") ||
+               FAILED(view->QueryInterface(IID_PPV_ARGS(target.Put())))) {
         return;
     }
-    auto* ours = new PaneDropTarget(pane->index, window, target);
-    ComPtr<IDropTarget> old;
-    target->AddRef();
-    *old.Put() = target;
+    auto* ours = new PaneDropTarget(pane->index, window, target.Get());
     if (SUCCEEDED(RevokeDragDrop(window))) {
         if (SUCCEEDED(RegisterDragDrop(window, ours))) {
-            SetPropW(window, kOurTarget, GetPropW(window, kOleTarget));
+            HANDLE now = GetPropW(window, kOleTarget);
+            SetPropW(window, kOurDropTarget, now ? now : window);
         } else {
-            RegisterDragDrop(window, old.Get());
+            RegisterDragDrop(window, target.Get());
         }
     }
     ours->Release();
 }
 
+struct ViewHook {
+    Pane* pane;
+    IShellView* view;
+};
+
 BOOL CALLBACK HookViewChild(HWND child, LPARAM lParam) {
     if (IsWindowClass(child, L"DirectUIHWND") ||
         IsWindowClass(child, L"DUIViewWndClassName") ||
         IsWindowClass(child, L"SysListView32")) {
+        auto* hook = reinterpret_cast<ViewHook*>(lParam);
         SetWindowSubclass(child, ViewMenuSubclassProc, 1,
-                          static_cast<DWORD_PTR>(lParam));
-        HookDropTarget(child, reinterpret_cast<Pane*>(lParam));
+                          reinterpret_cast<DWORD_PTR>(hook->pane));
+        HookDropTarget(child, hook->pane, hook->view);
     }
     return TRUE;
 }
@@ -8301,9 +8424,54 @@ void HookPaneView(Pane* pane) {
     }
     SetWindowSubclass(viewWindow, ViewMenuSubclassProc, 1,
                       reinterpret_cast<DWORD_PTR>(pane));
-    HookDropTarget(viewWindow, pane);
+    HookDropTarget(viewWindow, pane, view.Get());
+    ViewHook hook = {pane, view.Get()};
     EnumChildWindows(viewWindow, HookViewChild,
-                     reinterpret_cast<LPARAM>(pane));
+                     reinterpret_cast<LPARAM>(&hook));
+}
+
+// Shows what happened to the last drop, to find out why one was left to
+// Windows. Nothing is sent anywhere.
+void ShowDropReport() {
+    WCHAR build[32] = L"";
+    DWORD size = sizeof(build);
+    RegGetValueW(HKEY_LOCAL_MACHINE,
+                 L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                 L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, build, &size);
+    DWORD revision = 0;
+    size = sizeof(revision);
+    RegGetValueW(HKEY_LOCAL_MACHINE,
+                 L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"UBR",
+                 RRF_RT_REG_DWORD, nullptr, &revision, &size);
+    std::wstring text = L"DualPane " + ShortVersion(AppVersion()) + L", Windows " + build +
+                        L"." + std::to_wstring(revision);
+    for (Pane* pane : g.panes) {
+        ComPtr<IShellView> view;
+        HWND window = nullptr;
+        bool ready = false;
+        if (SUCCEEDED(pane->browser->GetCurrentView(
+                IID_PPV_ARGS(view.Put()))) &&
+            SUCCEEDED(view->GetWindow(&window))) {
+            EnumChildWindows(
+                window,
+                [](HWND child, LPARAM found) -> BOOL {
+                    if (GetPropW(child, kOurDropTarget)) {
+                        *reinterpret_cast<bool*>(found) = true;
+                    }
+                    return TRUE;
+                },
+                reinterpret_cast<LPARAM>(&ready));
+            ready = ready || GetPropW(window, kOurDropTarget);
+        }
+        text += pane->index == 0 ? L"\nLeft pane: " : L"\nRight pane: ";
+        text += ready ? L"ready" : L"not ready";
+    }
+    text += L"\nLast drop: " +
+            (g_dropReport.empty() ? L"none seen yet" : g_dropReport);
+    if (ShowMessage(L"Drag and drop report", text,
+                    {{kGlyphCopy, L"Copy"}, {kGlyphClose, L"Close"}}, 1) == 0) {
+        SetClipboardText(text);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -129,6 +129,10 @@ zip programs, dropping on a zip file, and dropping on a folder that has a zip
 file or shortcut of the same name next to it, or that has the same name as the
 folder it's in.
 
+If Windows' dialog shows up when it shouldn't, open **⋯ > Drag and drop report**
+right after. It says why the last drop was left to Windows. Nothing is sent
+anywhere.
+
 Sort and View apply to the active pane. The **Show** options are Windows-wide
 settings, the same ones File Explorer's View > Show menu changes, so File
 Explorer follows them too.
