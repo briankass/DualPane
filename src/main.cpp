@@ -79,6 +79,7 @@ enum : int {
     ID_RECENT,
     ID_PAIR,
     ID_FAVORITES_MENU,
+    ID_BASKET,
     ID_BACK = 2001,
     ID_FORWARD,
     ID_UP,
@@ -274,6 +275,7 @@ struct App {
     bool menuQuickShare = true;   // Quick Share button on the right-click menu
     bool menuNanaZip = true;      // NanaZip on the right-click menu
     HWND inboxButton = nullptr;   // Quick Share
+    HWND basketButton = nullptr;
     HWND recentButton = nullptr;  // On the header, with the next two
     HWND favoritesButton = nullptr;
     HWND pairButton = nullptr;
@@ -455,6 +457,9 @@ void LayoutPane(Pane* pane);
 void PaintPreview(Pane* pane, HDC dc);
 void OnPreviewReady(Pane* pane, LPARAM result);
 void TogglePreview(Pane* pane);
+bool AllInBasket(const std::vector<std::wstring>& paths);
+void ToggleInBasket(const std::vector<std::wstring>& paths);
+void HideBasketPanel(bool activateMain = true);
 void ShowSortMenu(HWND button);
 void ShowViewMenu(HWND button);
 void ShowSavedFoldersMenu(HWND button, bool pairs);
@@ -779,6 +784,7 @@ LRESULT CALLBACK ButtonHoverProc(HWND hWnd,
             RemovePropW(hWnd, L"checked");
             RemovePropW(hWnd, L"primary");
             RemovePropW(hWnd, L"compact");
+            RemovePropW(hWnd, L"filled");
             RemoveWindowSubclass(hWnd, ButtonHoverProc, 0);
             break;
     }
@@ -813,6 +819,8 @@ HWND CreateButton(HWND parent,
     return button;
 }
 
+int LabelButtonWidth(HWND button);
+
 void DrawButton(const DRAWITEMSTRUCT* dis) {
     HDC dc = dis->hDC;
     RECT rc = dis->rcItem;
@@ -823,6 +831,8 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
     FillRect(dc, &rc, g.barBrush);
     bool checked = GetPropW(dis->hwndItem, L"checked") != nullptr;
     bool primary = GetPropW(dis->hwndItem, L"primary") != nullptr && !disabled;
+    // Always with a background, and the text in the middle.
+    bool filled = GetPropW(dis->hwndItem, L"filled") != nullptr;
     if (primary) {
         // Filled with the accent color, like Windows' main buttons.
         COLORREF fill = g.colors.accent;
@@ -839,9 +849,10 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
         SelectObject(dc, oldPen);
         SelectObject(dc, oldBrush);
         DeleteObject(brush);
-    } else if ((pressed || hot || checked) && !disabled) {
+    } else if ((pressed || hot || checked || filled) && !disabled) {
         HBRUSH brush = CreateSolidBrush(
-            pressed || (hot && checked) ? g.colors.pressed : g.colors.hover);
+            pressed || (hot && (checked || filled)) ? g.colors.pressed
+                                                    : g.colors.hover);
         HGDIOBJ oldBrush = SelectObject(dc, brush);
         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
         RoundRect(dc, rc.left, rc.top, rc.right + 1, rc.bottom + 1, S(8),
@@ -885,6 +896,11 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
     if (labelLength == 0) {
         DrawTextW(dc, glyph, 1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
+        if (filled) {
+            rc.left += std::max(0, static_cast<int>(rc.right - rc.left) -
+                                       LabelButtonWidth(dis->hwndItem)) /
+                       2;
+        }
         RECT glyphRect = rc;
         glyphRect.left += S(10);
         glyphRect.right = glyphRect.left + S(18);
@@ -1672,6 +1688,8 @@ std::wstring SaveFolderPath(PCIDLIST_ABSOLUTE pidl) {
     return path;
 }
 
+std::wstring LowerText(std::wstring text);
+
 // Copies or moves items into a folder, with the usual Windows progress and
 // undo handling, and DualPane's own question when names clash. `result` gets
 // the names they have there.
@@ -1711,6 +1729,10 @@ void TransferItems(IShellItemArray* selection,
     std::vector<std::wstring> names(count);
     std::vector<bool> isFolder(count, false);
     std::vector<bool> inSameFolder(count, false);
+    // Items from different folders can have the same name as each other.
+    std::vector<bool> repeated(count, false);
+    std::set<std::wstring> seen;
+    bool anyRepeated = false;
     int conflictCount = 0;
     int sameFolderCount = 0;
     std::vector<std::wstring> sources(count);
@@ -1742,6 +1764,10 @@ void TransferItems(IShellItemArray* selection,
             continue;
         }
         sources[i] = path;
+        if (!seen.insert(LowerText(name)).second) {
+            repeated[i] = true;
+            anyRepeated = true;
+        }
         DWORD attributes = GetFileAttributesW(
             (destinationPath + L"\\" + name).c_str());
         if (attributes != INVALID_FILE_ATTRIBUTES) {
@@ -1841,7 +1867,8 @@ void TransferItems(IShellItemArray* selection,
     operation->SetOperationFlags(flags);
 
     HRESULT hr = S_OK;
-    if (conflictCount == 0 && sameFolderCount == 0 && inUse.empty()) {
+    if (conflictCount == 0 && sameFolderCount == 0 && !anyRepeated &&
+        inUse.empty()) {
         hr = move ? operation->MoveItems(selection, destination.Get())
                   : operation->CopyItems(selection, destination.Get());
         if (result) {
@@ -1873,11 +1900,14 @@ void TransferItems(IShellItemArray* selection,
                 if (choices[i] == ConflictChoice::Skip) {
                     continue;
                 }
-                if (choices[i] == ConflictChoice::KeepBoth) {
+                if (choices[i] == ConflictChoice::KeepBoth || repeated[i]) {
                     newName = NumberedName(destinationPath, names[i],
                                            isFolder[i], taken);
                 }
                 // Replacing keeps the name.
+            } else if (repeated[i]) {
+                newName =
+                    NumberedName(destinationPath, names[i], isFolder[i], taken);
             }
             ComPtr<IShellItem> item;
             if (FAILED(selection->GetItemAt(i, item.Put()))) {
@@ -7536,6 +7566,7 @@ enum : UINT {
     IDC_OPEN_OTHER_PANE,
     IDC_COPY_PATH,
     IDC_FAVORITE,
+    IDC_BASKET,
     IDC_CHOOSE_APP,
     IDC_SHOW_CLASSIC,
     IDC_ALWAYS_CLASSIC,
@@ -7551,6 +7582,7 @@ enum : UINT {
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
 
+constexpr WCHAR kGlyphBasket = 0xE7BF;
 constexpr WCHAR kGlyphCut = 0xE8C6;
 constexpr WCHAR kGlyphRename = 0xE8AC;
 constexpr WCHAR kGlyphShare = 0xE72D;
@@ -9357,6 +9389,12 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     AddCompactSeparator(menu);
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
+    if (!allPaths.empty() && allPaths.size() == count) {
+        AddCompactCommand(menu, IDC_BASKET,
+                          AllInBasket(allPaths) ? L"Remove from basket"
+                                                : L"Add to basket",
+                          kGlyphBasket, L"Ctrl+B");
+    }
     if (nanaZip && g.menuNanaZip) {
         AddMirroredEntry(menu, contextMenu.Get(), *nanaZip);
     }
@@ -9452,6 +9490,8 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         Navigate(g.panes[1 - pane->index], firstPidl.Get());
     } else if (command == IDC_COPY_PATH) {
         CopyItemPaths(items.Get());
+    } else if (command == IDC_BASKET) {
+        ToggleInBasket(allPaths);
     } else if (command == IDC_FAVORITE && firstPidl) {
         int index = FindFavorite(firstPidl.Get());
         if (index >= 0) {
@@ -10614,6 +10654,1101 @@ int FolderMatchScore(const FolderEntry& entry,
     }
     return score;
 }
+
+////////////////////////////////////////////////////////////////////////////////
+// The basket: files and folders picked in any folder, to copy or move
+// together later. It only remembers where they are. Saved in the [Basket]
+// section of DualPane.ini.
+
+constexpr WCHAR kBasketPanelClass[] = L"DualPaneBasket";
+constexpr WCHAR kBasketListClass[] = L"DualPaneBasketList";
+// lParam: BasketMeasure*
+constexpr UINT kBasketMeasured = WM_APP + 60;
+constexpr size_t kMaxBasket = 500;
+
+struct BasketItem {
+    std::wstring path;
+    bool isFolder = false;
+    int icon = -1;
+    // Looked up in the background while the panel is shown
+    bool measured = false;
+    bool found = true;
+    ULONGLONG size = 0;
+};
+
+struct BasketMeasure {
+    std::wstring path;
+    bool found = false;
+    ULONGLONG size = 0;
+};
+
+struct BasketRow {
+    int item = -1;  // -1: the name of a folder, above what's from there
+    std::wstring text;
+    int top = 0;
+    int height = 0;
+};
+
+struct Basket {
+    std::vector<BasketItem> items;
+    HWND panel = nullptr;
+    HWND list = nullptr;
+    HWND empty = nullptr;
+    HWND copy = nullptr;
+    HWND move = nullptr;
+    std::vector<BasketRow> rows;
+    int rowsHeight = 0;
+    int folders = 0;
+    int scroll = 0;
+    int hot = -1;         // Row under the mouse
+    bool hotCross = false;
+    int selected = -1;    // Row picked with the arrow keys
+    std::wstring destination;  // Name of the active pane's folder
+    RECT titleRect = {};
+    RECT destinationRect = {};
+    int lineY[2] = {};
+    std::shared_ptr<std::atomic<bool>> cancel;  // Of the measuring
+    // When clicking the button closed the panel; that click mustn't open it
+    ULONGLONG closedByButton = 0;
+} g_basket;
+
+enum : int { ID_BASKET_LIST = 1, ID_BASKET_EMPTY, ID_BASKET_COPY, ID_BASKET_MOVE };
+
+int FindInBasket(const std::wstring& path) {
+    for (size_t i = 0; i < g_basket.items.size(); i++) {
+        if (_wcsicmp(g_basket.items[i].path.c_str(), path.c_str()) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+bool AllInBasket(const std::vector<std::wstring>& paths) {
+    return !paths.empty() &&
+           std::all_of(paths.begin(), paths.end(),
+                       [](const std::wstring& path) {
+                           return FindInBasket(path) >= 0;
+                       });
+}
+
+void LoadBasket() {
+    int count =
+        GetPrivateProfileIntW(L"Basket", L"Count", 0, g.iniPath.c_str());
+    for (int i = 1; i <= count && g_basket.items.size() < kMaxBasket; i++) {
+        std::wstring buffer(33000, 0);
+        buffer.resize(GetPrivateProfileStringW(
+            L"Basket", (L"Item" + std::to_wstring(i)).c_str(), L"",
+            buffer.data(), static_cast<DWORD>(buffer.size()),
+            g.iniPath.c_str()));
+        BasketItem item;
+        item.path = buffer;
+        if (item.path.size() > 3 && item.path.back() == L'\\') {
+            item.path.pop_back();  // Marks a folder
+            item.isFolder = true;
+        }
+        if (!item.path.empty() && FindInBasket(item.path) < 0) {
+            g_basket.items.push_back(std::move(item));
+        }
+    }
+}
+
+void SaveBasket() {
+    if (g.iniPath.empty() || !EnsureUnicodeIni(g.iniPath)) {
+        return;
+    }
+    // Written in one go, as every write goes through the whole file. Windows
+    // takes up to 32,767 characters that way; the rest goes one by one.
+    std::wstring section =
+        L"Count=" + std::to_wstring(g_basket.items.size()) + L'\0';
+    size_t i = 0;
+    auto value = [](const BasketItem& item) {
+        return item.path + (item.isFolder ? L"\\" : L"");
+    };
+    for (; i < g_basket.items.size(); i++) {
+        std::wstring line = L"Item" + std::to_wstring(i + 1) + L"=" +
+                            value(g_basket.items[i]) + L'\0';
+        if (section.size() + line.size() > 30000) {
+            break;
+        }
+        section += line;
+    }
+    section += L'\0';
+    WritePrivateProfileSectionW(L"Basket", section.c_str(), g.iniPath.c_str());
+    for (; i < g_basket.items.size(); i++) {
+        WritePrivateProfileStringW(
+            L"Basket", (L"Item" + std::to_wstring(i + 1)).c_str(),
+            value(g_basket.items[i]).c_str(), g.iniPath.c_str());
+    }
+}
+
+void UpdateBasketButton() {
+    if (!g.basketButton) {
+        return;
+    }
+    std::wstring label = L"Basket";
+    if (g_basket.items.empty()) {
+        RemovePropW(g.basketButton, L"accent");
+    } else {
+        label += L" (" + std::to_wstring(g_basket.items.size()) + L")";
+        SetPropW(g.basketButton, L"accent", reinterpret_cast<HANDLE>(1));
+    }
+    if (GetWindowString(g.basketButton) != label) {
+        SetWindowTextW(g.basketButton, label.c_str());
+        if (g.panes[0] && g.panes[1]) {
+            LayoutMain();
+        }
+    }
+    InvalidateRect(g.basketButton, nullptr, FALSE);
+}
+
+void OnBasketChanged() {
+    SaveBasket();
+    UpdateBasketButton();
+}
+
+// Adds what isn't in the basket yet. Drives can't be added.
+void AddToBasket(const std::vector<std::wstring>& paths) {
+    bool added = false;
+    bool full = false;
+    for (const std::wstring& path : paths) {
+        DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || ParentPath(path).empty() ||
+            FindInBasket(path) >= 0) {
+            continue;
+        }
+        if (g_basket.items.size() >= kMaxBasket) {
+            full = true;
+            break;
+        }
+        BasketItem item;
+        item.path = path;
+        item.isFolder = attributes & FILE_ATTRIBUTE_DIRECTORY;
+        g_basket.items.push_back(std::move(item));
+        added = true;
+    }
+    if (added) {
+        OnBasketChanged();
+    }
+    if (full) {
+        ShowMessage(L"The basket is full",
+                    L"It can hold " + std::to_wstring(kMaxBasket) +
+                        L" files and folders. Some of these weren't added.",
+                    {{kGlyphClose, L"Close"}});
+    } else if (!added) {
+        MessageBeep(MB_ICONINFORMATION);
+    }
+}
+
+// Takes them out of the basket if they're all in it; otherwise adds them.
+void ToggleInBasket(const std::vector<std::wstring>& paths) {
+    if (!AllInBasket(paths)) {
+        AddToBasket(paths);
+        return;
+    }
+    for (const std::wstring& path : paths) {
+        int index = FindInBasket(path);
+        if (index >= 0) {
+            g_basket.items.erase(g_basket.items.begin() + index);
+        }
+    }
+    OnBasketChanged();
+}
+
+std::vector<std::wstring> PathsOfItems(IShellItemArray* items) {
+    std::vector<std::wstring> paths;
+    DWORD count = 0;
+    if (!items || FAILED(items->GetCount(&count))) {
+        return paths;
+    }
+    for (DWORD i = 0; i < count; i++) {
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(items->GetItemAt(i, item.Put()))) {
+            std::wstring path = FileSystemPath(item.Get());
+            if (!path.empty()) {
+                paths.push_back(std::move(path));
+            }
+        }
+    }
+    return paths;
+}
+
+std::vector<std::wstring> SelectedPaths(Pane* pane) {
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IShellItemArray> items;
+    if (pane->browser &&
+        SUCCEEDED(pane->browser->GetCurrentView(
+            IID_PPV_ARGS(folderView.Put()))) &&
+        SUCCEEDED(folderView->GetSelection(FALSE, items.Put()))) {
+        return PathsOfItems(items.Get());
+    }
+    return {};
+}
+
+// Copies or moves everything to the active pane's folder. What was moved
+// leaves the basket; what was skipped or couldn't be moved stays.
+void TransferBasket(bool move) {
+    HideBasketPanel();
+    Pane* pane = ActivePane();
+    Pidl folder = GetPaneFolder(pane);
+    std::wstring folderPath = SaveFolderPath(folder.Get());
+    auto isThere = [&](const std::wstring& path) {
+        return _wcsicmp(ParentPath(path).c_str(), folderPath.c_str()) == 0;
+    };
+    std::vector<std::wstring> paths;
+    for (const BasketItem& item : g_basket.items) {
+        if (GetFileAttributesW(item.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            paths.push_back(item.path);
+        }
+    }
+    if (paths.empty()) {
+        ShowMessage(L"Nothing to " + std::wstring(move ? L"move" : L"copy"),
+                    L"What's in the basket can't be found right now. It may "
+                    L"have been moved, renamed or deleted, or its drive isn't "
+                    L"connected.",
+                    {{kGlyphClose, L"Close"}});
+        FocusView(pane);
+        return;
+    }
+    if (move && std::all_of(paths.begin(), paths.end(), isThere)) {
+        ShowMessage(L"Already in this folder",
+                    L"Everything in the basket is already in \"" +
+                        PidlName(folder.Get(), SIGDN_NORMALDISPLAY) + L"\".",
+                    {{kGlyphClose, L"Close"}});
+        FocusView(pane);
+        return;
+    }
+    if (move) {
+        // Something from inside a folder that's in the basket too goes first.
+        std::stable_sort(paths.begin(), paths.end(),
+                         [](const std::wstring& a, const std::wstring& b) {
+                             return a.size() > b.size();
+                         });
+    }
+    TransferItems(ItemsFromPaths(paths).Get(), folder.Get(), L"the basket",
+                  move);
+    if (move) {
+        std::set<std::wstring> gone;
+        for (const std::wstring& path : paths) {
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                gone.insert(path);
+            }
+        }
+        if (!gone.empty()) {
+            std::erase_if(g_basket.items, [&](const BasketItem& item) {
+                return gone.count(item.path) || isThere(item.path);
+            });
+            OnBasketChanged();
+        }
+    }
+    FocusView(pane);
+}
+
+bool BasketPanelShown() {
+    return g_basket.panel && IsWindowVisible(g_basket.panel);
+}
+
+void HideBasketPanel(bool activateMain) {
+    if (g_basket.cancel) {
+        *g_basket.cancel = true;
+        g_basket.cancel.reset();
+    }
+    if (!BasketPanelShown()) {
+        return;
+    }
+    bool active = activateMain && GetActiveWindow() == g_basket.panel;
+    ShowWindow(g_basket.panel, SW_HIDE);
+    RemovePropW(g.basketButton, L"checked");
+    InvalidateRect(g.basketButton, nullptr, FALSE);
+    if (active) {
+        SetActiveWindow(g.main);
+    }
+}
+
+// Looks up sizes, and what's still there, without holding up the window: a
+// folder can be big, and a drive can be slow.
+void MeasureBasket() {
+    if (g_basket.cancel) {
+        *g_basket.cancel = true;
+    }
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    g_basket.cancel = cancel;
+    std::vector<std::wstring> paths;
+    for (BasketItem& item : g_basket.items) {
+        item.measured = false;
+        paths.push_back(item.path);
+    }
+    std::thread([paths, cancel, window = g.main] {
+        for (const std::wstring& path : paths) {
+            auto result = std::make_unique<BasketMeasure>();
+            result->path = path;
+            WIN32_FILE_ATTRIBUTE_DATA data = {};
+            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard,
+                                     &data)) {
+                result->found = true;
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    foldersizes::Tree tree = foldersizes::Measure(
+                        {path}, {}, *cancel, [](uint64_t) {});
+                    result->size = tree.empty() ? 0 : tree[0].size;
+                } else {
+                    result->size =
+                        (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) |
+                        data.nFileSizeLow;
+                }
+            }
+            if (*cancel) {
+                return;
+            }
+            if (PostMessageW(window, kBasketMeasured, 0,
+                             reinterpret_cast<LPARAM>(result.get()))) {
+                result.release();
+            }
+        }
+    }).detach();
+}
+
+void OnBasketMeasured(WPARAM, LPARAM lParam) {
+    std::unique_ptr<BasketMeasure> result(
+        reinterpret_cast<BasketMeasure*>(lParam));
+    int index = FindInBasket(result->path);
+    if (index < 0) {
+        return;
+    }
+    BasketItem& item = g_basket.items[index];
+    item.measured = true;
+    item.found = result->found;
+    item.size = result->size;
+    if (BasketPanelShown()) {
+        InvalidateRect(g_basket.list, nullptr, FALSE);
+        InvalidateRect(g_basket.panel, &g_basket.titleRect, FALSE);
+    }
+}
+
+// The rows of the list: what's from the same folder is kept together.
+void BuildBasketRows() {
+    g_basket.rows.clear();
+    std::vector<std::wstring> folders;
+    for (const BasketItem& item : g_basket.items) {
+        std::wstring parent = ParentPath(item.path);
+        if (std::none_of(folders.begin(), folders.end(),
+                         [&](const std::wstring& folder) {
+                             return _wcsicmp(folder.c_str(), parent.c_str()) ==
+                                    0;
+                         })) {
+            folders.push_back(parent);
+        }
+    }
+    int y = 0;
+    for (const std::wstring& folder : folders) {
+        std::wstring name = PathFindFileNameW(folder.c_str());
+        for (const std::wstring& other : folders) {
+            // Two folders with the same name: show where they are.
+            if (&other != &folder &&
+                _wcsicmp(PathFindFileNameW(other.c_str()), name.c_str()) == 0) {
+                name = folder;
+                break;
+            }
+        }
+        BasketRow header;
+        header.text = name;
+        header.top = y;
+        header.height = S(26);
+        y += header.height;
+        g_basket.rows.push_back(std::move(header));
+        for (size_t i = 0; i < g_basket.items.size(); i++) {
+            BasketItem& item = g_basket.items[i];
+            if (_wcsicmp(ParentPath(item.path).c_str(), folder.c_str()) != 0) {
+                continue;
+            }
+            if (item.icon < 0) {
+                // By the kind of file, so a drive that's gone doesn't matter
+                SHFILEINFOW info = {};
+                SHGetFileInfoW(item.path.c_str(),
+                               item.isFolder ? FILE_ATTRIBUTE_DIRECTORY
+                                             : FILE_ATTRIBUTE_NORMAL,
+                               &info, sizeof(info),
+                               SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX |
+                                   SHGFI_SMALLICON);
+                item.icon = info.iIcon;
+            }
+            BasketRow row;
+            row.item = static_cast<int>(i);
+            row.text = PathFindFileNameW(item.path.c_str());
+            row.top = y;
+            row.height = S(32);
+            y += row.height;
+            g_basket.rows.push_back(std::move(row));
+        }
+    }
+    g_basket.rowsHeight = y;
+    g_basket.folders = static_cast<int>(folders.size());
+}
+
+void ScrollBasket(int position) {
+    RECT rc;
+    GetClientRect(g_basket.list, &rc);
+    position = std::clamp(position, 0,
+                          std::max(0, g_basket.rowsHeight -
+                                          static_cast<int>(rc.bottom)));
+    g_basket.scroll = position;
+    SCROLLINFO info = {sizeof(info)};
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    info.nMax = std::max(0, g_basket.rowsHeight - 1);
+    info.nPage = rc.bottom;
+    info.nPos = position;
+    SetScrollInfo(g_basket.list, SB_VERT, &info, TRUE);
+    InvalidateRect(g_basket.list, nullptr, FALSE);
+}
+
+// Sizes the panel to what's in it, under the button.
+void LayoutBasketPanel() {
+    BuildBasketRows();
+    bool any = !g_basket.items.empty();
+    int width = S(420);
+    int margin = S(12);
+
+    RECT button;
+    GetWindowRect(g.basketButton, &button);
+    MONITORINFO monitor = {sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST),
+                    &monitor);
+    const RECT& work = monitor.rcWork;
+    int top = button.bottom + S(4);
+
+    int y = S(10);
+    int emptyWidth = LabelButtonWidth(g_basket.empty);
+    SetWindowPos(g_basket.empty, nullptr, width - S(8) - emptyWidth, y,
+                 emptyWidth, S(30),
+                 SWP_NOZORDER | SWP_NOACTIVATE |
+                     (any ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    g_basket.titleRect = {margin + S(4), y, width - S(12) - emptyWidth,
+                          y + S(30)};
+    y += S(30) + S(8);
+    g_basket.lineY[0] = y;
+    y += S(4);
+    int footer = S(4) + S(8) + S(24) + S(4) + S(34) + S(12);
+    int listHeight =
+        any ? std::min({g_basket.rowsHeight, S(420),
+                        std::max(S(90), static_cast<int>(work.bottom) - top -
+                                            y - footer - S(8))})
+            : S(60);
+    SetWindowPos(g_basket.list, nullptr, S(6), y, width - S(12), listHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    y += listHeight + S(4);
+    g_basket.lineY[1] = y;
+    if (any) {
+        y += S(8);
+        g_basket.destinationRect = {margin + S(4), y, width - margin,
+                                    y + S(24)};
+        y += S(24) + S(4);
+        int half = (width - 2 * margin - S(8)) / 2;
+        SetWindowPos(g_basket.copy, nullptr, margin, y, half, S(34),
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g_basket.move, nullptr, width - margin - half, y, half,
+                     S(34), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        y += S(34) + S(12);
+    } else {
+        ShowWindow(g_basket.copy, SW_HIDE);
+        ShowWindow(g_basket.move, SW_HIDE);
+        y += S(8);
+    }
+    int left = std::clamp<int>(
+        button.right - width + S(60), work.left,
+        std::max<int>(work.left, work.right - width - S(8)));
+    SetWindowPos(g_basket.panel, nullptr, left, top, width, y,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    g_basket.selected =
+        std::min(g_basket.selected, static_cast<int>(g_basket.rows.size()) - 1);
+    ScrollBasket(g_basket.scroll);
+    InvalidateRect(g_basket.panel, nullptr, FALSE);
+}
+
+void RemoveBasketRow(int row) {
+    if (row < 0 || row >= static_cast<int>(g_basket.rows.size()) ||
+        g_basket.rows[row].item < 0) {
+        return;
+    }
+    g_basket.items.erase(g_basket.items.begin() + g_basket.rows[row].item);
+    OnBasketChanged();
+    g_basket.hot = -1;
+    LayoutBasketPanel();
+    // Stay near it, for the next Delete.
+    if (g_basket.selected >= 0 &&
+        g_basket.rows[g_basket.selected].item < 0) {
+        g_basket.selected--;
+    }
+    if (g_basket.items.empty()) {
+        g_basket.selected = -1;
+        SetFocus(g_basket.list);
+    }
+}
+
+void ShowBasketPanel() {
+    HideSuggestions();
+    if (!g_basket.panel) {
+        g_basket.panel = CreateWindowExW(
+            WS_EX_TOOLWINDOW, kBasketPanelClass, L"Basket",
+            WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0, g.main, nullptr,
+            g.instance, nullptr);
+        if (!g_basket.panel) {
+            return;
+        }
+        g_basket.list = CreateWindowExW(
+            0, kBasketListClass, L"Files in the basket",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL, 0, 0, 0, 0,
+            g_basket.panel,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BASKET_LIST)),
+            g.instance, nullptr);
+        g_basket.copy = CreateButton(g_basket.panel, ID_BASKET_COPY,
+                                     kGlyphCopy, L"Copy here",
+                                     L"Everything stays in the basket, to copy "
+                                     L"it somewhere else too");
+        g_basket.move = CreateButton(g_basket.panel, ID_BASKET_MOVE,
+                                     kGlyphMove, L"Move here",
+                                     L"What's moved leaves the basket");
+        g_basket.empty = CreateButton(g_basket.panel, ID_BASKET_EMPTY,
+                                      kGlyphDelete, L"Empty",
+                                      L"Takes everything out of the basket. No "
+                                      L"files are deleted");
+        SetPropW(g_basket.copy, L"primary", reinterpret_cast<HANDLE>(1));
+        for (HWND button : {g_basket.copy, g_basket.move}) {
+            SetPropW(button, L"filled", reinterpret_cast<HANDLE>(1));
+        }
+        for (HWND button : {g_basket.copy, g_basket.move, g_basket.empty}) {
+            SetWindowLongPtrW(button, GWL_STYLE,
+                              GetWindowLongPtrW(button, GWL_STYLE) |
+                                  WS_TABSTOP);
+        }
+    }
+    StyleDialogWindow(g_basket.panel, true);
+    SetWindowTheme(g_basket.list, g.dark ? L"DarkMode_Explorer" : L"Explorer",
+                   nullptr);
+
+    // It has to be a folder files can go to, not search results.
+    Pidl folder = GetPaneFolder(ActivePane());
+    ComPtr<IShellItem> item;
+    SFGAOF attributes = 0;
+    bool possible =
+        folder && CanBeFavorite(folder.Get()) &&
+        !ActivePane()->inSearchResults &&
+        (!SaveFolderPath(folder.Get()).empty() ||
+         (SUCCEEDED(SHCreateItemFromIDList(folder.Get(),
+                                           IID_PPV_ARGS(item.Put()))) &&
+          SUCCEEDED(item->GetAttributes(SFGAO_DROPTARGET, &attributes)) &&
+          (attributes & SFGAO_DROPTARGET)));
+    g_basket.destination =
+        possible ? PidlName(folder.Get(), SIGDN_NORMALDISPLAY) : L"";
+    EnableWindow(g_basket.copy, possible);
+    EnableWindow(g_basket.move, possible);
+
+    g_basket.scroll = 0;
+    g_basket.hot = -1;
+    g_basket.selected = -1;
+    MeasureBasket();
+    LayoutBasketPanel();
+    SetPropW(g.basketButton, L"checked", reinterpret_cast<HANDLE>(1));
+    InvalidateRect(g.basketButton, nullptr, FALSE);
+    ShowWindow(g_basket.panel, SW_SHOW);
+    SetFocus(g_basket.list);
+}
+
+void ToggleBasketPanel() {
+    ULONGLONG closed = g_basket.closedByButton;
+    g_basket.closedByButton = 0;
+    if (BasketPanelShown()) {
+        HideBasketPanel();
+    } else if (!closed || GetTickCount64() - closed > 1000) {
+        ShowBasketPanel();
+    }
+}
+
+void PaintBasketPanel(HDC dc, const RECT& rc) {
+    FillRect(dc, &rc, g.barBrush);
+    SetBkMode(dc, TRANSPARENT);
+    HBRUSH line = CreateSolidBrush(g.colors.border);
+    for (int i = 0; i < (g_basket.items.empty() ? 1 : 2); i++) {
+        RECT divider = {S(12), g_basket.lineY[i], rc.right - S(12),
+                        g_basket.lineY[i] + std::max(1, S(1))};
+        FillRect(dc, &divider, line);
+    }
+    DeleteObject(line);
+
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfWeight = FW_SEMIBOLD;
+    HFONT bold = CreateFontIndirectW(&font);
+    HGDIOBJ oldFont = SelectObject(dc, bold);
+    auto draw = [&](const std::wstring& text, RECT& where, COLORREF color) {
+        SetTextColor(dc, color);
+        DrawTextW(dc, text.c_str(), -1, &where,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()),
+                              &size);
+        where.left += size.cx;
+    };
+
+    // Windows 11 draws a border of its own.
+    int corners = 2;  // DWMWCP_ROUND
+    if (FAILED(DwmSetWindowAttribute(g_basket.panel, kDwmCornerPreference,
+                                     &corners, sizeof(corners)))) {
+        HBRUSH border = CreateSolidBrush(g.colors.border);
+        FrameRect(dc, &rc, border);
+        DeleteObject(border);
+    }
+
+    size_t count = g_basket.items.size();
+    RECT title = g_basket.titleRect;
+    draw(count == 0 ? L"The basket is empty"
+                    : std::to_wstring(count) +
+                          (count == 1 ? L" item" : L" items"),
+         title, g.colors.text);
+    if (count > 0) {
+        ULONGLONG total = 0;
+        bool ready = true;
+        for (const BasketItem& item : g_basket.items) {
+            total += item.measured ? item.size : 0;
+            ready = ready && item.measured;
+        }
+        SelectObject(dc, g.textFont);
+        title.left += S(10);
+        draw((ready ? FormatBytes(total) : L"...") + L", from " +
+                 std::to_wstring(g_basket.folders) +
+                 (g_basket.folders == 1 ? L" folder" : L" folders"),
+             title, g.colors.subtle);
+
+        RECT where = g_basket.destinationRect;
+        if (g_basket.destination.empty()) {
+            draw(L"Open a folder in the active pane to copy or move them to.",
+                 where, g.colors.subtle);
+        } else {
+            draw(L"To the active pane: ", where, g.colors.subtle);
+            SelectObject(dc, bold);
+            draw(g_basket.destination, where, g.colors.text);
+        }
+    }
+    SelectObject(dc, oldFont);
+    DeleteObject(bold);
+}
+
+RECT BasketCrossRect(const BasketRow& row, int right) {
+    int top = row.top - g_basket.scroll;
+    return {right - S(34), top + S(3), right - S(8), top + row.height - S(3)};
+}
+
+void PaintBasketList(HDC dc, const RECT& rc) {
+    FillRect(dc, &rc, g.barBrush);
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    if (g_basket.items.empty()) {
+        RECT hint = {S(10), S(8), rc.right - S(10), rc.bottom};
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc,
+                  L"Right-click files or folders and choose \"Add to "
+                  L"basket\", press Ctrl+B, or drag them onto the Basket "
+                  L"button. Then copy or move them all at once.",
+                  -1, &hint, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        return;
+    }
+    auto fill = [&](const RECT& where, COLORREF color) {
+        HBRUSH brush = CreateSolidBrush(color);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, where.left, where.top, where.right + 1, where.bottom + 1,
+                  S(8), S(8));
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+    };
+    for (size_t i = 0; i < g_basket.rows.size(); i++) {
+        const BasketRow& row = g_basket.rows[i];
+        RECT line = {S(4), row.top - g_basket.scroll, rc.right - S(4),
+                     row.top - g_basket.scroll + row.height};
+        if (line.bottom <= 0 || line.top >= rc.bottom) {
+            continue;
+        }
+        if (row.item < 0) {
+            RECT text = {line.left + S(6), line.top + S(4), line.right - S(6),
+                         line.bottom};
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, row.text.c_str(), -1, &text,
+                      DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS |
+                          DT_NOPREFIX);
+            continue;
+        }
+        const BasketItem& item = g_basket.items[row.item];
+        bool hot = static_cast<int>(i) == g_basket.hot;
+        if (hot || static_cast<int>(i) == g_basket.selected) {
+            fill(line, g.colors.hover);
+        }
+        bool missing = item.measured && !item.found;
+        if (g.smallImages && item.icon >= 0) {
+            // Faded into the background if it's missing
+            ImageList_DrawEx(g.smallImages, item.icon, dc, line.left + S(8),
+                             line.top + (row.height - g.iconSize) / 2, 0, 0,
+                             CLR_NONE, g.colors.bar,
+                             missing ? ILD_TRANSPARENT | ILD_BLEND50
+                                     : ILD_TRANSPARENT);
+        }
+        RECT cross = BasketCrossRect(row, rc.right);
+        if (hot && g_basket.hotCross) {
+            fill(cross, g.colors.pressed);
+        }
+        DrawGlyph(dc, kGlyphClose, g.smallIconFont, cross,
+                  hot && g_basket.hotCross ? g.colors.text : g.colors.subtle);
+
+        std::wstring size = !item.measured ? L"..."
+                            : missing      ? L"Not found"
+                                           : FormatBytes(item.size);
+        SIZE extent = {};
+        GetTextExtentPoint32W(dc, size.c_str(), static_cast<int>(size.size()),
+                              &extent);
+        RECT sizeRect = {cross.left - S(8) - extent.cx, line.top,
+                         cross.left - S(8), line.bottom};
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, size.c_str(), -1, &sizeRect,
+                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
+                      DT_NOCLIP);
+        RECT text = {line.left + S(8) + g.iconSize + S(10), line.top,
+                     sizeRect.left - S(10), line.bottom};
+        SetTextColor(dc, missing ? g.colors.subtle : g.colors.text);
+        DrawTextW(dc, row.text.c_str(), -1, &text,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+    }
+    SelectObject(dc, oldFont);
+}
+
+void PaintBuffered(HWND hWnd, void (*paint)(HDC, const RECT&)) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hWnd, &ps);
+    RECT rc;
+    GetClientRect(hWnd, &rc);
+    HDC memory = CreateCompatibleDC(dc);
+    HBITMAP bitmap = CreateCompatibleBitmap(dc, std::max<int>(rc.right, 1),
+                                            std::max<int>(rc.bottom, 1));
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    paint(memory, rc);
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, memory, 0, 0, SRCCOPY);
+    SelectObject(memory, old);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    EndPaint(hWnd, &ps);
+}
+
+void SelectBasketRow(int step) {
+    int count = static_cast<int>(g_basket.rows.size());
+    int row = g_basket.selected;
+    do {
+        row += step;
+    } while (row >= 0 && row < count && g_basket.rows[row].item < 0);
+    if (row < 0 || row >= count) {
+        return;
+    }
+    g_basket.selected = row;
+    RECT rc;
+    GetClientRect(g_basket.list, &rc);
+    int top = g_basket.rows[row].top;
+    int bottom = top + g_basket.rows[row].height;
+    if (row == 1) {
+        top = 0;  // With the folder's name
+    }
+    if (top < g_basket.scroll) {
+        ScrollBasket(top);
+    } else if (bottom > g_basket.scroll + rc.bottom) {
+        ScrollBasket(bottom - rc.bottom);
+    }
+    InvalidateRect(g_basket.list, nullptr, FALSE);
+}
+
+LRESULT CALLBACK BasketListProc(HWND hWnd,
+                                UINT uMsg,
+                                WPARAM wParam,
+                                LPARAM lParam) {
+    auto setHot = [&](int row, bool cross) {
+        if (row != g_basket.hot || cross != g_basket.hotCross) {
+            g_basket.hot = row;
+            g_basket.hotCross = cross;
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+    };
+    auto hitTest = [&](bool* cross) {
+        POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        *cross = false;
+        for (size_t i = 0; i < g_basket.rows.size(); i++) {
+            const BasketRow& row = g_basket.rows[i];
+            int y = pt.y + g_basket.scroll;
+            if (row.item >= 0 && y >= row.top && y < row.top + row.height &&
+                PtInRect(&rc, pt)) {
+                RECT where = BasketCrossRect(row, rc.right);
+                *cross = PtInRect(&where, pt);
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    };
+    bool cross = false;
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            PaintBuffered(hWnd, PaintBasketList);
+            return 0;
+        case WM_GETDLGCODE:
+            return DLGC_WANTARROWS;
+        case WM_KILLFOCUS:
+            g_basket.selected = -1;
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_MOUSEMOVE: {
+            int row = hitTest(&cross);
+            setHot(row, cross);
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hWnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            setHot(-1, false);
+            return 0;
+        case WM_LBUTTONDOWN: {
+            SetFocus(hWnd);
+            int row = hitTest(&cross);
+            if (row >= 0 && cross) {
+                g_basket.selected = -1;
+                RemoveBasketRow(row);
+            } else if (row >= 0) {
+                g_basket.selected = row;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_DOWN || wParam == VK_UP) {
+                SelectBasketRow(wParam == VK_DOWN ? 1 : -1);
+            } else if (wParam == VK_DELETE) {
+                RemoveBasketRow(g_basket.selected);
+            }
+            return 0;
+        case WM_MOUSEWHEEL:
+            ScrollBasket(g_basket.scroll -
+                         GET_WHEEL_DELTA_WPARAM(wParam) * S(96) / WHEEL_DELTA);
+            return 0;
+        case WM_VSCROLL: {
+            SCROLLINFO info = {sizeof(info)};
+            info.fMask = SIF_ALL;
+            GetScrollInfo(hWnd, SB_VERT, &info);
+            int page = static_cast<int>(info.nPage);
+            int position = info.nPos;
+            switch (LOWORD(wParam)) {
+                case SB_LINEUP: position -= S(32); break;
+                case SB_LINEDOWN: position += S(32); break;
+                case SB_PAGEUP: position -= page; break;
+                case SB_PAGEDOWN: position += page; break;
+                case SB_THUMBTRACK: position = info.nTrackPos; break;
+                case SB_TOP: position = 0; break;
+                case SB_BOTTOM: position = info.nMax; break;
+            }
+            ScrollBasket(position);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+LRESULT CALLBACK BasketPanelProc(HWND hWnd,
+                                 UINT uMsg,
+                                 WPARAM wParam,
+                                 LPARAM lParam) {
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            PaintBuffered(hWnd, PaintBasketPanel);
+            return 0;
+        case WM_ACTIVATE:
+            // Clicking anywhere else closes it, as with a menu.
+            if (LOWORD(wParam) == WA_INACTIVE && BasketPanelShown()) {
+                POINT pt;
+                GetCursorPos(&pt);
+                // A click on the button comes right after this.
+                if (WindowFromPoint(pt) == g.basketButton) {
+                    g_basket.closedByButton = GetTickCount64();
+                }
+                HideBasketPanel(false);
+                // If it went to another program, the title bar has to show it.
+                if (!lParam) {
+                    SendMessageW(g.main, WM_NCACTIVATE, FALSE, 0);
+                }
+            }
+            return 0;
+        case WM_MOUSEWHEEL:
+            return SendMessageW(g_basket.list, uMsg, wParam, lParam);
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_COMMAND:
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            switch (LOWORD(wParam)) {
+                case ID_BASKET_EMPTY:
+                    g_basket.items.clear();
+                    OnBasketChanged();
+                    LayoutBasketPanel();
+                    SetFocus(g_basket.list);
+                    return 0;
+                case ID_BASKET_COPY:
+                    TransferBasket(false);
+                    return 0;
+                case ID_BASKET_MOVE:
+                    TransferBasket(true);
+                    return 0;
+            }
+            break;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Keys in the panel: Esc closes it, Enter presses the button (or copies), and
+// Tab goes around. Returns whether the message was for the panel.
+bool HandleBasketPanelMessage(MSG& msg) {
+    if (!BasketPanelShown() ||
+        (msg.hwnd != g_basket.panel && !IsChild(g_basket.panel, msg.hwnd))) {
+        return false;
+    }
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+        HideBasketPanel();
+        FocusView(ActivePane());
+        return true;
+    }
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+        HWND button = msg.hwnd == g_basket.list ? g_basket.copy : msg.hwnd;
+        if (IsWindowVisible(button) && IsWindowEnabled(button)) {
+            SendMessageW(button, BM_CLICK, 0, 0);
+        }
+        return true;
+    }
+    if (!IsDialogMessageW(g_basket.panel, &msg)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return true;
+}
+
+// Dropping files on the button adds them. They stay where they are.
+class BasketDropTarget final : public IDropTarget {
+   public:
+    BasketDropTarget() {
+        CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(helper_.Put()));
+    }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG refs = --refs_;
+        if (refs == 0) {
+            delete this;
+        }
+        return refs;
+    }
+
+    IFACEMETHODIMP DragEnter(IDataObject* data,
+                             DWORD,
+                             POINTL pt,
+                             DWORD* effect) override {
+        ComPtr<IShellItemArray> items;
+        paths_.clear();
+        if (SUCCEEDED(SHCreateShellItemArrayFromDataObject(
+                data, IID_PPV_ARGS(items.Put())))) {
+            paths_ = PathsOfItems(items.Get());
+        }
+        *effect = Effect(*effect);
+        if (helper_) {
+            POINT point = {pt.x, pt.y};
+            helper_->DragEnter(g.basketButton, data, &point, *effect);
+        }
+        if (*effect) {
+            SetPropW(g.basketButton, L"checked", reinterpret_cast<HANDLE>(1));
+            InvalidateRect(g.basketButton, nullptr, FALSE);
+        }
+        return S_OK;
+    }
+    IFACEMETHODIMP DragOver(DWORD, POINTL pt, DWORD* effect) override {
+        *effect = Effect(*effect);
+        if (helper_) {
+            POINT point = {pt.x, pt.y};
+            helper_->DragOver(&point, *effect);
+        }
+        return S_OK;
+    }
+    IFACEMETHODIMP DragLeave() override {
+        if (helper_) {
+            helper_->DragLeave();
+        }
+        EndDrag();
+        return S_OK;
+    }
+    IFACEMETHODIMP Drop(IDataObject* data,
+                        DWORD,
+                        POINTL pt,
+                        DWORD* effect) override {
+        *effect = Effect(*effect);
+        if (helper_) {
+            POINT point = {pt.x, pt.y};
+            helper_->Drop(data, &point, *effect);
+        }
+        std::vector<std::wstring> paths = std::move(paths_);
+        bool allowed = *effect != DROPEFFECT_NONE;
+        EndDrag();
+        if (allowed) {
+            AddToBasket(paths);
+        }
+        return S_OK;
+    }
+
+   private:
+    // A link, never a move: the source mustn't delete anything.
+    DWORD Effect(DWORD allowed) const {
+        if (paths_.empty()) {
+            return DROPEFFECT_NONE;
+        }
+        return allowed & DROPEFFECT_LINK ? DROPEFFECT_LINK
+                                         : allowed & DROPEFFECT_COPY;
+    }
+    void EndDrag() {
+        paths_.clear();
+        RemovePropW(g.basketButton, L"checked");
+        InvalidateRect(g.basketButton, nullptr, FALSE);
+    }
+
+    ULONG refs_ = 1;
+    ComPtr<IDropTargetHelper> helper_;
+    std::vector<std::wstring> paths_;
+};
+
+void CreateBasketButton() {
+    g.basketButton = CreateButton(
+        g.main, ID_BASKET, kGlyphBasket, L"Basket",
+        L"Collect files from several folders, then copy or move them together. "
+        L"Drag files here or press Ctrl+B to add them");
+    auto* target = new BasketDropTarget();
+    RegisterDragDrop(g.basketButton, target);
+    target->Release();
+    UpdateBasketButton();
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////
 // Search box suggestions
@@ -23353,16 +24488,17 @@ void LayoutMain() {
     CreateHeaderButtons();
 
     // [Recent] [Favorites] [Pairs] ... [Swap] [Sync] | [Update to 3.x]
-    // [Quick Share] [...]
+    // [Basket] [Quick Share] [...]
     auto visible = [](HWND button) {
         return button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE);
     };
     HWND leftButtons[] = {g.recentButton, g.favoritesButton, g.pairButton};
-    HWND rightButtons[] = {g.swapButton, g.syncButton, g.inboxButton};
+    HWND rightButtons[] = {g.swapButton, g.syncButton, g.basketButton,
+                           g.inboxButton};
     auto rightWidth = [&] {
         int total = S(8) + S(36) + S(12) + S(12);
-        for (HWND button : {g.swapButton, g.syncButton, g.inboxButton,
-                            g.updateButton}) {
+        for (HWND button : {g.swapButton, g.syncButton, g.basketButton,
+                            g.inboxButton, g.updateButton}) {
             total += visible(button) ? LabelButtonWidth(button) + S(4) : 0;
         }
         return total;
@@ -23406,6 +24542,7 @@ void LayoutMain() {
     };
     placeRight(g.moreButton, S(36));
     placeRight(g.inboxButton, LabelButtonWidth(g.inboxButton));
+    placeRight(g.basketButton, LabelButtonWidth(g.basketButton));
     placeRight(g.updateButton, LabelButtonWidth(g.updateButton));
     right -= S(5);
     g.toolbarSeparatorX = right;
@@ -24289,6 +25426,17 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             OnConvertFinished();
             return 0;
 
+        case kBasketMeasured:
+            OnBasketMeasured(wParam, lParam);
+            return 0;
+
+        case WM_NCACTIVATE:
+            // The basket's panel belongs to the window, so it stays active.
+            if (!wParam && BasketPanelShown()) {
+                return DefWindowProcW(hWnd, uMsg, TRUE, lParam);
+            }
+            break;
+
         case WM_ERASEBKGND:
             return 1;
 
@@ -24380,6 +25528,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             return 0;
 
         case WM_COMMAND:
+            if (LOWORD(wParam) == ID_BASKET) {
+                ToggleBasketPanel();
+                return 0;
+            }
             if (LOWORD(wParam) >= ID_SWAP && LOWORD(wParam) <= ID_INBOX) {
                 RunCommand(LOWORD(wParam));
                 FocusView(ActivePane());
@@ -24472,6 +25624,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
         }
 
         case WM_DPICHANGED: {
+            HideBasketPanel();
             g.dpi = HIWORD(wParam);
             UpdateFonts();
             for (Pane* pane : g.panes) {
@@ -24524,6 +25677,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             return 0;
 
         case WM_DESTROY:
+            RevokeDragDrop(g.basketButton);
             for (Pane* pane : g.panes) {
                 if (pane) {
                     DestroyPane(pane);
@@ -24669,6 +25823,12 @@ bool HandleAppKeys(const MSG& msg) {
     }
     if (ctrl && shift && !alt && key >= '1' && key <= '8') {
         SetViewMode(static_cast<int>(key - '1'));
+        return true;
+    }
+    if (ctrl && !alt && !shift && key == 'B' && !inTextBox) {
+        if (!(msg.lParam & 0x40000000)) {  // Not again while it's held down
+            ToggleInBasket(SelectedPaths(pane));
+        }
         return true;
     }
     if (ctrl && !alt && shift && key == 'D') {
@@ -24945,6 +26105,22 @@ bool RegisterClasses() {
         return false;
     }
 
+    WNDCLASSEXW basket = {sizeof(basket)};
+    basket.lpfnWndProc = BasketPanelProc;
+    basket.hInstance = g.instance;
+    basket.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    basket.lpszClassName = kBasketPanelClass;
+    basket.style = CS_DROPSHADOW;
+    if (!RegisterClassExW(&basket)) {
+        return false;
+    }
+    basket.style = 0;
+    basket.lpfnWndProc = BasketListProc;
+    basket.lpszClassName = kBasketListClass;
+    if (!RegisterClassExW(&basket)) {
+        return false;
+    }
+
     WNDCLASSEXW conflict = {sizeof(conflict)};
     conflict.lpfnWndProc = ConflictWndProc;
     conflict.hInstance = g.instance;
@@ -25034,6 +26210,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
                                   L"A new version of DualPane is available");
     SetPropW(g.updateButton, L"primary", reinterpret_cast<HANDLE>(1));
     ShowWindow(g.updateButton, SW_HIDE);
+    CreateBasketButton();
     g.inboxButton = CreateButton(
         g.main, ID_INBOX, kGlyphInbox, L"Quick Share",
         L"Open the Quick Share folder with the new files selected. "
@@ -25054,6 +26231,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     }
 
     LoadFavorites();
+    LoadBasket();
+    UpdateBasketButton();
     LoadRecentFolders();
     g.favoritesBar = CreateWindowExW(
         0, kFavoritesClass, L"",
@@ -25124,7 +26303,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!HandleAppKeys(msg) && !TranslateForView(&msg)) {
+        if (!HandleBasketPanelMessage(msg) && !HandleAppKeys(msg) && !TranslateForView(&msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

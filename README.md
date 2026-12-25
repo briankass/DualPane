@@ -25,6 +25,7 @@ isn't code-signed. Click **More info**, then **Run anyway**.
 | Pairs ˅ | Two folders saved together (see [Saved pairs](#saved-pairs)) | Ctrl+1 to 9 |
 | Swap | Swaps the two folders | Ctrl+U |
 | Sync | Copies what's new or different from the active pane's folder to the other pane's folder (see below) | F9 |
+| Basket | Files collected from several folders, to copy or move together (see [Basket](#basket)) | Ctrl+B adds |
 | Quick Share | Files received from your phone | |
 | ⋯ | Check for updates, tools, About DualPane | |
 
@@ -128,6 +129,29 @@ the key for each one.
 
 A favorite on a drive that isn't connected, such as a USB stick, is greyed out
 until the drive is back.
+
+### Basket
+
+Collect files and folders from different places, then copy or move them all at
+once.
+
+* **Add:** right-click files or folders and choose **Add to basket**, press
+  Ctrl+B, or drag them onto the **Basket** button. They stay where they are:
+  the basket only remembers them. The button shows how many it holds.
+* **Drop off:** open the folder they should go to and click **Basket**. **Copy
+  here** and **Move here** send everything to the active pane's folder, which is
+  named above the buttons.
+* **Take something out:** click its **✕** (or pick it with the arrow keys and
+  press Delete). **Empty** takes everything out. Neither deletes any files.
+  Ctrl+B on files that are already in the basket takes them out too.
+
+After a copy, everything stays in the basket, so you can copy it to another
+folder too. What was moved leaves it; anything you skipped stays. The basket is
+remembered when you close DualPane. It holds up to 500 files and folders, and
+one that has been deleted or renamed since shows **Not found**.
+
+If two files from different folders have the same name, the second one gets a
+number, like `Report (2).pdf`.
 
 ### When names clash
 
