@@ -48,6 +48,21 @@ To copy or move files to the other pane, drag them there, use the right-click
 menu, or press F7 (copy) or F8 (move). Ctrl+M shows the selected folder (or,
 with nothing selected, this folder) in the other pane.
 
+### Glass theme
+
+**⋯ > Glass theme > Use the glass theme** shows your Windows wallpaper, softly
+blurred, behind the whole window. It's off until you turn it on.
+
+* **Show the Windows wallpaper** follows your wallpaper when it changes.
+  **Choose a picture...** uses a picture of your own instead. With a plain
+  desktop, you get its color with a glow of the accent color.
+* **More of the picture**, **Balanced** and **Easier to read** set how much of
+  the picture you see. Bright pictures are dimmed more, so names stay clear.
+
+It works in dark and light mode. Menus, dialogs, documents in the preview and
+the navigation pane stay solid. It shows the wallpaper, not other windows behind
+DualPane, and it's off while Windows uses a contrast theme.
+
 ### Preview
 
 Click the **Preview** icon in a pane (or press Alt+P for the active pane) to

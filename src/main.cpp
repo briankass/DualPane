@@ -25,6 +25,7 @@
 #include <cmath>
 #include <atomic>
 #include <functional>
+#include <future>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -377,6 +378,7 @@ struct Pane {
     bool draggingSplitter = false;
     HWND previewHost = nullptr;   // Holds a Windows preview handler
     HWND previewText = nullptr;   // Text files
+    bool largeIcons = false;      // Shows icons or photos larger than in lists
     ComPtr<IPreviewHandler> previewHandler;
     Pidl previewItem;
     int previewSelectedCount = -1;
@@ -467,6 +469,9 @@ void ShowMoreMenu();
 void OfferUpdate();
 void OnStartupUpdateCheck();
 void HookPaneView(Pane* pane);
+void HookGlass(Pane* pane, HWND viewWindow, IShellView* view);
+void AppendGlassMenu(HMENU menu);
+bool HandleGlassCommand(UINT command);
 void FinishPaneDrop();
 bool IsFolderPath(const std::wstring& path);
 void CopySelectedPaths(Pane* pane);
@@ -755,6 +760,121 @@ void UpdateFonts() {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Glass theme: one blurred, dimmed picture behind the whole main window. Menus
+// and other windows stay solid.
+
+enum class GlassLevel { Picture, Balanced, Readable };
+
+struct Glass {
+    bool enabled = false;
+    std::wstring picture;  // Empty: the Windows wallpaper
+    GlassLevel level = GlassLevel::Balanced;
+
+    // The blurred picture, small. Blue, green and red, times 256.
+    std::vector<uint16_t> source;
+    std::vector<uint16_t> dimmed;  // The same with the theme's shade over it
+    int sourceWidth = 0;
+    int sourceHeight = 0;
+
+    // What's behind the window, as large as the window
+    HBITMAP bitmap = nullptr;
+    HDC dc = nullptr;
+    DWORD* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+};
+Glass g_glass;
+
+bool GlassShown() {
+    return g_glass.enabled && g_glass.pixels;
+}
+
+// Whether the glass is behind this window: only in the main window.
+bool HasGlass(HWND window) {
+    return GlassShown() && GetAncestor(window, GA_ROOT) == g.main;
+}
+
+// Fills part of a window with what's behind it, or with a color if the glass
+// theme is off.
+void FillGlass(HDC dc, HWND window, const RECT& rc, HBRUSH solid) {
+    if (!HasGlass(window)) {
+        FillRect(dc, &rc, solid);
+        return;
+    }
+    POINT origin = {rc.left, rc.top};
+    MapWindowPoints(window, g.main, &origin, 1);
+    BitBlt(dc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+           g_glass.dc, origin.x, origin.y, SRCCOPY);
+}
+
+// The glass's color under part of a window with some white over it (black in
+// light mode), for things that need one color. `solid` if the theme is off.
+COLORREF GlassColor(HWND window, const RECT& rc, COLORREF solid, double amount) {
+    if (!HasGlass(window)) {
+        return solid;
+    }
+    RECT area = rc;
+    MapWindowPoints(window, g.main, reinterpret_cast<POINT*>(&area), 2);
+    int sum[3] = {};
+    int count = 0;
+    for (int row = 0; row < 4; row++) {
+        for (int column = 0; column < 16; column++) {
+            int x = area.left + (area.right - area.left) * (2 * column + 1) / 32;
+            int y = area.top + (area.bottom - area.top) * (2 * row + 1) / 8;
+            if (x < 0 || y < 0 || x >= g_glass.width || y >= g_glass.height) {
+                continue;
+            }
+            DWORD pixel = g_glass.pixels[static_cast<size_t>(y) * g_glass.width + x];
+            sum[0] += (pixel >> 16) & 255;
+            sum[1] += (pixel >> 8) & 255;
+            sum[2] += pixel & 255;
+            count++;
+        }
+    }
+    if (!count) {
+        return solid;
+    }
+    return MixColors(RGB(sum[0] / count, sum[1] / count, sum[2] / count),
+                     g.dark ? RGB(255, 255, 255) : RGB(0, 0, 0), amount);
+}
+
+// A thin line: see-through on glass.
+void FillLine(HDC dc, HWND window, const RECT& rc, COLORREF solid) {
+    if (!HasGlass(window) || solid == g.colors.accent) {
+        HBRUSH brush = CreateSolidBrush(solid);
+        FillRect(dc, &rc, brush);
+        DeleteObject(brush);
+        return;
+    }
+    HDC memory = CreateCompatibleDC(dc);
+    HBITMAP dot = CreateCompatibleBitmap(dc, 1, 1);
+    HGDIOBJ old = SelectObject(memory, dot);
+    SetPixelV(memory, 0, 0, g.dark ? RGB(255, 255, 255) : RGB(0, 0, 0));
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 44, 0};
+    AlphaBlend(dc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+               memory, 0, 0, 1, 1, blend);
+    SelectObject(memory, old);
+    DeleteObject(dot);
+    DeleteDC(memory);
+}
+
+// Gray text, a little stronger on glass.
+COLORREF SubtleColor(HWND window) {
+    return HasGlass(window) ? MixColors(g.colors.text, g.colors.bar, 0.25)
+                            : g.colors.subtle;
+}
+
+// The path and search boxes. Each has one color, because Windows draws the
+// text in them.
+COLORREF BoxColor(HWND paneWindow, const RECT& box) {
+    COLORREF color =
+        GlassColor(paneWindow, box, g.colors.editBackground, g.dark ? 0.07 : 0);
+    return HasGlass(paneWindow) && !g.dark
+               ? MixColors(color, RGB(255, 255, 255), 0.5)
+               : color;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Buttons (owner-drawn, so they match light and dark mode)
 
 LRESULT CALLBACK ButtonHoverProc(HWND hWnd,
@@ -828,7 +948,7 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
     bool disabled = dis->itemState & ODS_DISABLED;
     bool hot = GetPropW(dis->hwndItem, L"hot") != nullptr;
 
-    FillRect(dc, &rc, g.barBrush);
+    FillGlass(dc, dis->hwndItem, rc, g.barBrush);
     bool checked = GetPropW(dis->hwndItem, L"checked") != nullptr;
     bool primary = GetPropW(dis->hwndItem, L"primary") != nullptr && !disabled;
     // Always with a background, and the text in the middle.
@@ -850,9 +970,11 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
         SelectObject(dc, oldBrush);
         DeleteObject(brush);
     } else if ((pressed || hot || checked || filled) && !disabled) {
+        bool strong = pressed || (hot && (checked || filled));
         HBRUSH brush = CreateSolidBrush(
-            pressed || (hot && (checked || filled)) ? g.colors.pressed
-                                                    : g.colors.hover);
+            GlassColor(dis->hwndItem, rc,
+                       strong ? g.colors.pressed : g.colors.hover,
+                       strong ? 0.18 : 0.12));
         HGDIOBJ oldBrush = SelectObject(dc, brush);
         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
         RoundRect(dc, rc.left, rc.top, rc.right + 1, rc.bottom + 1, S(8),
@@ -875,7 +997,9 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
     }
 
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, disabled ? g.colors.subtle : g.colors.text);
+    SetTextColor(dc, disabled ? GlassColor(dis->hwndItem, rc, g.colors.subtle,
+                                           0.35)
+                              : g.colors.text);
     if ((GetPropW(dis->hwndItem, L"accent") || checked) && !disabled) {
         SetTextColor(dc, g.colors.accent);
     }
@@ -2252,13 +2376,16 @@ constexpr WCHAR kGlyphSearch = 0xE721;
 void PaintCrumbs(Pane* pane, HDC dc) {
     RECT rc;
     GetClientRect(pane->crumbs, &rc);
-    FillRect(dc, &rc, g.editBrush);
+    HBRUSH back = CreateSolidBrush(BoxColor(pane->hwnd, pane->pathBox));
+    FillRect(dc, &rc, back);
+    DeleteObject(back);
     SetBkMode(dc, TRANSPARENT);
 
     if (pane->hotPart != kPartNone) {
         RECT hot = CrumbPartRect(pane, pane->hotPart);
         InflateRect(&hot, 0, -S(2));
-        HBRUSH brush = CreateSolidBrush(g.colors.hover);
+        HBRUSH brush = CreateSolidBrush(
+            GlassColor(pane->hwnd, pane->pathBox, g.colors.hover, 0.2));
         HGDIOBJ oldBrush = SelectObject(dc, brush);
         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
         RoundRect(dc, hot.left, hot.top, hot.right + 1, hot.bottom + 1, S(6),
@@ -3571,7 +3698,7 @@ int FavoriteAt(POINT pt) {
 void PaintFavoritesBar(HDC dc) {
     RECT rc;
     GetClientRect(g.favoritesBar, &rc);
-    FillRect(dc, &rc, g.barBrush);
+    FillGlass(dc, g.favoritesBar, rc, g.barBrush);
     SetBkMode(dc, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(dc, g.textFont);
 
@@ -3579,15 +3706,13 @@ void PaintFavoritesBar(HDC dc) {
     if (g.favoritesOnBar && g_bar.firstX > 0) {
         RECT line = {g_bar.firstX - S(8), rc.top + S(9),
                      g_bar.firstX - S(8) + std::max(1, S(1)), rc.bottom - S(9)};
-        HBRUSH brush = CreateSolidBrush(g.colors.border);
-        FillRect(dc, &line, brush);
-        DeleteObject(brush);
+        FillLine(dc, g.favoritesBar, line, g.colors.border);
     }
 
     if (g.favoritesOnBar && g_favorites.empty()) {
         RECT hint = rc;
         hint.left = g_bar.firstX + S(6);
-        SetTextColor(dc, g.colors.subtle);
+        SetTextColor(dc, SubtleColor(g.favoritesBar));
         PCWSTR text =
             L"No favorites yet. Click the star in a pane (Ctrl+D), drag a "
             L"folder here, or save the two open folders as a pair.";
@@ -3600,9 +3725,12 @@ void PaintFavoritesBar(HDC dc) {
         const Favorite& favorite = g_favorites[i];
         RECT chip = favorite.rect;
         if (i == g_bar.hot || (i == g_bar.pressed && g_bar.dragging)) {
-            FillRoundRect(dc, chip,
-                          i == g_bar.pressed ? g.colors.pressed
-                                             : g.colors.hover);
+            FillRoundRect(
+                dc, chip,
+                GlassColor(g.favoritesBar, chip,
+                           i == g_bar.pressed ? g.colors.pressed
+                                              : g.colors.hover,
+                           i == g_bar.pressed ? 0.18 : 0.12));
         }
         int x = chip.left + S(8);
         int height = chip.bottom - chip.top;
@@ -3626,7 +3754,9 @@ void PaintFavoritesBar(HDC dc) {
 
     if (!IsRectEmpty(&g_bar.overflowRect)) {
         if (g_bar.hot == -2) {
-            FillRoundRect(dc, g_bar.overflowRect, g.colors.hover);
+            FillRoundRect(dc, g_bar.overflowRect,
+                          GlassColor(g.favoritesBar, g_bar.overflowRect,
+                                     g.colors.hover, 0.12));
         }
         SetTextColor(dc, g.colors.text);
         DrawTextW(dc, L"\u00BB", 1, &g_bar.overflowRect,
@@ -5633,15 +5763,13 @@ void PaintPreview(Pane* pane, HDC dc) {
     if (IsRectEmpty(&column)) {
         return;
     }
-    FillRect(dc, &pane->previewSplitter, g.barBrush);
+    FillGlass(dc, pane->hwnd, pane->previewSplitter, g.barBrush);
     RECT line = {pane->previewSplitter.left + S(3), column.top,
                  pane->previewSplitter.left + S(3) + std::max(1, S(1)),
                  column.bottom};
-    HBRUSH border = CreateSolidBrush(pane->draggingSplitter ? g.colors.accent
-                                                            : g.colors.border);
-    FillRect(dc, &line, border);
-    DeleteObject(border);
-    FillRect(dc, &column, g.windowBrush);
+    FillLine(dc, pane->hwnd, line,
+             pane->draggingSplitter ? g.colors.accent : g.colors.border);
+    FillGlass(dc, pane->hwnd, column, g.windowBrush);
     SetBkMode(dc, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(dc, g.textFont);
 
@@ -5649,7 +5777,7 @@ void PaintPreview(Pane* pane, HDC dc) {
     if (!pane->previewMessage.empty() && !pane->previewItem) {
         RECT text = column;
         InflateRect(&text, -pad, -pad);
-        SetTextColor(dc, g.colors.subtle);
+        SetTextColor(dc, SubtleColor(pane->hwnd));
         RECT measure = text;
         DrawTextW(dc, pane->previewMessage.c_str(), -1, &measure,
                   DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
@@ -5686,7 +5814,7 @@ void PaintPreview(Pane* pane, HDC dc) {
             DeleteDC(memory);
         }
     } else if (pane->previewLoading) {
-        SetTextColor(dc, g.colors.subtle);
+        SetTextColor(dc, SubtleColor(pane->hwnd));
         DrawTextW(dc, L"Loading preview...", -1, &area,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
@@ -5715,7 +5843,7 @@ void PaintPreview(Pane* pane, HDC dc) {
                           y + rowHeight};
         RECT valueRect = {labelRect.right + S(8), y, column.right - pad,
                           y + rowHeight};
-        SetTextColor(dc, g.colors.subtle);
+        SetTextColor(dc, SubtleColor(pane->hwnd));
         DrawTextW(dc, label.c_str(), -1, &labelRect,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                       DT_NOPREFIX);
@@ -7479,6 +7607,7 @@ void ShowMoreMenu() {
                    L"Check for updates when DualPane starts",
                    g.autoCheckUpdates, false);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendGlassMenu(menu);
     AppendMenuItem(menu, IDM_CLASSIC_MENU, L"Use the classic right-click menu",
                    g.classicMenu, false);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -7493,7 +7622,8 @@ void ShowMoreMenu() {
         menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
         rc.right, rc.bottom, g.main, &params);
     DestroyMenu(menu);
-    if (HandleTerminalCommand(command, TerminalFolder(ActivePane()))) {
+    if (HandleTerminalCommand(command, TerminalFolder(ActivePane())) ||
+        HandleGlassCommand(command)) {
         return;
     }
 
@@ -10064,6 +10194,7 @@ void HookPaneView(Pane* pane) {
     ViewHook hook = {pane, view.Get()};
     EnumChildWindows(viewWindow, HookViewChild,
                      reinterpret_cast<LPARAM>(&hook));
+    HookGlass(pane, viewWindow, view.Get());
 }
 
 // Shows what happened to the last drop, to find out why one was left to
@@ -24475,6 +24606,10 @@ void LayoutPane(Pane* pane) {
     }
     LayoutPreviewContents(pane);
     InvalidateRect(pane->hwnd, nullptr, FALSE);
+    if (GlassShown()) {
+        RedrawWindow(pane->hwnd, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
 }
 
 void LayoutMain() {
@@ -24570,6 +24705,733 @@ void LayoutMain() {
                  std::max(0, width - leftWidth - divider),
                  std::max(0, height - topBar), SWP_NOZORDER | SWP_NOACTIVATE);
     InvalidateRect(g.main, nullptr, FALSE);
+    if (GlassShown()) {
+        // The glass stays in place when things on it move.
+        RedrawWindow(g.main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Glass theme: the picture and the file lists
+
+constexpr UINT kGlassLoaded = WM_APP + 61;
+constexpr int kGlassSource = 960;  // The longest side the picture is kept at
+
+struct LoadedGlass {
+    int request = 0;
+    std::vector<uint16_t> pixels;
+    int width = 0;
+    int height = 0;
+};
+
+std::mutex g_glassMutex;
+std::unique_ptr<LoadedGlass> g_loadedGlass;
+std::atomic<int> g_glassRequest{0};
+
+std::wstring WallpaperPath() {
+    WCHAR path[MAX_PATH] = L"";
+    SystemParametersInfoW(SPI_GETDESKWALLPAPER, ARRAYSIZE(path), path, 0);
+    if (path[0] && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+        return path;
+    }
+    if (!path[0]) {
+        return L"";  // A plain color
+    }
+    // Windows keeps its own copy, in case the picture is gone.
+    WCHAR copy[MAX_PATH];
+    ExpandEnvironmentStringsW(
+        L"%APPDATA%\\Microsoft\\Windows\\Themes\\TranscodedWallpaper", copy,
+        ARRAYSIZE(copy));
+    return copy;
+}
+
+// Three box blurs in a row look like a soft lens.
+void BlurGlass(std::vector<uint16_t>& pixels, int width, int height, int radius) {
+    std::vector<uint16_t> other(pixels.size());
+    auto pass = [&](int length, int lines, int step, int lineStep) {
+        for (int line = 0; line < lines; line++) {
+            for (int c = 0; c < 3; c++) {
+                size_t base = static_cast<size_t>(line) * lineStep * 3 + c;
+                auto at = [&](int i) {
+                    return pixels[base + static_cast<size_t>(std::clamp(
+                                             i, 0, length - 1)) *
+                                             step * 3];
+                };
+                unsigned sum = 0;
+                for (int i = -radius; i <= radius; i++) {
+                    sum += at(i);
+                }
+                for (int i = 0; i < length; i++) {
+                    other[base + static_cast<size_t>(i) * step * 3] =
+                        static_cast<uint16_t>(sum / (2 * radius + 1));
+                    sum += at(i + radius + 1);
+                    sum -= at(i - radius);
+                }
+            }
+        }
+        pixels.swap(other);
+    };
+    for (int i = 0; i < 3; i++) {
+        pass(width, height, 1, width);
+        pass(height, width, width, 1);
+    }
+}
+
+// Reads the picture in the background; kGlassLoaded comes when it's done.
+std::future<void> StartLoadingGlass() {
+    int request = ++g_glassRequest;
+    std::vector<std::wstring> paths = {g_glass.picture, WallpaperPath()};
+    COLORREF plain = GetSysColor(COLOR_DESKTOP);
+    COLORREF accent = g.colors.accent;
+    std::packaged_task<void()> task([=, window = g.main] {
+        auto loaded = std::make_unique<LoadedGlass>();
+        loaded->request = request;
+        HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            ComPtr<IWICImagingFactory> factory;
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()));
+            for (const std::wstring& path : paths) {
+                std::vector<BYTE> pixels;
+                SIZE size = {};
+                UINT width = 0;
+                UINT height = 0;
+                if (factory && !path.empty() &&
+                    ReadSmallPicture(factory.Get(), path, kGlassSource, pixels,
+                                     size, width, height)) {
+                    loaded->width = size.cx;
+                    loaded->height = size.cy;
+                    size_t count = static_cast<size_t>(size.cx) * size.cy;
+                    loaded->pixels.resize(count * 3);
+                    for (size_t i = 0; i < count; i++) {
+                        for (int c = 0; c < 3; c++) {
+                            loaded->pixels[i * 3 + c] =
+                                static_cast<uint16_t>(pixels[i * 4 + c] << 8);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (loaded->pixels.empty()) {
+            // A plain desktop: its color, with a glow of the accent color.
+            loaded->width = 320;
+            loaded->height = 200;
+            loaded->pixels.resize(320 * 200 * 3);
+            for (int y = 0; y < 200; y++) {
+                for (int x = 0; x < 320; x++) {
+                    double glow = std::max(0.0, 1 - std::hypot(x - 260.0, y - 30.0) / 260);
+                    COLORREF color = MixColors(plain, accent, 0.15 + 0.5 * glow * glow);
+                    uint16_t* out = &loaded->pixels[(y * 320 + x) * 3];
+                    out[0] = static_cast<uint16_t>(GetBValue(color) << 8);
+                    out[1] = static_cast<uint16_t>(GetGValue(color) << 8);
+                    out[2] = static_cast<uint16_t>(GetRValue(color) << 8);
+                }
+            }
+        }
+        BlurGlass(loaded->pixels, loaded->width, loaded->height, 4);
+        if (SUCCEEDED(com)) {
+            CoUninitialize();
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_glassMutex);
+            if (!g_loadedGlass || g_loadedGlass->request < request) {
+                g_loadedGlass = std::move(loaded);
+            }
+        }
+        PostMessageW(window, kGlassLoaded, 0, 0);
+    });
+    std::future<void> done = task.get_future();
+    std::thread(std::move(task)).detach();
+    return done;
+}
+
+void LoadGlass() {
+    if (g_glass.enabled) {
+        StartLoadingGlass();
+    }
+}
+
+void RedrawForGlass() {
+    RedrawWindow(g.main, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+// Stretches the shaded picture over the window, keeping its shape.
+void BuildGlass() {
+    RECT rc = {};
+    GetClientRect(g.main, &rc);
+    if (IsIconic(g.main) || rc.right <= 0 || rc.bottom <= 0) {
+        return;
+    }
+    bool wanted = g_glass.enabled && !g_glass.dimmed.empty();
+    if (g_glass.bitmap &&
+        (!wanted || g_glass.width != rc.right || g_glass.height != rc.bottom)) {
+        DeleteDC(g_glass.dc);
+        DeleteObject(g_glass.bitmap);
+        g_glass.dc = nullptr;
+        g_glass.bitmap = nullptr;
+        g_glass.pixels = nullptr;
+    }
+    if (!wanted) {
+        return;
+    }
+    if (!g_glass.bitmap) {
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = rc.right;
+        info.bmiHeader.biHeight = -rc.bottom;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        g_glass.bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits,
+                                          nullptr, 0);
+        if (!g_glass.bitmap) {
+            return;
+        }
+        g_glass.dc = CreateCompatibleDC(nullptr);
+        SelectObject(g_glass.dc, g_glass.bitmap);
+        g_glass.pixels = static_cast<DWORD*>(bits);
+        g_glass.width = rc.right;
+        g_glass.height = rc.bottom;
+    }
+    GdiFlush();
+
+    int width = g_glass.width;
+    int height = g_glass.height;
+    double scale = std::min(g_glass.sourceWidth / static_cast<double>(width),
+                            g_glass.sourceHeight / static_cast<double>(height));
+    double left = (g_glass.sourceWidth - width * scale) / 2;
+    double top = (g_glass.sourceHeight - height * scale) / 2;
+    struct Step {
+        int first;
+        int second;
+        int part;  // Of 256
+    };
+    auto steps = [scale](int count, double start, int limit) {
+        std::vector<Step> result(count);
+        for (int i = 0; i < count; i++) {
+            double at = std::clamp(start + (i + 0.5) * scale - 0.5, 0.0,
+                                   limit - 1.0);
+            int first = static_cast<int>(at);
+            result[i] = {first, std::min(first + 1, limit - 1),
+                         static_cast<int>((at - first) * 256)};
+        }
+        return result;
+    };
+    std::vector<Step> columns = steps(width, left, g_glass.sourceWidth);
+    std::vector<Step> rows = steps(height, top, g_glass.sourceHeight);
+    // Without this, dark, soft pictures show steps between their shades.
+    static const int dither[4][4] = {
+        {8, 136, 40, 168}, {200, 72, 232, 104}, {56, 184, 24, 152}, {248, 120, 216, 88}};
+    auto build = [&](int from, int to) {
+        std::vector<int> line(static_cast<size_t>(g_glass.sourceWidth) * 3);
+        for (int y = from; y < to; y++) {
+            const uint16_t* a =
+                &g_glass.dimmed[static_cast<size_t>(rows[y].first) * g_glass.sourceWidth * 3];
+            const uint16_t* b =
+                &g_glass.dimmed[static_cast<size_t>(rows[y].second) * g_glass.sourceWidth * 3];
+            int part = rows[y].part;
+            for (size_t i = 0; i < line.size(); i++) {
+                line[i] = (a[i] * (256 - part) + b[i] * part) >> 8;
+            }
+            DWORD* out = g_glass.pixels + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; x++) {
+                const int* p = &line[static_cast<size_t>(columns[x].first) * 3];
+                const int* q = &line[static_cast<size_t>(columns[x].second) * 3];
+                int f = columns[x].part;
+                int noise = dither[y & 3][x & 3];
+                DWORD pixel = 0xFF000000;
+                for (int c = 0; c < 3; c++) {
+                    int value = (p[c] * (256 - f) + q[c] * f) >> 8;
+                    pixel |= static_cast<DWORD>(std::min(255, (value + noise) >> 8))
+                             << (8 * c);
+                }
+                out[x] = pixel;
+            }
+        }
+    };
+    // Large windows are shared out, so that resizing stays smooth.
+    int parts = static_cast<int>(
+        std::clamp(std::thread::hardware_concurrency(), 1u, 6u));
+    if (width * height < 500000) {
+        parts = 1;
+    }
+    std::vector<std::thread> helpers;
+    for (int i = 1; i < parts; i++) {
+        helpers.emplace_back(build, height * i / parts, height * (i + 1) / parts);
+    }
+    build(0, height / parts);
+    for (std::thread& helper : helpers) {
+        helper.join();
+    }
+
+    // The title bar is Windows' own; give it the color of the top edge.
+    RECT edge = {0, 0, rc.right, std::max(8, S(8))};
+    COLORREF caption = GlassColor(g.main, edge, g.colors.bar, 0);
+    DwmSetWindowAttribute(g.main, 35 /*DWMWA_CAPTION_COLOR*/, &caption,
+                          sizeof(caption));
+}
+
+// Lays the theme's shade over the picture. Bright pictures get more of it, so
+// that text stays easy to read.
+void ShadeGlass() {
+    HIGHCONTRASTW contrast = {sizeof(contrast)};
+    bool highContrast =
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    if (!g_glass.enabled || highContrast || g_glass.source.empty()) {
+        g_glass.dimmed.clear();
+        BuildGlass();
+        COLORREF standard = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
+        DwmSetWindowAttribute(g.main, 35 /*DWMWA_CAPTION_COLOR*/, &standard,
+                              sizeof(standard));
+        return;
+    }
+    int level = static_cast<int>(g_glass.level);
+    static const double darkShade[] = {0.5, 0.6, 0.72};
+    static const double lightShade[] = {0.58, 0.68, 0.8};
+    static const int darkest[] = {88, 72, 56};      // Dark mode: at most
+    static const int lightest[] = {196, 208, 222};  // Light mode: at least
+    double shade = g.dark ? darkShade[level] : lightShade[level];
+    double tint = (g.dark ? 18 : 250) * 256.0;
+
+    // How bright the brightest (or how dark the darkest) parts are
+    size_t count = g_glass.source.size() / 3;
+    std::vector<size_t> histogram(256);
+    for (size_t i = 0; i < count; i++) {
+        const uint16_t* p = &g_glass.source[i * 3];
+        histogram[(p[0] * 29 + p[1] * 150 + p[2] * 77) >> 16]++;
+    }
+    size_t seen = 0;
+    int extreme = g.dark ? 255 : 0;
+    while (true) {
+        seen += histogram[extreme];
+        if (seen > count / 50 || extreme == (g.dark ? 0 : 255)) {
+            break;
+        }
+        extreme += g.dark ? -1 : 1;
+    }
+    double target = g.dark ? darkest[level] : lightest[level];
+    double edge = g.dark ? 18 : 250;
+    if (g.dark ? extreme > edge : extreme < edge) {
+        double needed = 1 - (target - edge) / (extreme - edge);
+        shade = std::clamp(std::max(shade, needed), 0.0, 1.0);
+    }
+    g_glass.dimmed.resize(g_glass.source.size());
+    for (size_t i = 0; i < g_glass.source.size(); i++) {
+        g_glass.dimmed[i] =
+            static_cast<uint16_t>(g_glass.source[i] * (1 - shade) + tint * shade);
+    }
+    BuildGlass();
+}
+
+void TakeLoadedGlass() {
+    std::unique_ptr<LoadedGlass> loaded;
+    {
+        std::lock_guard<std::mutex> lock(g_glassMutex);
+        loaded = std::move(g_loadedGlass);
+    }
+    if (!loaded || loaded->request != g_glassRequest) {
+        return;
+    }
+    g_glass.source = std::move(loaded->pixels);
+    g_glass.sourceWidth = loaded->width;
+    g_glass.sourceHeight = loaded->height;
+    ShadeGlass();
+    RedrawForGlass();
+}
+
+// Large icons and photos: these stay as they are, also where a dark photo has
+// the color of the background. They're shapes that are high and mostly filled;
+// text is low, and outlines are mostly empty.
+std::vector<BYTE> FindPictures(const DWORD* pixels, int width, int height, int base) {
+    const DWORD plain = static_cast<DWORD>(base) * 0x010101;
+    const int smallest = S(36);
+    std::vector<BYTE> keep(static_cast<size_t>(width) * height);
+    int columns = (width + 1) / 2;
+    int rows = (height + 1) / 2;
+    std::vector<BYTE> used(static_cast<size_t>(columns) * rows);  // 2 x 2 pixels
+    for (int y = 0; y < height; y++) {
+        const DWORD* row = pixels + static_cast<size_t>(y) * width;
+        BYTE* cells = &used[static_cast<size_t>(y / 2) * columns];
+        for (int x = 0; x < width; x++) {
+            cells[x / 2] |= (row[x] & 0xFFFFFF) != plain;
+        }
+    }
+    std::vector<int> shape;
+    for (int start = 0; start < columns * rows; start++) {
+        if (used[start] != 1) {
+            continue;
+        }
+        shape.assign(1, start);
+        used[start] = 2;
+        RECT box = {columns, rows, -1, -1};
+        for (size_t next = 0; next < shape.size(); next++) {
+            int x = shape[next] % columns;
+            int y = shape[next] / columns;
+            box.left = std::min<LONG>(box.left, x);
+            box.right = std::max<LONG>(box.right, x);
+            box.top = std::min<LONG>(box.top, y);
+            box.bottom = std::max<LONG>(box.bottom, y);
+            for (int ny = std::max(0, y - 1); ny <= std::min(rows - 1, y + 1); ny++) {
+                for (int nx = std::max(0, x - 1); nx <= std::min(columns - 1, x + 1);
+                     nx++) {
+                    int cell = ny * columns + nx;
+                    if (used[cell] == 1) {
+                        used[cell] = 2;
+                        shape.push_back(cell);
+                    }
+                }
+            }
+        }
+        int boxWidth = box.right - box.left + 1;
+        int boxHeight = box.bottom - box.top + 1;
+        double filled = shape.size() / (static_cast<double>(boxWidth) * boxHeight);
+        // Scrolled partly out of view, a picture can be low too.
+        bool cut = box.top == 0 || box.bottom == rows - 1;
+        if (boxWidth * 2 < smallest ||
+            (boxHeight * 2 < smallest ? !cut || filled < 0.9 : filled < 0.65)) {
+            continue;
+        }
+        // Everything between its outer edges
+        std::vector<std::pair<int, int>> across(boxHeight, {columns, -1});
+        std::vector<std::pair<int, int>> down(boxWidth, {rows, -1});
+        for (int cell : shape) {
+            int x = cell % columns;
+            int y = cell / columns;
+            auto& a = across[y - box.top];
+            a = {std::min(a.first, x), std::max(a.second, x)};
+            auto& d = down[x - box.left];
+            d = {std::min(d.first, y), std::max(d.second, y)};
+        }
+        for (int y = box.top; y <= box.bottom; y++) {
+            for (int x = box.left; x <= box.right; x++) {
+                const auto& a = across[y - box.top];
+                const auto& d = down[x - box.left];
+                if ((x < a.first || x > a.second) && (y < d.first || y > d.second)) {
+                    continue;
+                }
+                for (int py = y * 2; py < std::min(height, y * 2 + 2); py++) {
+                    for (int px = x * 2; px < std::min(width, x * 2 + 2); px++) {
+                        size_t pixel = static_cast<size_t>(py) * width + px;
+                        // At the edge, only what belongs to it
+                        bool inside = x > a.first && x < a.second &&
+                                      y > d.first && y < d.second;
+                        keep[pixel] = inside || (pixels[pixel] & 0xFFFFFF) != plain;
+                    }
+                }
+            }
+        }
+    }
+    return keep;
+}
+
+// Puts the glass behind what Windows drew on its plain background: the
+// background becomes glass, and everything on it stays as clear as it was.
+// `base` is the brightness of that plain background.
+void BlendOnGlass(DWORD* pixels, int width, int height, POINT origin, int base,
+                  bool pictures) {
+    const DWORD plain = static_cast<DWORD>(base) * 0x010101;
+    std::vector<BYTE> keep;
+    if (pictures) {
+        keep = FindPictures(pixels, width, height, base);
+    }
+    for (int y = 0; y < height; y++) {
+        int glassY = origin.y + y;
+        if (glassY < 0 || glassY >= g_glass.height) {
+            continue;
+        }
+        DWORD* row = pixels + static_cast<size_t>(y) * width;
+        const DWORD* behind =
+            g_glass.pixels + static_cast<size_t>(glassY) * g_glass.width + origin.x;
+        int from = std::max(0, -static_cast<int>(origin.x));
+        int to = std::min(width, g_glass.width - static_cast<int>(origin.x));
+        for (int x = from; x < to; x++) {
+            if (pictures && keep[static_cast<size_t>(y) * width + x]) {
+                continue;
+            }
+            DWORD over = row[x];
+            DWORD under = behind[x];
+            if ((over & 0xFFFFFF) == plain) {
+                row[x] = under;  // Most of it
+                continue;
+            }
+            DWORD result = 0xFF000000;
+            for (int shift = 0; shift < 24; shift += 8) {
+                int a = (over >> shift) & 255;
+                int b = (under >> shift) & 255;
+                int value = g.dark ? a + (b - base) * (255 - a) / (255 - base)
+                                   : a * b / base;
+                result |= static_cast<DWORD>(std::clamp(value, 0, 255)) << shift;
+            }
+            row[x] = result;
+        }
+    }
+}
+
+constexpr UINT_PTR kGlassListSubclass = 9;
+
+// A file list or its scroll bar. They're Windows' own and always draw a plain
+// background, so let them draw into memory first.
+LRESULT CALLBACK GlassListProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                               LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
+    if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, GlassListProc, id);
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+    if (!GlassShown()) {
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+    bool scrollBar = IsWindowClass(hWnd, L"ScrollBar");
+    if (uMsg == WM_PAINT && !wParam) {
+        auto* pane = reinterpret_cast<Pane*>(data);
+        if (scrollBar || (pane && pane->largeIcons)) {
+            // All of it at once: a part of a photo is hard to recognize.
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        RECT rc = ps.rcPaint;
+        int width = rc.right - rc.left;
+        int height = rc.bottom - rc.top;
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP bitmap = width > 0 && height > 0
+                             ? CreateDIBSection(dc, &info, DIB_RGB_COLORS,
+                                                &bits, nullptr, 0)
+                             : nullptr;
+        if (bitmap) {
+            HDC memory = CreateCompatibleDC(dc);
+            HGDIOBJ old = SelectObject(memory, bitmap);
+            RECT whole = {0, 0, width, height};
+            HBRUSH plain = CreateSolidBrush(g.dark ? RGB(25, 25, 25)
+                                                   : RGB(255, 255, 255));
+            FillRect(memory, &whole, plain);
+            DeleteObject(plain);
+            SetViewportOrgEx(memory, -rc.left, -rc.top, nullptr);
+            DefSubclassProc(hWnd, WM_PRINTCLIENT,
+                            reinterpret_cast<WPARAM>(memory),
+                            PRF_CLIENT | PRF_ERASEBKGND);
+            SetViewportOrgEx(memory, 0, 0, nullptr);
+            GdiFlush();
+            POINT origin = {rc.left, rc.top};
+            MapWindowPoints(hWnd, g.main, &origin, 1);
+            int base = g.dark ? 25 : 255;
+            if (scrollBar) {
+                // Its background is a little different; the corner shows it.
+                base = std::clamp(
+                    static_cast<int>((*static_cast<DWORD*>(bits) >> 8) & 255),
+                    g.dark ? 0 : 200, g.dark ? 60 : 255);
+            }
+            BlendOnGlass(static_cast<DWORD*>(bits), width, height, origin, base,
+                         pane && pane->largeIcons);
+            BitBlt(dc, rc.left, rc.top, width, height, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, old);
+            DeleteDC(memory);
+            DeleteObject(bitmap);
+        }
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    LRESULT result = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    if (scrollBar) {
+        // Scroll bars also draw outside WM_PAINT.
+        switch (uMsg) {
+            case WM_MOUSEMOVE:
+            case WM_MOUSELEAVE:
+            case WM_TIMER:
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_ENABLE:
+            case SBM_SETSCROLLINFO:
+            case SBM_SETPOS:
+            case SBM_SETRANGE:
+            case SBM_SETRANGEREDRAW:
+                InvalidateRect(hWnd, nullptr, FALSE);
+                break;
+        }
+    }
+    return result;
+}
+
+// Windows draws the hint in an empty search box in a gray that can't be seen on
+// glass, so DualPane draws it there.
+LRESULT CALLBACK GlassHintProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                               LPARAM lParam, UINT_PTR, DWORD_PTR data) {
+    if (uMsg != WM_PAINT || !GlassShown() || GetWindowTextLengthW(hWnd) > 0) {
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+    auto* pane = reinterpret_cast<Pane*>(data);
+    WCHAR hint[256] = L"";
+    SendMessageW(hWnd, EM_GETCUEBANNER, reinterpret_cast<WPARAM>(hint),
+                 ARRAYSIZE(hint));
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hWnd, &ps);
+    HideCaret(hWnd);
+    RECT rc;
+    GetClientRect(hWnd, &rc);
+    HBRUSH back = CreateSolidBrush(BoxColor(pane->hwnd, pane->searchBox));
+    FillRect(dc, &rc, back);
+    DeleteObject(back);
+    SendMessageW(hWnd, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&rc));
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, SubtleColor(pane->hwnd));
+    DrawTextW(dc, hint, -1, &rc,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, oldFont);
+    ShowCaret(hWnd);
+    EndPaint(hWnd, &ps);
+    return 0;
+}
+
+void HookGlass(Pane* pane, HWND viewWindow, IShellView* view) {
+    if (!g_glass.enabled) {
+        return;
+    }
+    SetWindowSubclass(pane->search, GlassHintProc, kGlassListSubclass,
+                      reinterpret_cast<DWORD_PTR>(pane));
+    ComPtr<IFolderView2> folder;
+    FOLDERVIEWMODE mode = FVM_AUTO;
+    int size = 0;
+    bool large = SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(folder.Put()))) &&
+                 SUCCEEDED(folder->GetViewModeAndIconSize(&mode, &size)) &&
+                 size > 32;
+    if (large != pane->largeIcons) {
+        pane->largeIcons = large;
+        RedrawWindow(viewWindow, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+    EnumChildWindows(
+        viewWindow,
+        [](HWND child, LPARAM param) -> BOOL {
+            DWORD_PTR data = 0;
+            if ((IsWindowClass(child, L"DirectUIHWND") ||
+                 IsWindowClass(child, L"SysListView32") ||
+                 IsWindowClass(child, L"ScrollBar")) &&
+                !GetWindowSubclass(child, GlassListProc, kGlassListSubclass,
+                                   &data)) {
+                SetWindowSubclass(child, GlassListProc, kGlassListSubclass,
+                                  static_cast<DWORD_PTR>(param));
+                InvalidateRect(child, nullptr, TRUE);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(pane));
+}
+
+void SaveGlassSettings() {
+    WriteIniInt(L"GlassTheme", g_glass.enabled ? 1 : 0);
+    WriteIniInt(L"GlassLevel", static_cast<int>(g_glass.level));
+    WriteIniString(L"GlassPicture", g_glass.picture);
+}
+
+void LoadGlassSettings() {
+    g_glass.enabled = ReadIniInt(L"GlassTheme", 0) != 0;
+    g_glass.level = static_cast<GlassLevel>(std::clamp(
+        ReadIniInt(L"GlassLevel", static_cast<int>(GlassLevel::Balanced)), 0, 2));
+    g_glass.picture = ReadIniString(L"GlassPicture");
+}
+
+bool ChooseGlassPicture() {
+    ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(dialog.Put())))) {
+        return false;
+    }
+    FILEOPENDIALOGOPTIONS options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    dialog->SetTitle(L"Choose a picture for the glass theme");
+    COMDLG_FILTERSPEC types[] = {
+        {L"Pictures", L"*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.heic;*.tif;*.tiff"}};
+    dialog->SetFileTypes(1, types);
+    ComPtr<IShellItem> result;
+    PWSTR path = nullptr;
+    if (FAILED(dialog->Show(g.main)) ||
+        FAILED(dialog->GetResult(result.Put())) ||
+        FAILED(result->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        return false;
+    }
+    g_glass.picture = path;
+    CoTaskMemFree(path);
+    return true;
+}
+
+enum : UINT {
+    IDM_GLASS_ON = 3700,
+    IDM_GLASS_WALLPAPER,
+    IDM_GLASS_PICTURE,
+    IDM_GLASS_LEVEL,  // + GlassLevel
+};
+
+void AppendMenuItem(HMENU menu, UINT id, PCWSTR text, bool checked, bool radio);
+
+void AppendGlassMenu(HMENU menu) {
+    HMENU glass = CreatePopupMenu();
+    AppendMenuItem(glass, IDM_GLASS_ON, L"Use the glass theme",
+                   g_glass.enabled, false);
+    AppendMenuW(glass, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(glass, IDM_GLASS_WALLPAPER, L"Show the Windows wallpaper",
+                   g_glass.picture.empty(), true);
+    std::wstring name = L"Choose a picture...";
+    if (!g_glass.picture.empty()) {
+        name += L"\t" + std::wstring(PathFindFileNameW(g_glass.picture.c_str()));
+    }
+    AppendMenuItem(glass, IDM_GLASS_PICTURE, name.c_str(),
+                   !g_glass.picture.empty(), true);
+    AppendMenuW(glass, MF_SEPARATOR, 0, nullptr);
+    PCWSTR levels[] = {L"More of the picture", L"Balanced", L"Easier to read"};
+    for (int i = 0; i < 3; i++) {
+        AppendMenuItem(glass, IDM_GLASS_LEVEL + i, levels[i],
+                       static_cast<int>(g_glass.level) == i, true);
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(glass),
+                L"Glass theme");
+}
+
+bool HandleGlassCommand(UINT command) {
+    if (command < IDM_GLASS_ON || command > IDM_GLASS_LEVEL + 2) {
+        return false;
+    }
+    // Choosing how it looks also turns it on.
+    bool load = false;
+    if (command == IDM_GLASS_ON) {
+        g_glass.enabled = !g_glass.enabled;
+        load = g_glass.enabled;
+    } else if (command == IDM_GLASS_WALLPAPER) {
+        g_glass.picture.clear();
+        load = true;
+    } else if (command == IDM_GLASS_PICTURE) {
+        if (!ChooseGlassPicture()) {
+            return true;
+        }
+        load = true;
+    } else {
+        g_glass.level = static_cast<GlassLevel>(command - IDM_GLASS_LEVEL);
+        load = !g_glass.enabled;
+    }
+    if (command != IDM_GLASS_ON) {
+        g_glass.enabled = true;
+    }
+    SaveGlassSettings();
+    if (load) {
+        LoadGlass();
+        for (Pane* pane : g.panes) {
+            HookPaneView(pane);
+        }
+    } else {
+        ShadeGlass();
+        RedrawForGlass();
+    }
+    return true;
 }
 
 void ApplyTheme() {
@@ -24594,6 +25456,7 @@ void ApplyTheme() {
                            nullptr);
         }
     }
+    ShadeGlass();
     RedrawWindow(g.main, nullptr, nullptr,
                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
@@ -24630,7 +25493,7 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             HDC dc = BeginPaint(hWnd, &ps);
             RECT rc;
             GetClientRect(hWnd, &rc);
-            FillRect(dc, &rc, g.barBrush);
+            FillGlass(dc, hWnd, rc, g.barBrush);
 
             if (pane == ActivePane()) {
                 // Outline the active pane in the accent color.
@@ -24644,27 +25507,35 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                     FillRect(dc, &edge, accent);
                 }
                 DeleteObject(accent);
+            } else if (HasGlass(hWnd)) {
+                RECT edges[4] = {{0, 0, rc.right, 1},
+                                 {0, rc.bottom - 1, rc.right, rc.bottom},
+                                 {0, 1, 1, rc.bottom - 1},
+                                 {rc.right - 1, 1, rc.right, rc.bottom - 1}};
+                for (const RECT& edge : edges) {
+                    FillLine(dc, hWnd, edge, g.colors.border);
+                }
             }
 
-            HPEN pen = CreatePen(PS_SOLID, 1, g.colors.border);
-            HGDIOBJ oldPen = SelectObject(dc, pen);
-            HGDIOBJ oldBrush = SelectObject(dc, g.editBrush);
-            RoundRect(dc, pane->pathBox.left, pane->pathBox.top,
-                      pane->pathBox.right, pane->pathBox.bottom, S(8), S(8));
-            RoundRect(dc, pane->searchBox.left, pane->searchBox.top,
-                      pane->searchBox.right, pane->searchBox.bottom, S(8),
-                      S(8));
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            DeleteObject(pen);
+            for (const RECT& box : {pane->pathBox, pane->searchBox}) {
+                HPEN pen = CreatePen(
+                    PS_SOLID, 1, GlassColor(hWnd, box, g.colors.border, 0.2));
+                HBRUSH brush = CreateSolidBrush(BoxColor(hWnd, box));
+                HGDIOBJ oldPen = SelectObject(dc, pen);
+                HGDIOBJ oldBrush = SelectObject(dc, brush);
+                RoundRect(dc, box.left, box.top, box.right, box.bottom, S(8),
+                          S(8));
+                SelectObject(dc, oldBrush);
+                SelectObject(dc, oldPen);
+                DeleteObject(brush);
+                DeleteObject(pen);
+            }
 
             if (pane->separatorX) {
                 RECT line = {pane->separatorX, pane->pathBox.top + S(7),
                              pane->separatorX + std::max(1, S(1)),
                              pane->pathBox.bottom - S(7)};
-                HBRUSH brush = CreateSolidBrush(g.colors.border);
-                FillRect(dc, &line, brush);
-                DeleteObject(brush);
+                FillLine(dc, hWnd, line, g.colors.border);
             }
 
             SetBkMode(dc, TRANSPARENT);
@@ -24672,13 +25543,13 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                                pane->searchBox.left + S(30),
                                pane->searchBox.bottom};
             DrawGlyph(dc, kGlyphSearch, g.smallIconFont, searchIcon,
-                      g.colors.subtle);
+                      SubtleColor(hWnd));
 
             RECT status = pane->statusRect;
             status.left += S(10);
             status.right -= S(10);
             HGDIOBJ oldFont = SelectObject(dc, g.textFont);
-            SetTextColor(dc, g.colors.subtle);
+            SetTextColor(dc, SubtleColor(hWnd));
             DrawTextW(dc, pane->statusText.c_str(),
                       static_cast<int>(pane->statusText.size()), &status,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
@@ -24838,8 +25709,13 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetTextColor(dc, g.colors.text);
-            SetBkColor(dc, g.colors.editBackground);
-            return reinterpret_cast<LRESULT>(g.editBrush);
+            COLORREF color = BoxColor(
+                hWnd, reinterpret_cast<HWND>(lParam) == pane->search
+                          ? pane->searchBox
+                          : pane->pathBox);
+            SetBkColor(dc, color);
+            SetDCBrushColor(dc, color);
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
         }
 
         case WM_DRAWITEM:
@@ -25405,6 +26281,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
     switch (uMsg) {
         case WM_SIZE:
             HideSuggestions();
+            BuildGlass();
             if (g.panes[0] && g.panes[1]) {
                 LayoutMain();
             }
@@ -25424,6 +26301,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
 
         case kConvertFinished:
             OnConvertFinished();
+            return 0;
+
+        case kGlassLoaded:
+            TakeLoadedGlass();
             return 0;
 
         case kBasketMeasured:
@@ -25446,23 +26327,23 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             RECT rc;
             GetClientRect(hWnd, &rc);
             RECT topBar = {0, 0, rc.right, S(kHeaderHeight)};
-            FillRect(dc, &topBar, g.barBrush);
+            FillGlass(dc, hWnd, topBar, g.barBrush);
             if (g.toolbarSeparatorX) {
                 RECT separator = {g.toolbarSeparatorX, S(12),
                                   g.toolbarSeparatorX + std::max(1, S(1)),
                                   S(32)};
-                HBRUSH separatorBrush = CreateSolidBrush(g.colors.border);
-                FillRect(dc, &separator, separatorBrush);
-                DeleteObject(separatorBrush);
+                FillLine(dc, hWnd, separator, g.colors.border);
             }
-            FillRect(dc, &g.dividerRect, g.windowBrush);
+            FillGlass(dc, hWnd, g.dividerRect, g.windowBrush);
             RECT line = g.dividerRect;
             line.left = (g.dividerRect.left + g.dividerRect.right) / 2;
             line.right = line.left + 1;
-            HBRUSH border = CreateSolidBrush(
-                g.draggingDivider ? g.colors.accent : g.colors.border);
-            FillRect(dc, &line, border);
-            DeleteObject(border);
+            // On glass, the panes have their own edges.
+            if (!GlassShown() || g.draggingDivider) {
+                FillLine(dc, hWnd, line,
+                         g.draggingDivider ? g.colors.accent
+                                           : g.colors.border);
+            }
             EndPaint(hWnd, &ps);
             return 0;
         }
@@ -25649,6 +26530,9 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             if (lParam &&
                 wcscmp(reinterpret_cast<PCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
                 ApplyTheme();
+            }
+            if (wParam == SPI_SETDESKWALLPAPER && g_glass.picture.empty()) {
+                LoadGlass();
             }
             break;
 
@@ -26230,6 +27114,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         g.iconSize = height;
     }
 
+    LoadGlassSettings();
+    std::future<void> glassLoaded;
+    if (g_glass.enabled) {
+        glassLoaded = StartLoadingGlass();
+    }
     LoadFavorites();
     LoadBasket();
     UpdateBasketButton();
@@ -26250,6 +27139,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         return 1;
     }
 
+    if (glassLoaded.valid() &&
+        glassLoaded.wait_for(std::chrono::milliseconds(500)) ==
+            std::future_status::ready) {
+        TakeLoadedGlass();
+    }
     ApplyTheme();
 
     // Folders: command line, then last session, then This PC and Downloads.
