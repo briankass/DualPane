@@ -53,7 +53,8 @@ with nothing selected, this folder) in the other pane.
 **⋯ > Glass theme > Use the glass theme** shows your Windows wallpaper, softly
 blurred, behind the whole window. It's off until you turn it on.
 
-* **Show the Windows wallpaper** follows your wallpaper when it changes.
+* **Show the Windows wallpaper** follows your wallpaper when it changes, also
+  in a slide show, and uses the one of the monitor DualPane is on.
   **Choose a picture...** uses a picture of your own instead. With a plain
   desktop, you get its color with a glow of the accent color.
 * **More of the picture**, **Balanced** and **Easier to read** set how much of

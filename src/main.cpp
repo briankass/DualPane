@@ -769,6 +769,7 @@ struct Glass {
     bool enabled = false;
     std::wstring picture;  // Empty: the Windows wallpaper
     GlassLevel level = GlassLevel::Balanced;
+    std::wstring stamp;  // See WallpaperStamp
 
     // The blurred picture, small. Blue, green and red, times 256.
     std::vector<uint16_t> source;
@@ -24745,6 +24746,90 @@ std::wstring WallpaperPath() {
     return copy;
 }
 
+// The wallpaper of the monitor DualPane is on: they can differ, and in a slide
+// show this is the picture shown now. It asks Explorer, so not on the main
+// thread.
+std::wstring MonitorWallpaperPath(const RECT& monitor) {
+    ComPtr<IDesktopWallpaper> desktop;
+    UINT count = 0;
+    if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr,
+                                CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(desktop.Put()))) ||
+        FAILED(desktop->GetMonitorDevicePathCount(&count))) {
+        return L"";
+    }
+    std::wstring found;
+    for (UINT i = 0; i < count && found.empty(); i++) {
+        PWSTR id = nullptr;
+        PWSTR path = nullptr;
+        RECT rc = {};
+        if (SUCCEEDED(desktop->GetMonitorDevicePathAt(i, &id)) && id &&
+            SUCCEEDED(desktop->GetMonitorRECT(id, &rc)) &&
+            rc.left == monitor.left && rc.top == monitor.top &&
+            SUCCEEDED(desktop->GetWallpaper(id, &path)) && path) {
+            found = path;
+        }
+        CoTaskMemFree(path);
+        CoTaskMemFree(id);
+    }
+    return found;
+}
+
+RECT GlassMonitor() {
+    MONITORINFO info = {sizeof(info)};
+    GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST), &info);
+    return info.rcMonitor;
+}
+
+// Changes when the wallpaper does, or when DualPane is on another monitor.
+// Windows doesn't always announce it, such as in a slide show.
+std::wstring WallpaperStamp() {
+    RECT monitor = GlassMonitor();
+    std::wstring stamp = std::to_wstring(monitor.left) + L"," +
+                         std::to_wstring(monitor.top) + L"|";
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, KEY_READ,
+                      &key) == ERROR_SUCCESS) {
+        for (DWORD i = 0;; i++) {
+            WCHAR name[256];
+            DWORD nameLength = ARRAYSIZE(name);
+            BYTE data[4096];
+            DWORD size = sizeof(data);
+            LSTATUS status = RegEnumValueW(key, i, name, &nameLength, nullptr,
+                                           nullptr, data, &size);
+            if (status == ERROR_MORE_DATA) {
+                continue;
+            }
+            if (status != ERROR_SUCCESS) {
+                break;
+            }
+            if (_wcsicmp(name, L"WallPaper") == 0 ||
+                _wcsnicmp(name, L"TranscodedImageCache", 20) == 0) {
+                stamp += name;
+                for (DWORD b = 0; b + 1 < size; b += 2) {
+                    stamp += static_cast<WCHAR>(data[b] | data[b + 1] << 8);
+                }
+            }
+        }
+        RegCloseKey(key);
+    }
+    WCHAR folder[MAX_PATH];
+    ExpandEnvironmentStringsW(L"%APPDATA%\\Microsoft\\Windows\\Themes\\",
+                              folder, ARRAYSIZE(folder));
+    WIN32_FIND_DATAW file;
+    HANDLE find = FindFirstFileW((std::wstring(folder) + L"Transcoded*").c_str(),
+                                 &file);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            stamp += file.cFileName;
+            stamp += std::to_wstring(file.ftLastWriteTime.dwLowDateTime) + L"," +
+                     std::to_wstring(file.nFileSizeLow);
+        } while (FindNextFileW(find, &file));
+        FindClose(find);
+    }
+    return stamp;
+}
+
 // Three box blurs in a row look like a soft lens.
 void BlurGlass(std::vector<uint16_t>& pixels, int width, int height, int radius) {
     std::vector<uint16_t> other(pixels.size());
@@ -24781,9 +24866,11 @@ void BlurGlass(std::vector<uint16_t>& pixels, int width, int height, int radius)
 std::future<void> StartLoadingGlass() {
     int request = ++g_glassRequest;
     std::vector<std::wstring> paths = {g_glass.picture, WallpaperPath()};
+    RECT monitor = GlassMonitor();
+    g_glass.stamp = WallpaperStamp();
     COLORREF plain = GetSysColor(COLOR_DESKTOP);
     COLORREF accent = g.colors.accent;
-    std::packaged_task<void()> task([=, window = g.main] {
+    std::packaged_task<void()> task([=, window = g.main]() mutable {
         auto loaded = std::make_unique<LoadedGlass>();
         loaded->request = request;
         HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -24791,6 +24878,10 @@ std::future<void> StartLoadingGlass() {
             ComPtr<IWICImagingFactory> factory;
             CoCreateInstance(CLSID_WICImagingFactory, nullptr,
                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()));
+            if (paths[0].empty() ||
+                GetFileAttributesW(paths[0].c_str()) == INVALID_FILE_ATTRIBUTES) {
+                paths.insert(paths.begin() + 1, MonitorWallpaperPath(monitor));
+            }
             for (const std::wstring& path : paths) {
                 std::vector<BYTE> pixels;
                 SIZE size = {};
@@ -24850,6 +24941,24 @@ void LoadGlass() {
     if (g_glass.enabled) {
         StartLoadingGlass();
     }
+}
+
+// Runs with the status timer.
+void CheckWallpaper() {
+    static ULONGLONG last = 0;
+    ULONGLONG now = GetTickCount64();
+    if (!g_glass.enabled || !g_glass.picture.empty() || IsIconic(g.main) ||
+        now - last < 2000) {
+        return;
+    }
+    last = now;
+    // Look again a little later: Windows may still have been switching.
+    static bool again = false;
+    bool changed = WallpaperStamp() != g_glass.stamp;
+    if (changed || again) {
+        LoadGlass();
+    }
+    again = changed;
 }
 
 void RedrawForGlass() {
@@ -26451,6 +26560,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             if (wParam == kStatusTimer) {
                 TidyAfterUndo();
                 CheckInbox();
+                CheckWallpaper();
                 for (Pane* pane : g.panes) {
                     if (pane) {
                         UpdateStatus(pane);
