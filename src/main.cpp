@@ -25484,8 +25484,14 @@ std::vector<BYTE> FindPictures(const DWORD* pixels, int width, int height, int b
         double filled = shape.size() / (static_cast<double>(boxWidth) * boxHeight);
         // Scrolled partly out of view, a picture can be low too.
         bool cut = box.top == 0 || box.bottom == rows - 1;
-        if (boxWidth * 2 < smallest ||
-            (boxHeight * 2 < smallest ? !cut || filled < 0.9 : filled < 0.65)) {
+        // Drive icons are flat, but still higher than a line of text. The one
+        // with the Windows logo is less full.
+        bool flat = boxWidth * 2 >= S(30) &&
+                    ((boxHeight * 2 >= S(18) && filled >= 0.8) ||
+                     (boxHeight * 2 >= S(24) && filled >= 0.65));
+        if (!flat &&
+            (boxWidth * 2 < smallest ||
+             (boxHeight * 2 < smallest ? !cut || filled < 0.9 : filled < 0.65))) {
             continue;
         }
         // Everything between its outer edges
