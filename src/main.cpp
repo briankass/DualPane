@@ -78,6 +78,7 @@ enum : int {
     ID_INBOX,
     ID_RECENT,
     ID_PAIR,
+    ID_FAVORITES_MENU,
     ID_BACK = 2001,
     ID_FORWARD,
     ID_UP,
@@ -253,19 +254,18 @@ struct App {
     HINSTANCE instance = nullptr;
     HWND main = nullptr;
     HWND tooltip = nullptr;
-    HWND topButtons[7] = {};
+    HWND swapButton = nullptr;
+    HWND syncButton = nullptr;
     int toolbarSeparatorX = 0;
     Pane* panes[2] = {};
     int active = 0;
     double ratio = 0.5;
     bool showNavigationPane = false;
     bool keepBothOnConflict = false;
-    bool showFavoritesBar = true;
-    HWND favoritesBar = nullptr;
-    bool showPreview = false;
+    bool favoritesOnBar = false;  // Also as buttons, not just in the menu
+    HWND favoritesBar = nullptr;  // The header, except for its right end
     int previewPaused = 0;  // While files have to be let go of (PreviewPause)
     double previewRatio = 0.36;
-    HWND previewButton = nullptr;
     HWND moreButton = nullptr;
     HWND updateButton = nullptr;
     bool autoCheckUpdates = true;
@@ -274,7 +274,8 @@ struct App {
     bool menuQuickShare = true;   // Quick Share button on the right-click menu
     bool menuNanaZip = true;      // NanaZip on the right-click menu
     HWND inboxButton = nullptr;   // Quick Share
-    HWND recentButton = nullptr;  // On the favorites bar
+    HWND recentButton = nullptr;  // On the header, with the next two
+    HWND favoritesButton = nullptr;
     HWND pairButton = nullptr;
     bool showInbox = true;
     std::wstring inboxFolder;     // Empty: Downloads (or Downloads\Quick Share)
@@ -331,6 +332,10 @@ struct Pane {
     HWND search = nullptr;
     HWND refresh = nullptr;
     HWND star = nullptr;
+    HWND sort = nullptr;
+    HWND view = nullptr;
+    HWND preview = nullptr;
+    int separatorX = 0;       // Before those three; 0 if there's no room
     RECT pathBox = {};
     RECT searchBox = {};
     RECT statusRect = {};
@@ -363,6 +368,7 @@ struct Pane {
     std::vector<ShownSearch> shownSearches;  // To know them after Back
 
     // Preview column
+    bool showPreview = false;
     RECT previewRect = {};
     RECT previewSplitter = {};
     RECT previewArea = {};    // Where the picture or preview goes
@@ -448,7 +454,10 @@ void LayoutPreviewContents(Pane* pane);
 void LayoutPane(Pane* pane);
 void PaintPreview(Pane* pane, HDC dc);
 void OnPreviewReady(Pane* pane, LPARAM result);
-void TogglePreview();
+void TogglePreview(Pane* pane);
+void ShowSortMenu(HWND button);
+void ShowViewMenu(HWND button);
+void ShowSavedFoldersMenu(HWND button, bool pairs);
 void ShowMoreMenu();
 void OfferUpdate();
 void OnStartupUpdateCheck();
@@ -769,6 +778,7 @@ LRESULT CALLBACK ButtonHoverProc(HWND hWnd,
             RemovePropW(hWnd, L"accent");
             RemovePropW(hWnd, L"checked");
             RemovePropW(hWnd, L"primary");
+            RemovePropW(hWnd, L"compact");
             RemoveWindowSubclass(hWnd, ButtonHoverProc, 0);
             break;
     }
@@ -867,6 +877,9 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
                       0};
     WCHAR label[64];
     int labelLength = GetWindowTextW(dis->hwndItem, label, ARRAYSIZE(label));
+    if (GetPropW(dis->hwndItem, L"compact")) {
+        labelLength = 0;
+    }
 
     HGDIOBJ oldFont = SelectObject(dc, g.iconFont);
     if (labelLength == 0) {
@@ -907,7 +920,23 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
     SelectObject(dc, oldFont);
 }
 
+// Shows just a button's icon, for when there's little room.
+void SetCompactButton(HWND button, bool compact) {
+    if (compact == (GetPropW(button, L"compact") != nullptr)) {
+        return;
+    }
+    if (compact) {
+        SetPropW(button, L"compact", reinterpret_cast<HANDLE>(1));
+    } else {
+        RemovePropW(button, L"compact");
+    }
+    InvalidateRect(button, nullptr, FALSE);
+}
+
 int LabelButtonWidth(HWND button) {
+    if (GetPropW(button, L"compact")) {
+        return S(36);
+    }
     WCHAR label[64];
     int length = GetWindowTextW(button, label, ARRAYSIZE(label));
     HDC dc = GetDC(button);
@@ -2006,8 +2035,9 @@ void SaveSettings() {
     WriteIniInt(L"SplitPercent", static_cast<int>(g.ratio * 100 + 0.5));
     WriteIniInt(L"ShowNavigationPane", g.showNavigationPane ? 1 : 0);
     WriteIniInt(L"KeepBothOnConflict", g.keepBothOnConflict ? 1 : 0);
-    WriteIniInt(L"ShowFavoritesBar", g.showFavoritesBar ? 1 : 0);
-    WriteIniInt(L"ShowPreviewPane", g.showPreview ? 1 : 0);
+    WriteIniInt(L"FavoritesOnBar", g.favoritesOnBar ? 1 : 0);
+    WriteIniInt(L"ShowPreviewLeft", g.panes[0] && g.panes[0]->showPreview);
+    WriteIniInt(L"ShowPreviewRight", g.panes[1] && g.panes[1]->showPreview);
     WriteIniInt(L"AutoCheckUpdates", g.autoCheckUpdates ? 1 : 0);
     WriteIniInt(L"ClassicContextMenu", g.classicMenu ? 1 : 0);
     WriteIniInt(L"MenuButtonLabels", g.menuLabels ? 1 : 0);
@@ -2977,7 +3007,7 @@ void UpdateStatus(Pane* pane) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Favorites: a bar of pinned folders and pairs of folders under the toolbar, a
+// Favorites: pinned folders and pairs of folders in the top row's menus, a
 // star button in each pane, and the top of the path bar's first menu. Saved in the [Favorites]
 // section of DualPane.ini.
 
@@ -3177,20 +3207,6 @@ bool AddFavorite(PCIDLIST_ABSOLUTE pidl, int position = -1) {
     return true;
 }
 
-// Shows the bar, so that something just added can be seen.
-void ShowBarForNewFavorite() {
-    if (!g.showFavoritesBar) {
-        g.showFavoritesBar = true;
-        ShowWindow(g.favoritesBar, SW_SHOW);
-        LayoutMain();
-        SaveSettings();
-    }
-}
-
-constexpr WCHAR kSavePairTip[] =
-    L"Save the two open folders, to open both with one click (Ctrl+Shift+D)";
-constexpr WCHAR kPairSavedTip[] = L"Remove this saved pair (Ctrl+Shift+D)";
-
 void ToggleFavorite(Pane* pane) {
     Pidl folder = GetPaneFolder(pane);
     if (!folder || !CanBeFavorite(folder.Get())) {
@@ -3203,9 +3219,6 @@ void ToggleFavorite(Pane* pane) {
     } else if (!AddFavorite(folder.Get())) {
         MessageBeep(MB_ICONINFORMATION);
         return;
-    }
-    if (index < 0) {
-        ShowBarForNewFavorite();
     }
     OnFavoritesChanged();
 }
@@ -3254,39 +3267,24 @@ void TogglePair() {
             return;
         }
         g_favorites.push_back(std::move(favorite));
-        ShowBarForNewFavorite();
     }
     OnFavoritesChanged();
 }
 
+// The icon takes the accent color while a saved pair is open.
 void UpdatePairButton() {
     if (!g.pairButton) {
         return;
     }
-    bool possible = false;
-    bool saved = FindOpenPair(&possible) >= 0;
-    EnableWindow(g.pairButton, possible);
-    PCWSTR label = saved ? L"Pair saved" : L"Save pair";
-    WCHAR old[32];
-    GetWindowTextW(g.pairButton, old, ARRAYSIZE(old));
-    if (wcscmp(old, label) == 0) {
+    bool saved = FindOpenPair() >= 0;
+    if (saved == (GetPropW(g.pairButton, L"accent") != nullptr)) {
         return;
     }
-    SetWindowTextW(g.pairButton, label);
     if (saved) {
         SetPropW(g.pairButton, L"accent", reinterpret_cast<HANDLE>(1));
     } else {
         RemovePropW(g.pairButton, L"accent");
     }
-    TTTOOLINFOW ti = {};
-    ti.cbSize = sizeof(ti);
-    ti.hwnd = g.favoritesBar;
-    ti.uId = reinterpret_cast<UINT_PTR>(g.pairButton);
-    ti.lpszText = const_cast<PWSTR>(saved ? kPairSavedTip : kSavePairTip);
-    SendMessageW(g.tooltip, TTM_UPDATETIPTEXTW, 0,
-                 reinterpret_cast<LPARAM>(&ti));
-    LayoutFavoritesBar();
-    InvalidateRect(g.favoritesBar, nullptr, FALSE);
     InvalidateRect(g.pairButton, nullptr, FALSE);
 }
 
@@ -3380,55 +3378,74 @@ int FavoriteChipWidth(HDC dc, const Favorite& favorite) {
     return S(8) + g.iconSize + S(6) + text + S(10);
 }
 
+int FavoriteChipsWidth(std::vector<int>* widths = nullptr) {
+    HDC dc = GetDC(g.favoritesBar);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    int total = 0;
+    for (const Favorite& favorite : g_favorites) {
+        int width = FavoriteChipWidth(dc, favorite);
+        total += width + S(4);
+        if (widths) {
+            widths->push_back(width);
+        }
+    }
+    SelectObject(dc, oldFont);
+    ReleaseDC(g.favoritesBar, dc);
+    return total;
+}
+
+void CreateHeaderButtons() {
+    if (g.recentButton || !g.favoritesBar) {
+        return;
+    }
+    g.recentButton = CreateButton(
+        g.favoritesBar, ID_RECENT, kGlyphHistory, L"Recent",
+        L"Files changed or added in the past week (Ctrl+click: other pane)");
+    g.favoritesButton = CreateButton(
+        g.favoritesBar, ID_FAVORITES_MENU, kGlyphStarFilled, L"Favorites",
+        L"Your favorite folders. Drag a folder here to add it");
+    g.pairButton = CreateButton(
+        g.favoritesBar, ID_PAIR, kGlyphPair, L"Pairs",
+        L"Two folders saved together, to open both with one click");
+    SetPropW(g.favoritesButton, L"accent", reinterpret_cast<HANDLE>(1));
+    for (HWND button : {g.favoritesButton, g.pairButton}) {
+        SetPropW(button, L"dropdown", reinterpret_cast<HANDLE>(1));
+    }
+    UpdatePairButton();  // The panes may have opened their folders already
+}
+
 void LayoutFavoritesBar() {
     if (!g.favoritesBar) {
         return;
     }
+    CreateHeaderButtons();
     RECT rc;
     GetClientRect(g.favoritesBar, &rc);
     int chipHeight = S(28);
     int top = (rc.bottom - chipHeight) / 2;
     int overflowWidth = S(32);
 
-    HDC dc = GetDC(g.favoritesBar);
-    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    int x = S(8);
+    for (HWND button : {g.recentButton, g.favoritesButton, g.pairButton}) {
+        int width = LabelButtonWidth(button);
+        SetWindowPos(button, nullptr, x, top, width, chipHeight,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        x += width + S(4);
+    }
+    // Then a thin line and the favorites, if they're wanted here too.
+    x += S(10);
     std::vector<int> widths;
     int total = 0;
-    for (const Favorite& favorite : g_favorites) {
-        widths.push_back(FavoriteChipWidth(dc, favorite));
-        total += widths.back() + S(4);
+    if (g.favoritesOnBar) {
+        total = FavoriteChipsWidth(&widths);
     }
-    SelectObject(dc, oldFont);
-    ReleaseDC(g.favoritesBar, dc);
-
-    // The Recent and Save pair buttons come first, then a thin line, then the
-    // favorites.
-    int x = S(8);
-    if (!g.recentButton) {
-        g.recentButton = CreateButton(
-            g.favoritesBar, ID_RECENT, kGlyphHistory, L"Recent",
-            L"Files changed or added in the past week (Ctrl+click: other pane)");
-    }
-    int recentWidth = LabelButtonWidth(g.recentButton);
-    SetWindowPos(g.recentButton, nullptr, x, top, recentWidth, chipHeight,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-    x += recentWidth + S(4);
-    if (!g.pairButton) {
-        g.pairButton = CreateButton(g.favoritesBar, ID_PAIR, kGlyphPair,
-                                    L"Save pair", kSavePairTip);
-        UpdatePairButton();  // The panes may have opened their folders already
-    }
-    int pairWidth = LabelButtonWidth(g.pairButton);
-    SetWindowPos(g.pairButton, nullptr, x, top, pairWidth, chipHeight,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-    x += pairWidth + S(14);
     g_bar.firstX = x;
 
     int available = rc.right - S(8);
     int limit = total > available - x ? available - overflowWidth : available;
     g_bar.visibleCount = 0;
     for (size_t i = 0; i < g_favorites.size(); i++) {
-        if (x + widths[i] > limit) {
+        if (i >= widths.size() || x + widths[i] > limit) {
             for (size_t j = i; j < g_favorites.size(); j++) {
                 g_favorites[j].rect = {};
             }
@@ -3439,7 +3456,8 @@ void LayoutFavoritesBar() {
         g_bar.visibleCount++;
     }
     g_bar.overflowRect = {};
-    if (g_bar.visibleCount < static_cast<int>(g_favorites.size())) {
+    if (g.favoritesOnBar &&
+        g_bar.visibleCount < static_cast<int>(g_favorites.size())) {
         g_bar.overflowRect = {rc.right - S(4) - overflowWidth, top,
                               rc.right - S(4), top + chipHeight};
     }
@@ -3496,6 +3514,9 @@ int FavoriteGapX(int index) {
 }
 
 int FavoriteDropIndexAt(int x) {
+    if (!g.favoritesOnBar) {
+        return static_cast<int>(g_favorites.size());
+    }
     for (int i = 0; i < g_bar.visibleCount; i++) {
         const RECT& rc = g_favorites[i].rect;
         if (x < (rc.left + rc.right) / 2) {
@@ -3525,7 +3546,7 @@ void PaintFavoritesBar(HDC dc) {
     HGDIOBJ oldFont = SelectObject(dc, g.textFont);
 
     // A thin line between the buttons and the favorites.
-    if (g_bar.firstX > 0) {
+    if (g.favoritesOnBar && g_bar.firstX > 0) {
         RECT line = {g_bar.firstX - S(8), rc.top + S(9),
                      g_bar.firstX - S(8) + std::max(1, S(1)), rc.bottom - S(9)};
         HBRUSH brush = CreateSolidBrush(g.colors.border);
@@ -3533,7 +3554,7 @@ void PaintFavoritesBar(HDC dc) {
         DeleteObject(brush);
     }
 
-    if (g_favorites.empty()) {
+    if (g.favoritesOnBar && g_favorites.empty()) {
         RECT hint = rc;
         hint.left = g_bar.firstX + S(6);
         SetTextColor(dc, g.colors.subtle);
@@ -3612,7 +3633,11 @@ void ShowFavoritesOverflow() {
     }
 }
 
-void ShowFavoriteContextMenu(int index, POINT screenPoint) {
+// Returns whether the favorites changed. `fromMenu`: for an item of the
+// Favorites or Pairs menu, which has only its own kind.
+bool ShowFavoriteContextMenu(int index,
+                             POINT screenPoint,
+                             bool fromMenu = false) {
     enum : UINT {
         kOpen = 1,
         kOpenLeft,
@@ -3624,6 +3649,18 @@ void ShowFavoriteContextMenu(int index, POINT screenPoint) {
         kHideBar,
         kRename,
         kUseOpen,
+    };
+    // The favorite to swap places with.
+    auto neighbor = [&](int step) {
+        int other = index + step;
+        while (fromMenu && other >= 0 &&
+               other < static_cast<int>(g_favorites.size()) &&
+               g_favorites[other].pair != g_favorites[index].pair) {
+            other += step;
+        }
+        return other >= 0 && other < static_cast<int>(g_favorites.size())
+                   ? other
+                   : -1;
     };
     HMENU menu = CreatePopupMenu();
     if (index >= 0) {
@@ -3642,13 +3679,10 @@ void ShowFavoriteContextMenu(int index, POINT screenPoint) {
             AppendMenuW(menu, MF_STRING, kOpenRight, L"Open in right pane");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (index == 0 ? MF_GRAYED : 0), kMoveLeft,
-                    L"Move left");
-        AppendMenuW(menu,
-                    MF_STRING | (index + 1 == static_cast<int>(g_favorites.size())
-                                     ? MF_GRAYED
-                                     : 0),
-                    kMoveRight, L"Move right");
+        AppendMenuW(menu, MF_STRING | (neighbor(-1) < 0 ? MF_GRAYED : 0),
+                    kMoveLeft, fromMenu ? L"Move up" : L"Move left");
+        AppendMenuW(menu, MF_STRING | (neighbor(1) < 0 ? MF_GRAYED : 0),
+                    kMoveRight, fromMenu ? L"Move down" : L"Move right");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kRemove,
                     pair ? L"Remove this pair" : L"Remove from favorites");
@@ -3662,7 +3696,9 @@ void ShowFavoriteContextMenu(int index, POINT screenPoint) {
         AppendMenuW(menu, MF_STRING | (canAdd ? 0 : MF_GRAYED), kAddCurrent,
                     add.c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kHideBar, L"Hide favorites bar");
+        AppendMenuW(menu,
+                    MF_STRING | (g.favoritesOnBar ? MF_CHECKED : 0), kHideBar,
+                    L"Show favorites on the bar");
     }
     UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                     screenPoint.x, screenPoint.y, g.main,
@@ -3698,7 +3734,7 @@ void ShowFavoriteContextMenu(int index, POINT screenPoint) {
             break;
         case kMoveLeft:
         case kMoveRight: {
-            int other = command == kMoveLeft ? index - 1 : index + 1;
+            int other = neighbor(command == kMoveLeft ? -1 : 1);
             std::swap(g_favorites[index], g_favorites[other]);
             OnFavoritesChanged();
             break;
@@ -3714,6 +3750,9 @@ void ShowFavoriteContextMenu(int index, POINT screenPoint) {
             RunCommand(IDM_FAVORITES_BAR);
             break;
     }
+    return command == kRename || command == kUseOpen ||
+           command == kMoveLeft || command == kMoveRight ||
+           command == kRemove;
 }
 
 // Accepts folders dragged from a pane (or File Explorer) to add them as
@@ -3875,8 +3914,12 @@ LRESULT CALLBACK FavoritesWndProc(HWND hWnd,
                 return 0;
             }
             if (LOWORD(wParam) == ID_PAIR && HIWORD(wParam) == BN_CLICKED) {
-                TogglePair();
-                FocusView(ActivePane());
+                ShowSavedFoldersMenu(g.pairButton, true);
+                return 0;
+            }
+            if (LOWORD(wParam) == ID_FAVORITES_MENU &&
+                HIWORD(wParam) == BN_CLICKED) {
+                ShowSavedFoldersMenu(g.favoritesButton, false);
                 return 0;
             }
             break;
@@ -5448,7 +5491,7 @@ void LoadPreview(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
 void OnPreviewReady(Pane* pane, LPARAM lParam) {
     std::unique_ptr<PreviewResult> result(
         reinterpret_cast<PreviewResult*>(lParam));
-    if (result->generation != pane->previewGeneration || !g.showPreview) {
+    if (result->generation != pane->previewGeneration || !pane->showPreview) {
         if (result->bitmap) {
             DeleteObject(result->bitmap);
         }
@@ -5489,7 +5532,7 @@ void WatchPreviewFile(Pane* pane, const std::wstring& path) {
 }
 
 void UpdatePreview(Pane* pane) {
-    if (!g.showPreview || g.previewPaused || !pane->browser) {
+    if (!pane->showPreview || g.previewPaused || !pane->browser) {
         return;
     }
     if (!pane->previewWatch.empty()) {
@@ -5655,25 +5698,24 @@ void PaintPreview(Pane* pane, HDC dc) {
     SelectObject(dc, oldFont);
 }
 
-void TogglePreview() {
-    g.showPreview = !g.showPreview;
-    if (g.showPreview) {
-        SetPropW(g.previewButton, L"checked", reinterpret_cast<HANDLE>(1));
+void UpdatePreviewButton(Pane* pane) {
+    if (pane->showPreview) {
+        SetPropW(pane->preview, L"checked", reinterpret_cast<HANDLE>(1));
     } else {
-        RemovePropW(g.previewButton, L"checked");
+        RemovePropW(pane->preview, L"checked");
     }
-    InvalidateRect(g.previewButton, nullptr, FALSE);
-    for (Pane* pane : g.panes) {
-        if (!pane) {
-            continue;
-        }
-        if (!g.showPreview) {
-            ClearPreview(pane);
-        }
-        LayoutPane(pane);
-        if (g.showPreview) {
-            UpdatePreview(pane);
-        }
+    InvalidateRect(pane->preview, nullptr, FALSE);
+}
+
+void TogglePreview(Pane* pane) {
+    pane->showPreview = !pane->showPreview;
+    UpdatePreviewButton(pane);
+    if (!pane->showPreview) {
+        ClearPreview(pane);
+    }
+    LayoutPane(pane);
+    if (pane->showPreview) {
+        UpdatePreview(pane);
     }
     SaveSettings();
 }
@@ -7559,6 +7601,7 @@ struct CompactMenuItem {
     bool submenu = false;
     bool disabled = false;
     bool checked = false;
+    bool subtle = false;    // Gray, but can be chosen
     bool topRow = false;
     bool rotateRow = false;
     bool mirrored = false;  // Draws the glyph the other way round
@@ -8177,7 +8220,8 @@ void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
             InflateRect(&hot, -S(4), -S(1));
             FillRoundRect(dc, hot, g.colors.hover);
         }
-        COLORREF color = item->disabled ? g.colors.subtle : g.colors.text;
+        COLORREF color = item->disabled || item->subtle ? g.colors.subtle
+                                                        : g.colors.text;
         RECT picture = {rc.left + S(12), rc.top, rc.left + S(32), rc.bottom};
         if (item->checked) {
             DrawGlyph(dc, kGlyphCheck, g.iconFont, picture, color);
@@ -8222,6 +8266,20 @@ void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
 // Follows the mouse and the arrow keys over the top row of buttons, which is
 // one menu item to Windows.
 LRESULT CALLBACK CompactMenuFilter(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == MSGF_MENU) {
+        auto* msg = reinterpret_cast<MSG*>(lParam);
+        switch (msg->message) {
+            case WM_RBUTTONUP:
+            case WM_NCRBUTTONUP:
+                g_compact.rightClick = true;
+                break;
+            case WM_LBUTTONUP:
+            case WM_NCLBUTTONUP:
+            case WM_KEYDOWN:
+                g_compact.rightClick = false;
+                break;
+        }
+    }
     if (code == MSGF_MENU && g_compact.rotateWindow) {
         auto* msg = reinterpret_cast<MSG*>(lParam);
         int hot = g_compact.rotateHot;
@@ -8251,17 +8309,6 @@ LRESULT CALLBACK CompactMenuFilter(int code, WPARAM wParam, LPARAM lParam) {
     if (code == MSGF_MENU && g_compact.topRowWindow) {
         auto* msg = reinterpret_cast<MSG*>(lParam);
         int count = static_cast<int>(g_compact.buttons.size());
-        switch (msg->message) {
-            case WM_RBUTTONUP:
-            case WM_NCRBUTTONUP:
-                g_compact.rightClick = true;
-                break;
-            case WM_LBUTTONUP:
-            case WM_NCLBUTTONUP:
-            case WM_KEYDOWN:
-                g_compact.rightClick = false;
-                break;
-        }
         if (msg->message == WM_MOUSEMOVE && count > 0) {
             POINT pt = msg->pt;
             ScreenToClient(g_compact.topRowWindow, &pt);
@@ -8640,6 +8687,102 @@ UINT TrackCompactMenu(HMENU menu,
     }
     g_compact.items.clear();
     return command;
+}
+
+// The Favorites menu, or the Pairs menu. Right-click an item to move or
+// remove it; the menu then opens again.
+void ShowSavedFoldersMenu(HWND button, bool pairs) {
+    enum : UINT { kToggle = 1000, kOnBar, kFirst = 2000 };
+    HideSuggestions();
+    SetPropW(button, L"checked", reinterpret_cast<HANDLE>(1));
+    InvalidateRect(button, nullptr, FALSE);
+    bool again = true;
+    while (again) {
+        again = false;
+        g_compact = CompactMenu();
+        HMENU menu = CreateCompactPopup();
+        for (size_t i = 0; i < g_favorites.size(); i++) {
+            const Favorite& favorite = g_favorites[i];
+            if (favorite.pair != pairs) {
+                continue;
+            }
+            std::wstring name = favorite.name;
+            if (name.size() > 60) {
+                name = name.substr(0, 57) + L"...";
+            }
+            CompactMenuItem* item = AddCompactCommand(
+                menu, kFirst + static_cast<UINT>(i), name,
+                pairs ? kGlyphPair : 0,
+                i < 9 ? L"Ctrl+" + std::to_wstring(i + 1) : L"");
+            item->subtle = !favorite.Found();
+            if (!pairs && g.smallImages && favorite.icon >= 0) {
+                item->icon = ImageList_GetIcon(
+                    g.smallImages, favorite.icon,
+                    favorite.Found() ? ILD_TRANSPARENT : ILD_BLEND50);
+            }
+        }
+        if (GetMenuItemCount(menu) == 0) {
+            auto none = std::make_unique<CompactMenuItem>();
+            none->text = pairs ? L"No saved pairs yet" : L"No favorites yet";
+            none->disabled = true;
+            AddCompactItem(menu, 0, std::move(none));
+        }
+        AddCompactSeparator(menu);
+        if (pairs) {
+            bool possible = false;
+            bool saved = FindOpenPair(&possible) >= 0;
+            auto item = std::make_unique<CompactMenuItem>();
+            item->text = saved ? L"Remove the open pair"
+                               : L"Save the two open folders";
+            item->glyph = saved ? kGlyphDelete : kGlyphAdd;
+            item->shortcut = L"Ctrl+Shift+D";
+            item->disabled = !possible;
+            AddCompactItem(menu, kToggle, std::move(item));
+        } else {
+            Pidl folder = GetPaneFolder(ActivePane());
+            bool saved = folder && FindFavorite(folder.Get()) >= 0;
+            std::wstring name =
+                folder ? PidlName(folder.Get(), SIGDN_NORMALDISPLAY) : L"";
+            if (name.size() > 40) {
+                name = name.substr(0, 37) + L"...";
+            }
+            auto item = std::make_unique<CompactMenuItem>();
+            item->text = (saved ? L"Remove \"" : L"Add \"") + name + L"\"";
+            item->glyph = saved ? kGlyphDelete : kGlyphAdd;
+            item->shortcut = L"Ctrl+D";
+            item->disabled = !folder || !CanBeFavorite(folder.Get());
+            AddCompactItem(menu, kToggle, std::move(item));
+            AddCompactCommand(menu, kOnBar, L"Show favorites on the bar", 0)
+                ->checked = g.favoritesOnBar;
+        }
+
+        RECT rc = {};
+        GetWindowRect(button, &rc);
+        UINT command = TrackCompactMenu(menu, {rc.left, rc.bottom + S(2)});
+        if (command == kToggle) {
+            if (pairs) {
+                TogglePair();
+            } else {
+                ToggleFavorite(ActivePane());
+            }
+        } else if (command == kOnBar) {
+            RunCommand(IDM_FAVORITES_BAR);
+        } else if (command >= kFirst &&
+                   command - kFirst < g_favorites.size()) {
+            int index = static_cast<int>(command - kFirst);
+            if (g_compact.rightClick) {
+                POINT pt = {};
+                GetCursorPos(&pt);
+                again = ShowFavoriteContextMenu(index, pt, true);
+            } else {
+                OpenFavorite(index, IsKeyDown(VK_CONTROL) ? OtherPane()
+                                                          : ActivePane());
+            }
+        }
+    }
+    RemovePropW(button, L"checked");
+    InvalidateRect(button, nullptr, FALSE);
+    FocusView(ActivePane());
 }
 
 void AddTopRow(HMENU menu) {
@@ -9315,12 +9458,6 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
             g_favorites.erase(g_favorites.begin() + index);
             OnFavoritesChanged();
         } else if (AddFavorite(firstPidl.Get())) {
-            if (!g.showFavoritesBar) {
-                g.showFavoritesBar = true;
-                ShowWindow(g.favoritesBar, SW_SHOW);
-                LayoutMain();
-                SaveSettings();
-            }
             OnFavoritesChanged();
         } else {
             MessageBeep(MB_ICONINFORMATION);
@@ -23078,6 +23215,8 @@ bool HandleTrimCommand(UINT command,
 ////////////////////////////////////////////////////////////////////////////////
 // Layout
 
+constexpr int kHeaderHeight = 44;
+
 void LayoutPane(Pane* pane) {
     RECT rc;
     GetClientRect(pane->hwnd, &rc);
@@ -23095,21 +23234,67 @@ void LayoutPane(Pane* pane) {
     int top = inner.top + (barHeight - buttonSize) / 2;
     int x = inner.left + S(4);
 
+    // What fits. The path comes first: when it gets too short, the search box
+    // shrinks and then the buttons go that have a key or a menu too.
+    int step = buttonSize + gap;
+    int searchWidth = std::clamp(innerWidth * 28 / 100, S(110), S(280));
+    std::vector<HWND> hidden;
+    auto shown = [&](HWND button) {
+        return std::find(hidden.begin(), hidden.end(), button) == hidden.end();
+    };
+    auto pathRoom = [&] {
+        int used = S(4) + S(4) + S(4) + S(6) + searchWidth + S(6);
+        for (HWND button : {pane->back, pane->forward, pane->up, pane->star,
+                            pane->refresh, pane->sort, pane->view,
+                            pane->preview}) {
+            used += shown(button) ? step : 0;
+        }
+        return innerWidth - used - (shown(pane->view) ? S(12) : 0);
+    };
+    int wanted = S(96);
+    if (pathRoom() < wanted) {
+        searchWidth = std::max(S(110), searchWidth - (wanted - pathRoom()));
+    }
+    for (HWND button : {pane->refresh, pane->forward, pane->preview,
+                        pane->sort, pane->view}) {
+        if (pathRoom() < wanted) {
+            hidden.push_back(button);
+        }
+    }
+    if (pathRoom() < wanted) {
+        searchWidth = std::max(S(70), searchWidth - (wanted - pathRoom()));
+    }
+    auto place = [&](HWND button, int left) {
+        SetWindowPos(button, nullptr, left, top, buttonSize, buttonSize,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS |
+                         (shown(button) ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        return shown(button);
+    };
+
     for (HWND button : {pane->back, pane->forward, pane->up}) {
-        SetWindowPos(button, nullptr, x, top, buttonSize, buttonSize,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        x += buttonSize + gap;
+        if (place(button, x)) {
+            x += step;
+        }
     }
 
-    int searchWidth = std::clamp(innerWidth * 28 / 100, S(120), S(280));
     pane->searchBox = {inner.right - S(6) - searchWidth, top,
                        inner.right - S(6), top + buttonSize};
-    int refreshX = pane->searchBox.left - S(6) - buttonSize;
-    SetWindowPos(pane->refresh, nullptr, refreshX, top, buttonSize,
-                 buttonSize, SWP_NOZORDER | SWP_NOACTIVATE);
-    int starX = refreshX - gap - buttonSize;
-    SetWindowPos(pane->star, nullptr, starX, top, buttonSize, buttonSize,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
+    int starX = pane->searchBox.left - S(6) + gap;
+    for (HWND button : {pane->preview, pane->view, pane->sort}) {
+        if (place(button, starX - step)) {
+            starX -= step;
+        }
+    }
+    pane->separatorX = 0;
+    if (shown(pane->view)) {
+        pane->separatorX = starX - S(7);
+        starX -= S(12);
+    }
+    for (HWND button : {pane->refresh, pane->star}) {
+        if (place(button, starX - step)) {
+            starX -= step;
+        }
+    }
 
     pane->pathBox = {x + S(4), top, std::max(x + S(4), starX - S(4)),
                      top + buttonSize};
@@ -23137,7 +23322,7 @@ void LayoutPane(Pane* pane) {
     int viewRight = inner.right;
     pane->previewRect = {};
     pane->previewSplitter = {};
-    if (g.showPreview) {
+    if (pane->showPreview) {
         int previewWidth = static_cast<int>(innerWidth * g.previewRatio);
         previewWidth = std::clamp(previewWidth, S(160),
                                   std::max(S(160), innerWidth - S(220)));
@@ -23163,43 +23348,74 @@ void LayoutMain() {
     int width = rc.right;
     int height = rc.bottom;
 
-    int toolbarHeight = S(48);
-    int favoritesHeight = g.showFavoritesBar ? S(36) : 0;
-    int topBar = toolbarHeight + favoritesHeight;
-    if (g.favoritesBar) {
-        SetWindowPos(g.favoritesBar, nullptr, 0, toolbarHeight, width,
-                     favoritesHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+    int topBar = S(kHeaderHeight);
     int buttonHeight = S(32);
-    int x = S(8);
-    for (HWND button : g.topButtons) {
-        if (button == g.topButtons[5]) {
-            // A thin line between the pane actions and Sort/View.
-            x += S(6);
-            g.toolbarSeparatorX = x;
-            x += S(1) + S(10);
+    CreateHeaderButtons();
+
+    // [Recent] [Favorites] [Pairs] ... [Swap] [Sync] | [Update to 3.x]
+    // [Quick Share] [...]
+    auto visible = [](HWND button) {
+        return button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE);
+    };
+    HWND leftButtons[] = {g.recentButton, g.favoritesButton, g.pairButton};
+    HWND rightButtons[] = {g.swapButton, g.syncButton, g.inboxButton};
+    auto rightWidth = [&] {
+        int total = S(8) + S(36) + S(12) + S(12);
+        for (HWND button : {g.swapButton, g.syncButton, g.inboxButton,
+                            g.updateButton}) {
+            total += visible(button) ? LabelButtonWidth(button) + S(4) : 0;
         }
-        int buttonWidth = LabelButtonWidth(button);
-        SetWindowPos(button, nullptr, x, (toolbarHeight - buttonHeight) / 2,
-                     buttonWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-        x += buttonWidth + S(4);
+        return total;
+    };
+    auto leftWidthNeeded = [&] {
+        int total = S(8);
+        for (HWND button : leftButtons) {
+            total += LabelButtonWidth(button) + S(4);
+        }
+        return total;
+    };
+    // Just the icons when there's no room for the text, first at the right.
+    for (HWND button : rightButtons) {
+        SetCompactButton(button, false);
     }
-    // At the right end, like File Explorer's Details button: [Update to
-    // 3.x] [Preview] [...]
+    for (HWND button : leftButtons) {
+        SetCompactButton(button, false);
+    }
+    int favorites = g.favoritesOnBar ? S(18) + FavoriteChipsWidth() : 0;
+    if (leftWidthNeeded() + favorites + rightWidth() > width) {
+        for (HWND button : rightButtons) {
+            SetCompactButton(button, true);
+        }
+    }
+    if (leftWidthNeeded() + rightWidth() > width) {
+        for (HWND button : leftButtons) {
+            SetCompactButton(button, true);
+        }
+    }
+
     int right = width - S(8);
-    for (HWND button :
-         {g.moreButton, g.previewButton, g.inboxButton, g.updateButton}) {
-        if (!button || !(GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE)) {
-            continue;
+    auto placeRight = [&](HWND button, int buttonWidth) {
+        if (!visible(button)) {
+            return;
         }
-        int buttonWidth =
-            button == g.moreButton ? S(36) : LabelButtonWidth(button);
-        int buttonX = std::max(x + S(8), right - buttonWidth);
-        SetWindowPos(button, nullptr, buttonX,
-                     (toolbarHeight - buttonHeight) / 2, buttonWidth,
-                     buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-        right = buttonX - S(4);
-    }
+        right -= buttonWidth;
+        SetWindowPos(button, nullptr, right, (topBar - buttonHeight) / 2,
+                     buttonWidth, buttonHeight,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        right -= S(4);
+    };
+    placeRight(g.moreButton, S(36));
+    placeRight(g.inboxButton, LabelButtonWidth(g.inboxButton));
+    placeRight(g.updateButton, LabelButtonWidth(g.updateButton));
+    right -= S(5);
+    g.toolbarSeparatorX = right;
+    right -= S(7);
+    placeRight(g.syncButton, LabelButtonWidth(g.syncButton));
+    placeRight(g.swapButton, LabelButtonWidth(g.swapButton));
+    SetWindowPos(g.favoritesBar, nullptr, 0, 0, std::max(0, right), topBar,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutFavoritesBar();
+    InvalidateRect(g.favoritesBar, nullptr, FALSE);
 
     int divider = S(8);
     int available = std::max(0, width - divider);
@@ -23304,6 +23520,15 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             SelectObject(dc, oldBrush);
             SelectObject(dc, oldPen);
             DeleteObject(pen);
+
+            if (pane->separatorX) {
+                RECT line = {pane->separatorX, pane->pathBox.top + S(7),
+                             pane->separatorX + std::max(1, S(1)),
+                             pane->pathBox.bottom - S(7)};
+                HBRUSH brush = CreateSolidBrush(g.colors.border);
+                FillRect(dc, &line, brush);
+                DeleteObject(brush);
+            }
 
             SetBkMode(dc, TRANSPARENT);
             RECT searchIcon = {pane->searchBox.left + S(6), pane->searchBox.top,
@@ -23427,6 +23652,21 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                     ToggleFavorite(pane);
                     FocusView(pane);
                     return 0;
+                case ID_SORT:
+                    SetActivePane(pane->index);
+                    ShowSortMenu(pane->sort);
+                    FocusView(pane);
+                    return 0;
+                case ID_VIEW:
+                    SetActivePane(pane->index);
+                    ShowViewMenu(pane->view);
+                    FocusView(pane);
+                    return 0;
+                case ID_PREVIEW:
+                    SetActivePane(pane->index);
+                    TogglePreview(pane);
+                    FocusView(pane);
+                    return 0;
                 case ID_PATH:
                     if (HIWORD(wParam) == EN_SETFOCUS) {
                         SetActivePane(pane->index);
@@ -23490,6 +23730,18 @@ Pane* CreatePane(int index) {
                                  L"Refresh (F5)");
     pane->star = CreateButton(pane->hwnd, ID_FAVORITE, kGlyphStar, L"",
                               L"Add to favorites (Ctrl+D)");
+    pane->sort = CreateButton(pane->hwnd, ID_SORT, kGlyphSort, L"",
+                              L"Sort and group this pane");
+    pane->view = CreateButton(pane->hwnd, ID_VIEW, kGlyphView, L"",
+                              L"Change how this pane shows items");
+    pane->preview = CreateButton(
+        pane->hwnd, ID_PREVIEW, kGlyphPreview, L"",
+        L"Show a preview and details of the selected file (Alt+P)");
+    // Up to 3.24, one setting for both panes.
+    pane->showPreview =
+        ReadIniInt(index == 0 ? L"ShowPreviewLeft" : L"ShowPreviewRight",
+                   ReadIniInt(L"ShowPreviewPane", 0)) != 0;
+    UpdatePreviewButton(pane);
 
     pane->crumbs = CreateWindowExW(0, kCrumbClass, L"", WS_CHILD | WS_VISIBLE, 0,
                                    0, 0, 0, pane->hwnd, nullptr, g.instance,
@@ -23861,8 +24113,8 @@ void ShowViewMenu(HWND button) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuItem(menu, IDM_NAVIGATION_PANE, L"Navigation pane",
                    g.showNavigationPane, false);
-    AppendMenuItem(menu, IDM_FAVORITES_BAR, L"Favorites bar",
-                   g.showFavoritesBar, false);
+    AppendMenuItem(menu, IDM_FAVORITES_BAR, L"Favorites on the bar",
+                   g.favoritesOnBar, false);
 
     SHELLSTATEW state = {};
     SHGetSetSettings(&state,
@@ -23920,7 +24172,7 @@ void AddFolderViewMenus(HMENU menu, IFolderView2* folderView) {
     }
     AddCompactSeparator(view);
     add(view, IDM_NAVIGATION_PANE, L"Navigation pane", g.showNavigationPane);
-    add(view, IDM_FAVORITES_BAR, L"Favorites bar", g.showFavoritesBar);
+    add(view, IDM_FAVORITES_BAR, L"Favorites on the bar", g.favoritesOnBar);
     SHELLSTATEW state = {};
     SHGetSetSettings(&state,
                      SSF_SHOWEXTENSIONS | SSF_SHOWALLOBJECTS |
@@ -23974,12 +24226,6 @@ bool HandleFolderViewCommand(UINT command, IFolderView2* folderView) {
 
 void RunCommand(int id) {
     switch (id) {
-        case ID_SORT:
-            ShowSortMenu(g.topButtons[5]);
-            break;
-        case ID_VIEW:
-            ShowViewMenu(g.topButtons[6]);
-            break;
         case ID_SWAP:
             SwapPanes();
             break;
@@ -23996,7 +24242,7 @@ void RunCommand(int id) {
             ShowSyncDialog();
             break;
         case ID_PREVIEW:
-            TogglePreview();
+            TogglePreview(ActivePane());
             break;
         case ID_MORE:
             ShowMoreMenu();
@@ -24008,9 +24254,7 @@ void RunCommand(int id) {
             OpenInbox(false);
             break;
         case IDM_FAVORITES_BAR:
-            g.showFavoritesBar = !g.showFavoritesBar;
-            ShowWindow(g.favoritesBar,
-                       g.showFavoritesBar ? SW_SHOW : SW_HIDE);
+            g.favoritesOnBar = !g.favoritesOnBar;
             LayoutMain();
             SaveSettings();
             break;
@@ -24053,12 +24297,12 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             HDC dc = BeginPaint(hWnd, &ps);
             RECT rc;
             GetClientRect(hWnd, &rc);
-            RECT topBar = {0, 0, rc.right, S(48)};
+            RECT topBar = {0, 0, rc.right, S(kHeaderHeight)};
             FillRect(dc, &topBar, g.barBrush);
             if (g.toolbarSeparatorX) {
-                RECT separator = {g.toolbarSeparatorX, S(14),
+                RECT separator = {g.toolbarSeparatorX, S(12),
                                   g.toolbarSeparatorX + std::max(1, S(1)),
-                                  S(34)};
+                                  S(32)};
                 HBRUSH separatorBrush = CreateSolidBrush(g.colors.border);
                 FillRect(dc, &separator, separatorBrush);
                 DeleteObject(separatorBrush);
@@ -24478,7 +24722,7 @@ bool HandleAppKeys(const MSG& msg) {
         return true;
     }
     if (alt && !ctrl && !shift && key == 'P') {
-        TogglePreview();
+        TogglePreview(ActivePane());
         return true;
     }
     if (key == VK_F9 && !ctrl && !alt && !shift) {
@@ -24737,8 +24981,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g.active = ReadIniInt(L"ActivePane", 0) == 1 ? 1 : 0;
     g.showNavigationPane = ReadIniInt(L"ShowNavigationPane", 0) != 0;
     g.keepBothOnConflict = ReadIniInt(L"KeepBothOnConflict", 0) != 0;
-    g.showFavoritesBar = ReadIniInt(L"ShowFavoritesBar", 1) != 0;
-    g.showPreview = ReadIniInt(L"ShowPreviewPane", 0) != 0;
+    g.favoritesOnBar = ReadIniInt(L"FavoritesOnBar", 0) != 0;
     g.autoCheckUpdates = ReadIniInt(L"AutoCheckUpdates", 1) != 0;
     g.classicMenu = ReadIniInt(L"ClassicContextMenu", 0) != 0;
     g.menuLabels = ReadIniInt(L"MenuButtonLabels", 0) != 0;
@@ -24780,30 +25023,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     SendMessageW(g.tooltip, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
                  FALSE);
 
-    g.topButtons[0] = CreateButton(g.main, ID_SWAP, kGlyphSwap, L"Swap panes",
-                                   L"Swap the two folders (Ctrl+U)");
-    g.topButtons[1] = CreateButton(
-        g.main, ID_MIRROR, kGlyphMirror, L"Open in other pane",
-        L"Show the selected folder, or this folder, in the other pane (Ctrl+M)");
-    g.topButtons[2] =
-        CreateButton(g.main, ID_COPY, kGlyphCopy, L"Copy to other pane",
-                     L"Copy the selected items to the other pane's folder (F7)");
-    g.topButtons[3] =
-        CreateButton(g.main, ID_MOVE, kGlyphMove, L"Move to other pane",
-                     L"Move the selected items to the other pane's folder (F8)");
-    g.topButtons[4] = CreateButton(
+    g.swapButton = CreateButton(g.main, ID_SWAP, kGlyphSwap, L"Swap",
+                                L"Swap the two folders (Ctrl+U)");
+    g.syncButton = CreateButton(
         g.main, ID_SYNC, kGlyphSync, L"Sync",
         L"Copy what's new or different to the other pane's folder (F9)");
-    g.topButtons[5] = CreateButton(g.main, ID_SORT, kGlyphSort, L"Sort",
-                                   L"Sort and group the active pane");
-    g.topButtons[6] = CreateButton(g.main, ID_VIEW, kGlyphView, L"View",
-                                   L"Change how the active pane shows items");
-    g.previewButton = CreateButton(
-        g.main, ID_PREVIEW, kGlyphPreview, L"Preview",
-        L"Show a preview and details of the selected file (Alt+P)");
-    if (g.showPreview) {
-        SetPropW(g.previewButton, L"checked", reinterpret_cast<HANDLE>(1));
-    }
     g.moreButton = CreateButton(g.main, ID_MORE, 0xE712, L"",
                                 L"Updates and about DualPane");
     g.updateButton = CreateButton(g.main, ID_UPDATE, 0xE896, L"Update",
@@ -24817,10 +25041,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (!g.showInbox) {
         ShowWindow(g.inboxButton, SW_HIDE);
     }
-    for (HWND dropdown : {g.topButtons[5], g.topButtons[6]}) {
-        SetPropW(dropdown, L"dropdown", reinterpret_cast<HANDLE>(1));
-    }
-
     // The system's small icon list, for folder icons in the path bar.
     SHFILEINFOW iconInfo = {};
     g.smallImages = reinterpret_cast<HIMAGELIST>(
@@ -24837,7 +25057,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     LoadRecentFolders();
     g.favoritesBar = CreateWindowExW(
         0, kFavoritesClass, L"",
-        WS_CHILD | WS_CLIPCHILDREN | (g.showFavoritesBar ? WS_VISIBLE : 0), 0,
+        WS_CHILD | WS_CLIPCHILDREN | WS_VISIBLE, 0,
         0, 0, 0, g.main,
         nullptr, instance, nullptr);
 

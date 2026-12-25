@@ -16,24 +16,42 @@ to install.
 The first time you run it, Windows SmartScreen may warn you because the app
 isn't code-signed. Click **More info**, then **Run anyway**.
 
-### Toolbar
+### The top row
 
 | Button | What it does | Shortcut |
 | --- | --- | --- |
-| Swap panes | Swaps the two folders | Ctrl+U |
-| Open in other pane | Shows the selected folder (or, with nothing selected, this folder) in the other pane | Ctrl+M |
-| Copy to other pane | Copies the selected items to the other pane's folder | F7 |
-| Move to other pane | Moves the selected items to the other pane's folder | F8 |
+| Recent | Files that changed or arrived in the past week (see [Recent files](#recent-files)) | |
+| Favorites ˅ | Your favorite folders (see [Favorites](#favorites)) | Ctrl+1 to 9 |
+| Pairs ˅ | Two folders saved together (see [Saved pairs](#saved-pairs)) | Ctrl+1 to 9 |
+| Swap | Swaps the two folders | Ctrl+U |
 | Sync | Copies what's new or different from the active pane's folder to the other pane's folder (see below) | F9 |
-| Preview (right end) | Shows a preview and details of the selected file in each pane | Alt+P |
-| ⋯ (right end) | Check for updates, About DualPane | |
-| Sort ˅ | Sort by name, date modified, type, size or date created; ascending or descending; group by | |
-| View ˅ | Extra large, large, medium or small icons, list, details, tiles or content; navigation pane; show file name extensions, hidden items or item check boxes | Ctrl+Shift+1 to 8 |
+| Quick Share | Files received from your phone | |
+| ⋯ | Check for updates, tools, About DualPane | |
+
+In a narrow window, the buttons show just their icons.
+
+Each pane also has its own buttons, next to its folder's path:
+
+| Button | What it does | Shortcut |
+| --- | --- | --- |
+| ☆ | Adds this folder to your favorites, or removes it | Ctrl+D |
+| Sort | Sort by name, date modified, type, size or date created; ascending or descending; group by | |
+| View | Extra large, large, medium or small icons, list, details, tiles or content; navigation pane; show file name extensions, hidden items or item check boxes | Ctrl+Shift+1 to 8 |
+| Preview | Shows a preview and details of the selected file | Alt+P |
+
+When a pane is too narrow for all of them, Refresh (F5), Forward (Alt+Right),
+Preview, Sort and View make room for the path, in that order. Sort and View are
+also on the right-click menu for an empty spot.
+
+To copy or move files to the other pane, drag them there, use the right-click
+menu, or press F7 (copy) or F8 (move). Ctrl+M shows the selected folder (or,
+with nothing selected, this folder) in the other pane.
 
 ### Preview
 
-Click **Preview** at the right end of the toolbar (or press Alt+P) to add a
-preview column to each pane. Select a file to see:
+Click the **Preview** icon in a pane (or press Alt+P for the active pane) to
+add a preview column to it. Each pane has its own, so it can be on in one and
+off in the other. Select a file to see:
 
 * **Pictures:** a large preview.
 * **PDFs, Word, Excel, PowerPoint and other files:** Windows' own preview, the
@@ -75,36 +93,38 @@ links (junctions) are left out.
 
 ### Favorites
 
-The favorites bar under the toolbar holds your pinned folders.
+Click **Favorites** in the top row for a menu of your favorite folders.
 
 * **Add a folder:** click the ☆ star in a pane's bar (or press Ctrl+D) to add
   the folder that pane shows. The star turns solid for a favorite; click it
   again to remove it. You can also drag folders from a pane, or from File
-  Explorer, onto the bar. Dragging only adds a favorite; nothing is copied or
-  moved.
-* **Open one:** click it to open it in the active pane. Ctrl+click or
-  middle-click opens it in the other pane. Ctrl+1 to Ctrl+9 open the first
-  nine.
-* **Rearrange:** drag a favorite along the bar, or right-click it for Move
-  left, Move right, Open in left or right pane, and Remove.
-* When there are more than fit, **»** at the right end lists the rest.
+  Explorer, onto the top row. Dragging only adds a favorite; nothing is copied
+  or moved.
+* **Open one:** click it to open it in the active pane. Ctrl+click opens it in
+  the other pane. Ctrl+1 to Ctrl+9 open the first nine.
+* **Rearrange:** right-click one in the menu for Move up, Move down, Open in
+  left or right pane, and Remove.
+* **One-click buttons:** turn on **Show favorites on the bar** in the menu to
+  also have your favorites and pairs as buttons in the top row. You can drag
+  those to rearrange them, and middle-click opens one in the other pane. When
+  there are more than fit, **»** lists the rest.
 * Your favorites are also at the top of the path bar's first **›** menu.
-* To hide the bar, use **View > Favorites bar**.
 
 #### Saved pairs
 
 A saved pair remembers both open folders, so one click opens the two of them.
 
-* **Save one:** open the two folders and click **Save pair** at the left end of
-  the favorites bar (or press Ctrl+Shift+D). It's added to the bar, named after
-  the folders, like **Downloads | Pictures**.
-* **Open one:** click it. The first folder opens on the left and the second on
-  the right.
-* **Change one:** right-click it to rename it, to change it to the folders that
-  are open now, to move it, or to remove it. While a saved pair is open, the
-  button says **Pair saved**; click that to remove it.
+* **Save one:** open the two folders and choose **Pairs > Save the two open
+  folders** (or press Ctrl+Shift+D). It's named after the folders, like
+  **Downloads | Pictures**.
+* **Open one:** choose it in the **Pairs** menu. The first folder opens on the
+  left and the second on the right.
+* **Change one:** right-click it in the menu to rename it, to change it to the
+  folders that are open now, to move it, or to remove it. While a saved pair is
+  open, the icon on the Pairs button is blue.
 
-Pairs count as favorites, so dragging and Ctrl+1 to Ctrl+9 work for them too.
+Pairs count as favorites, so Ctrl+1 to Ctrl+9 work for them too. The menus show
+the key for each one.
 
 A favorite on a drive that isn't connected, such as a USB stick, is greyed out
 until the drive is back.
@@ -112,7 +132,7 @@ until the drive is back.
 ### When names clash
 
 When you drag files into a pane from the other one or from File Explorer, or
-copy or move them with F7/F8 or the toolbar buttons, and a file with the same
+copy or move them with F7/F8 or the right-click menu, and a file with the same
 name is already there, DualPane asks first, in a slim bar near the bottom of its
 window. **Keep both** adds a number to the new copy's name, like
 `Report (2).pdf`. You can also choose **Replace**, **Skip**, **Compare** (see
@@ -210,7 +230,8 @@ folder:
 * A row of icons: **New folder**, Paste, Undo and Refresh. New folder makes
   the folder right there, ready for you to type its name. Paste and Undo are
   gray when there's nothing to paste or undo.
-* **View**, **Sort by** and **Group by**, with the same choices as the toolbar.
+* **View**, **Sort by** and **Group by**, with the same choices as the pane's
+  buttons.
 * **New:** Windows' own list, such as a text document or a Word file.
 * [Open in Terminal](#terminal), [Folder sizes](#folder-sizes), [Find
   duplicates](#finding-duplicate-files), [Find similar
@@ -245,7 +266,7 @@ Before you type, it lists recent files and folders (see
 
 ## Recent files
 
-* **Recent** (at the left end of the favorites bar, or in the ⋯ menu) shows the
+* **Recent** (at the left end of the top row, or in the ⋯ menu) shows the
   files in your user folders (Desktop, Documents, Downloads, ...) that changed
   or arrived in the past week, newest first, with the folder each one is in.
   They're the real files, so you can open, preview, copy, move and right-click
@@ -578,7 +599,7 @@ one.
 
 DualPane checks GitHub for a newer version a few seconds after it starts. If
 there is one, an **Update to 3.x** button appears at the right end of the
-toolbar; nothing pops up. You can also choose **⋯ > Check for updates**, and
+top row; nothing pops up. You can also choose **⋯ > Check for updates**, and
 turn the automatic check off with **⋯ > Check for updates when DualPane
 starts**.
 
