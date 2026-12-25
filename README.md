@@ -53,16 +53,20 @@ with nothing selected, this folder) in the other pane.
 **⋯ > Glass theme > Use the glass theme** shows your Windows wallpaper, softly
 blurred, behind the whole window. It's off until you turn it on.
 
+* **Show the windows behind DualPane** shows whatever is really behind it: your
+  browser, a video or the desktop, blurred by Windows. It needs Windows 11
+  22H2 or later, and **Settings > Personalization > Colors > Transparency
+  effects** turned on. When Windows turns the blur off, such as while saving
+  energy, DualPane shows your wallpaper or picture until it's back.
 * **Show the Windows wallpaper** follows your wallpaper when it changes, also
   in a slide show, and uses the one of the monitor DualPane is on.
   **Choose a picture...** uses a picture of your own instead. With a plain
   desktop, you get its color with a glow of the accent color.
-* **More of the picture**, **Balanced** and **Easier to read** set how much of
-  the picture you see. Bright pictures are dimmed more, so names stay clear.
+* **More see-through**, **Balanced** and **Easier to read** set how much you see
+  of it. Bright pictures are dimmed more, so names stay clear.
 
 It works in dark and light mode. Menus, dialogs, documents in the preview and
-the navigation pane stay solid. It shows the wallpaper, not other windows behind
-DualPane, and it's off while Windows uses a contrast theme.
+the navigation pane stay solid. It's off while Windows uses a contrast theme.
 
 ### Preview
 
