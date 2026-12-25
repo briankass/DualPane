@@ -182,18 +182,21 @@ DualPane draws one that looks and works the same way:
   it's installed) and Delete. Copy puts the items on the clipboard;
   right-click it to copy them to the other pane instead. Move moves them to
   the other pane.
-* Open, Open in other pane and [Open in Terminal](#terminal) (folders), Open
-  with, [Convert to](#converting-files), [Resize
-  pictures](#resizing-pictures), [Trim or edit
-  video](#trimming-and-editing-videos) (a video), [Join
-  videos](#joining-videos) (several), [Checksum and
-  compare](#checksums-and-comparing-files) (files), [What's using this
-  file?](#whats-using-this-file), [Find
-  duplicates](#finding-duplicate-files), [Folder size](#folder-sizes),
-  [Find similar photos](#finding-similar-photos), [Sort photos by
-  date](#sorting-photos-by-date), Copy as path
-  (Ctrl+Shift+C), **NanaZip** (when it's installed), Add to Favorites
-  (folders) and Properties.
+* **Open:** Open, Open with, and for folders Open in other pane and [Open in
+  Terminal](#terminal).
+* **What fits the file:** **Rotate left** and **Rotate right** next to each
+  other (photos; the menu stays open, so you can turn a photo twice), [Trim or
+  edit video](#trimming-and-editing-videos), [Join
+  videos](#joining-videos), [Resize picture](#resizing-pictures), [Convert
+  to](#converting-files) and Set as desktop background.
+* **The file itself:** Copy as path (Ctrl+Shift+C), **NanaZip** (when it's
+  installed), Add to Favorites (folders) and **File tools** or **Folder
+  tools**: [Checksum and compare](#checksums-and-comparing-files), [What's
+  using this file?](#whats-using-this-file), [Find
+  copies](#finding-duplicate-files), [Folder size](#folder-sizes), [Find
+  similar photos](#finding-similar-photos) and [Sort photos by
+  date](#sorting-photos-by-date).
+* **Properties.**
 * **App extensions:** what other apps add to the menu, such as Quick Share,
   NanaZip and Edit in Notepad.
 * **Customize menu:** show the classic menu, turn the Quick Share button or
@@ -412,7 +415,7 @@ them one after another in a single new video, named after the first one, like
 
 ## Checksums and comparing files
 
-Right-click files and choose **Checksum and compare**:
+Right-click files and choose **File tools > Checksum and compare**:
 
 * **Copy SHA-256** puts the file's checksum on the clipboard. With several
   files selected, it copies a list with each file's name.
@@ -488,7 +491,7 @@ them.
 
 **⋯ > Folder sizes** shows what takes up the space in the open folder, with the
 largest first and a bar for each item's share. Right-click a folder or a drive
-and choose **Folder size** to look at that one, or select several items and
+and choose **Folder tools > Folder size** to look at that one, or select several items and
 choose **Sizes of these** to compare them.
 
 Double-click a folder (or press Enter) to see what's in it, and use **Up** (or

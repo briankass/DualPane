@@ -371,6 +371,11 @@ struct Pane {
     ComPtr<IPreviewHandler> previewHandler;
     Pidl previewItem;
     int previewSelectedCount = -1;
+    // After rotating a photo: the file to watch for the change, how it was
+    // before, and until when.
+    std::wstring previewWatch;
+    WIN32_FILE_ATTRIBUTE_DATA previewBefore = {};
+    ULONGLONG previewWatchUntil = 0;
     UINT previewGeneration = 0;
     bool previewLoading = false;
     HBITMAP previewBitmap = nullptr;
@@ -437,6 +442,7 @@ void RunCommand(int id);
 void ShowSyncDialog();
 void UpdatePreview(Pane* pane);
 void ClearPreview(Pane* pane);
+void WatchPreviewFile(Pane* pane, const std::wstring& path);
 void LayoutPreviewContents(Pane* pane);
 void LayoutPane(Pane* pane);
 void PaintPreview(Pane* pane, HDC dc);
@@ -5469,9 +5475,35 @@ void OnPreviewReady(Pane* pane, LPARAM lParam) {
     LayoutPreviewContents(pane);
 }
 
+// Has the preview load again once this file has changed. Rotating a photo
+// can take a moment.
+void WatchPreviewFile(Pane* pane, const std::wstring& path) {
+    pane->previewWatch.clear();
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard,
+                             &pane->previewBefore)) {
+        pane->previewWatch = path;
+        pane->previewWatchUntil = GetTickCount64() + 10000;
+    }
+}
+
 void UpdatePreview(Pane* pane) {
     if (!g.showPreview || g.previewPaused || !pane->browser) {
         return;
+    }
+    if (!pane->previewWatch.empty()) {
+        WIN32_FILE_ATTRIBUTE_DATA now = {};
+        const WIN32_FILE_ATTRIBUTE_DATA& before = pane->previewBefore;
+        if (GetTickCount64() > pane->previewWatchUntil) {
+            pane->previewWatch.clear();
+        } else if (GetFileAttributesExW(pane->previewWatch.c_str(),
+                                        GetFileExInfoStandard, &now) &&
+                   (CompareFileTime(&now.ftLastWriteTime,
+                                    &before.ftLastWriteTime) != 0 ||
+                    now.nFileSizeLow != before.nFileSizeLow ||
+                    now.nFileSizeHigh != before.nFileSizeHigh)) {
+            pane->previewBefore = now;
+            ClearPreview(pane);  // Loads it again below
+        }
     }
     ComPtr<IFolderView2> folderView;
     if (FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put())))) {
@@ -7469,6 +7501,7 @@ enum : UINT {
     IDC_FOLDER_SIZES,
     IDC_SORT_PHOTOS,
     IDC_FIND_SIMILAR,
+    IDC_ROTATE_ROW,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -7495,11 +7528,20 @@ constexpr WCHAR kGlyphNewFolder = 0xE8F4;
 constexpr WCHAR kGlyphPaste = 0xE77F;
 constexpr WCHAR kGlyphUndo = 0xE7A7;
 constexpr WCHAR kGlyphGroup = 0xF168;
+constexpr WCHAR kGlyphExtensions = 0xEA86;  // A puzzle piece
+constexpr WCHAR kGlyphFileTools = 0xE821;   // Looks like a toolbox
+constexpr WCHAR kGlyphTurn = 0xE7AD;        // Clockwise
+constexpr WCHAR kGlyphBackground = 0xE771;
+constexpr WCHAR kGlyphPinTo = 0xE718;
+constexpr WCHAR kGlyphUnpinFrom = 0xE77A;
+constexpr WCHAR kGlyphInstall = 0xE896;
+constexpr WCHAR kGlyphDisc = 0xE958;
 
 enum class TopAction {
     Cut, Copy, Move, Rename, Share, QuickShare, Delete,
     // On the menu for an empty spot in the folder
-    NewFolder, Paste, Undo, Refresh
+    NewFolder, Paste, Undo, Refresh,
+    RotateLeft, RotateRight
 };
 
 // One item of the menu. Drawn by DualPane (see MeasureCompactItem and
@@ -7515,6 +7557,8 @@ struct CompactMenuItem {
     bool disabled = false;
     bool checked = false;
     bool topRow = false;
+    bool rotateRow = false;
+    bool mirrored = false;  // Draws the glyph the other way round
 };
 
 struct TopButton {
@@ -7541,6 +7585,13 @@ struct CompactMenu {
     bool rightClick = false;      // The menu was closed with the right button
     HWND topRowWindow = nullptr;  // The menu window showing the top row
     RECT topRowRect = {};         // In that window's client coordinates
+    // "Rotate left" and "Rotate right", next to each other on one row. Also
+    // one menu item to Windows.
+    std::vector<TopButton> rotate;
+    int rotateHot = -1;
+    bool rotateSelected = false;
+    HWND rotateWindow = nullptr;
+    RECT rotateRect = {};
     HHOOK hook = nullptr;
 } g_compact;
 
@@ -7720,7 +7771,8 @@ CompactMenuItem* AddCompactItem(HMENU menu,
     MENUITEMINFOW mii = {sizeof(mii)};
     mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_DATA | MIIM_STATE |
                 (submenu ? MIIM_SUBMENU : 0);
-    mii.fType = MFT_OWNERDRAW;
+    // As a real separator, the arrow keys skip it.
+    mii.fType = MFT_OWNERDRAW | (raw->separator ? MFT_SEPARATOR : 0);
     mii.wID = id;
     mii.hSubMenu = submenu;
     mii.fState = raw->disabled || raw->separator ? MFS_DISABLED : 0;
@@ -7863,8 +7915,44 @@ void DrawItemPicture(HDC dc, const CompactMenuItem& item, RECT box,
                    box.top + (box.bottom - box.top - g.iconSize) / 2,
                    item.icon, g.iconSize, g.iconSize, 0, nullptr, DI_NORMAL);
     } else if (item.glyph) {
-        DrawGlyph(dc, item.glyph, g.iconFont, box, color);
+        if (item.mirrored) {
+            int saved = SaveDC(dc);
+            SetGraphicsMode(dc, GM_ADVANCED);
+            XFORM flip = {-1, 0, 0, 1,
+                          static_cast<FLOAT>(box.left + box.right), 0};
+            ModifyWorldTransform(dc, &flip, MWT_LEFTMULTIPLY);
+            DrawGlyph(dc, item.glyph, g.iconFont, box, color);
+            RestoreDC(dc, saved);
+        } else {
+            DrawGlyph(dc, item.glyph, g.iconFont, box, color);
+        }
     }
+}
+
+// The icon for one of Windows' own commands, which come without a picture.
+WCHAR GlyphForVerb(const std::wstring& verb) {
+    if (verb == L"runas" || verb == L"runasuser") {
+        return kGlyphAdmin;
+    }
+    if (verb == L"setdesktopwallpaper") {
+        return kGlyphBackground;
+    }
+    if (verb == L"rotate90" || verb == L"rotate270") {
+        return kGlyphTurn;
+    }
+    if (verb == L"mount" || verb == L"eject") {
+        return kGlyphDisc;
+    }
+    if (verb == L"install") {
+        return kGlyphInstall;
+    }
+    if (verb == L"pintostartscreen" || verb == L"taskbarpin") {
+        return kGlyphPinTo;
+    }
+    if (verb == L"taskbarunpin") {
+        return kGlyphUnpinFrom;
+    }
+    return 0;
 }
 
 int CompactTopCellWidth(HDC dc) {
@@ -7899,6 +7987,20 @@ void MeasureCompactItem(MEASUREITEMSTRUCT* measure) {
         return;
     }
     HGDIOBJ old = SelectObject(dc, g.textFont);
+    if (item->rotateRow) {
+        int widest = 0;
+        SIZE size = {};
+        for (const TopButton& button : g_compact.rotate) {
+            GetTextExtentPoint32W(dc, button.label.c_str(),
+                                  static_cast<int>(button.label.size()), &size);
+            widest = std::max(widest, static_cast<int>(size.cx));
+        }
+        SelectObject(dc, old);
+        ReleaseDC(g.main, dc);
+        measure->itemWidth = 2 * (widest + S(20) + S(10) + S(24)) + S(24);
+        measure->itemHeight = std::max<int>(S(20), size.cy) + S(22);
+        return;
+    }
     SIZE text = {};
     GetTextExtentPoint32W(dc, item->text.c_str(),
                           static_cast<int>(item->text.size()), &text);
@@ -7960,6 +8062,60 @@ void DrawCompactTopRow(const DRAWITEMSTRUCT* draw) {
     }
 }
 
+// The two buttons' places in their row.
+RECT RotateCell(const RECT& row, int index) {
+    int left = row.left + S(8);
+    int right = row.right - S(8);
+    int middle = (left + right) / 2;
+    RECT cell = {index == 0 ? left : middle + S(3), row.top + S(3),
+                 index == 0 ? middle - S(3) : right, row.bottom - S(3)};
+    return cell;
+}
+
+void DrawRotateRow(const DRAWITEMSTRUCT* draw) {
+    HDC dc = draw->hDC;
+    bool disabled =
+        reinterpret_cast<const CompactMenuItem*>(draw->itemData)->disabled;
+    bool selected = (draw->itemState & ODS_SELECTED) && !disabled;
+    COLORREF color = disabled ? g.colors.subtle : g.colors.text;
+    g_compact.rotateWindow = WindowFromDC(dc);
+    g_compact.rotateRect = draw->rcItem;
+    g_compact.rotateSelected = selected;
+    if (selected && g_compact.rotateHot < 0) {
+        g_compact.rotateHot = 0;  // Reached with the keyboard
+    }
+    SetBkMode(dc, TRANSPARENT);
+    for (int i = 0; i < static_cast<int>(g_compact.rotate.size()); i++) {
+        const TopButton& button = g_compact.rotate[i];
+        RECT cell = RotateCell(draw->rcItem, i);
+        bool hot = selected && i == g_compact.rotateHot;
+        FillRoundRect(dc, cell, g.colors.border);
+        RECT inside = cell;
+        InflateRect(&inside, -std::max(1, S(1)), -std::max(1, S(1)));
+        FillRoundRect(dc, inside, hot ? g.colors.hover : g.colors.bar);
+
+        HGDIOBJ old = SelectObject(dc, g.textFont);
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, button.label.c_str(),
+                              static_cast<int>(button.label.size()), &size);
+        int x = std::max<int>(cell.left + S(6),
+                              (cell.left + cell.right - size.cx - S(30)) / 2);
+        RECT picture = {x, cell.top, x + S(20), cell.bottom};
+        CompactMenuItem look;
+        look.glyph = button.glyph;
+        look.mirrored = button.action == TopAction::RotateLeft;
+        DrawItemPicture(dc, look, picture, color);
+        SelectObject(dc, g.textFont);
+        RECT label = {x + S(30), cell.top, cell.right - S(4), cell.bottom};
+        SetTextColor(dc, color);
+        DrawTextW(dc, button.label.c_str(),
+                  static_cast<int>(button.label.size()), &label,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+}
+
 void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
     auto* item = reinterpret_cast<const CompactMenuItem*>(draw->itemData);
     if (!item) {
@@ -7978,6 +8134,8 @@ void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
         DeleteObject(brush);
     } else if (item->topRow) {
         DrawCompactTopRow(draw);
+    } else if (item->rotateRow) {
+        DrawRotateRow(draw);
     } else {
         bool selected = (draw->itemState & ODS_SELECTED) && !item->disabled;
         if (selected) {
@@ -8030,6 +8188,32 @@ void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
 // Follows the mouse and the arrow keys over the top row of buttons, which is
 // one menu item to Windows.
 LRESULT CALLBACK CompactMenuFilter(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == MSGF_MENU && g_compact.rotateWindow) {
+        auto* msg = reinterpret_cast<MSG*>(lParam);
+        int hot = g_compact.rotateHot;
+        bool arrow = msg->message == WM_KEYDOWN && g_compact.rotateSelected &&
+                     (msg->wParam == VK_LEFT || msg->wParam == VK_RIGHT);
+        if (msg->message == WM_MOUSEMOVE) {
+            POINT pt = msg->pt;
+            ScreenToClient(g_compact.rotateWindow, &pt);
+            const RECT& rc = g_compact.rotateRect;
+            if (PtInRect(&rc, pt)) {
+                hot = pt.x < (rc.left + rc.right) / 2 ? 0 : 1;
+            } else if (!g_compact.rotateSelected) {
+                hot = -1;
+            }
+        } else if (arrow) {
+            hot = msg->wParam == VK_LEFT ? 0 : 1;
+        }
+        if (hot != g_compact.rotateHot) {
+            g_compact.rotateHot = hot;
+            InvalidateRect(g_compact.rotateWindow, &g_compact.rotateRect,
+                           FALSE);
+        }
+        if (arrow) {
+            return TRUE;
+        }
+    }
     if (code == MSGF_MENU && g_compact.topRowWindow) {
         auto* msg = reinterpret_cast<MSG*>(lParam);
         int count = static_cast<int>(g_compact.buttons.size());
@@ -8260,16 +8444,31 @@ void AddFolderViewMenus(HMENU menu, IFolderView2* folderView);
 bool HandleFolderViewCommand(UINT command, IFolderView2* folderView);
 
 // Shows a menu made with the functions above. Returns the chosen command.
-UINT TrackCompactMenu(HMENU menu, POINT pt) {
+// `stay` can run a command itself and return true to keep the menu open.
+UINT TrackCompactMenu(HMENU menu,
+                      POINT pt,
+                      const std::function<bool(UINT)>& stay = nullptr) {
     g_compact.active = true;
-    g_compact.hook = SetWindowsHookExW(WH_MSGFILTER, CompactMenuFilter,
-                                       nullptr, GetCurrentThreadId());
-    UINT command = TrackPopupMenuEx(
-        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-        pt.x, pt.y, g.main, nullptr);
-    if (g_compact.hook) {
-        UnhookWindowsHookEx(g_compact.hook);
-    }
+    UINT command = 0;
+    UINT animation = 0;
+    do {
+        g_compact.rotateHot = -1;
+        g_compact.rotateWindow = nullptr;
+        g_compact.rotateSelected = false;
+        g_compact.topRowWindow = nullptr;
+        g_compact.topRowSelected = false;
+        g_compact.hook = SetWindowsHookExW(WH_MSGFILTER, CompactMenuFilter,
+                                           nullptr, GetCurrentThreadId());
+        command = TrackPopupMenuEx(menu,
+                                   TPM_RETURNCMD | TPM_RIGHTBUTTON |
+                                       TPM_LEFTALIGN | TPM_TOPALIGN | animation,
+                                   pt.x, pt.y, g.main, nullptr);
+        if (g_compact.hook) {
+            UnhookWindowsHookEx(g_compact.hook);
+            g_compact.hook = nullptr;
+        }
+        animation = TPM_NOANIMATION;
+    } while (command && stay && stay(command));
     g_compact.active = false;
     DestroyMenu(menu);
     for (auto& item : g_compact.items) {
@@ -8306,17 +8505,15 @@ void AddExtensionsMenu(HMENU menu,
         DestroyMenu(appMenu);
         return;
     }
-    AddCompactSeparator(menu);
     auto item = std::make_unique<CompactMenuItem>();
     item->text = L"App extensions";
-    item->glyph = kGlyphApps;
+    item->glyph = kGlyphExtensions;
     AddCompactItem(menu, 0, std::move(item), appMenu);
 }
 
 // "Customize menu", with the settings for the menu of selected items if
 // wanted.
 void AddCustomizeMenu(HMENU menu, bool forItems) {
-    AddCompactSeparator(menu);
     HMENU customize = CreateCompactPopup();
     AddCompactCommand(customize, IDC_SHOW_CLASSIC, L"Show classic menu",
                       kGlyphMore, L"Shift+right-click");
@@ -8463,6 +8660,7 @@ bool ShowFolderMenu(Pane* pane,
     std::wstring folder = TerminalFolder(pane);
     if (!folder.empty()) {
         AddTerminalMenu(menu);
+        AddCompactSeparator(menu);
         AddCompactCommand(menu, IDC_FOLDER_SIZES, L"Folder sizes", kGlyphChart);
         AddCompactCommand(menu, IDC_FIND_DUPLICATES, L"Find duplicates",
                           kGlyphCopy);
@@ -8470,6 +8668,7 @@ bool ShowFolderMenu(Pane* pane,
                           kGlyphPicture);
         AddCompactCommand(menu, IDC_SORT_PHOTOS, L"Sort photos by date",
                           kGlyphCalendar);
+        AddCompactSeparator(menu);
         AddCompactCommand(menu, IDC_COPY_PATH, L"Copy folder path", kGlyphPath);
     }
     Pidl open = GetPaneFolder(pane);
@@ -8480,6 +8679,7 @@ bool ShowFolderMenu(Pane* pane,
                                      : L"Add to Favorites",
                           isFavorite ? kGlyphStarFilled : kGlyphStar);
     }
+    AddCompactSeparator(menu);
     const ClassicEntry* properties = findVerb(entries, L"properties");
     if (properties && !properties->disabled) {
         AddCompactCommand(menu, properties->id, L"Properties", kGlyphWrench);
@@ -8784,34 +8984,67 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
             DestroyMenu(openWith);
         }
     }
+    // Windows' own commands, each in the section it fits.
+    auto addVerbs = [&](std::initializer_list<PCWSTR> verbs) {
+        for (const ClassicEntry* entry : mainVerbs) {
+            if (std::find(verbs.begin(), verbs.end(), entry->verb) ==
+                verbs.end()) {
+                continue;
+            }
+            size_t before = g_compact.items.size();
+            AddMirroredEntry(menu, contextMenu.Get(), *entry);
+            if (!entry->bitmap && g_compact.items.size() > before) {
+                CompactMenuItem* added = g_compact.items.back().get();
+                added->glyph = GlyphForVerb(entry->verb);
+                added->mirrored = entry->verb == L"rotate270";
+            }
+        }
+    };
+    addVerbs({L"runas", L"runasuser", L"mount", L"eject", L"install"});
+
+    // What can be done with pictures, videos and documents.
+    AddCompactSeparator(menu);
+    const ClassicEntry* rotateLeft = nullptr;
+    const ClassicEntry* rotateRight = nullptr;
     for (const ClassicEntry* entry : mainVerbs) {
-        size_t before = g_compact.items.size();
-        AddMirroredEntry(menu, contextMenu.Get(), *entry);
-        if (entry->verb == L"runas" && !entry->bitmap &&
-            g_compact.items.size() > before) {
-            g_compact.items.back()->glyph = kGlyphAdmin;
+        if (entry->verb == L"rotate270") {
+            rotateLeft = entry;
+        } else if (entry->verb == L"rotate90") {
+            rotateRight = entry;
         }
     }
+    if (rotateLeft && rotateRight) {
+        for (const ClassicEntry* entry : {rotateLeft, rotateRight}) {
+            TopButton button;
+            button.action = entry == rotateLeft ? TopAction::RotateLeft
+                                                : TopAction::RotateRight;
+            button.label = entry->text;
+            button.glyph = kGlyphTurn;
+            button.classicId = entry->id;
+            g_compact.rotate.push_back(std::move(button));
+        }
+        auto row = std::make_unique<CompactMenuItem>();
+        row->rotateRow = true;
+        // Gray for a photo that can't be changed, such as a read-only one.
+        row->disabled = rotateLeft->disabled || rotateRight->disabled;
+        AddCompactItem(menu, IDC_ROTATE_ROW, std::move(row));
+    } else {
+        addVerbs({L"rotate270", L"rotate90"});
+    }
+    bool onlyFiles = filePaths.size() == count;
+    if (onlyFiles) {
+        AddTrimMenu(menu, filePaths);
+    }
+    AddResizeMenu(menu, filePaths);
     if (HMENU convert = BuildConvertMenu(filePaths)) {
         auto item = std::make_unique<CompactMenuItem>();
         item->text = L"Convert to";
         item->glyph = kGlyphConvertMenu;
         AddCompactItem(menu, 0, std::move(item), convert);
     }
-    AddResizeMenu(menu, filePaths);
-    if (filePaths.size() == count) {  // Only files selected
-        AddTrimMenu(menu, filePaths);
-        AddCheckMenu(menu, pane, filePaths);
-    }
-    if (allPaths.size() == count) {
-        AddLocksMenu(menu, allPaths);
-    }
-    if (allPaths.size() == count) {
-        AddDuplicatesMenu(menu, allPaths);
-        AddSizesMenu(menu, allPaths);
-        AddSimilarMenu(menu, allPaths);
-        AddPhotosMenu(menu, allPaths);
-    }
+    addVerbs({L"setdesktopwallpaper"});
+
+    AddCompactSeparator(menu);
     AddCompactCommand(menu, IDC_COPY_PATH, L"Copy as path", kGlyphPath,
                       L"Ctrl+Shift+C");
     if (nanaZip && g.menuNanaZip) {
@@ -8824,6 +9057,28 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
                                      : L"Add to Favorites",
                           isFavorite ? kGlyphStarFilled : kGlyphStar);
     }
+    addVerbs({L"pintostartscreen", L"taskbarpin", L"taskbarunpin"});
+    HMENU tools = CreateCompactPopup();
+    if (onlyFiles) {
+        AddCheckMenu(tools, pane, filePaths);
+    }
+    if (allPaths.size() == count) {
+        AddSizesMenu(tools, allPaths);
+        AddLocksMenu(tools, allPaths);
+        AddDuplicatesMenu(tools, allPaths);
+        AddSimilarMenu(tools, allPaths);
+        AddPhotosMenu(tools, allPaths);
+    }
+    if (GetMenuItemCount(tools) > 0) {
+        auto item = std::make_unique<CompactMenuItem>();
+        item->text = filePaths.empty() ? L"Folder tools" : L"File tools";
+        item->glyph = kGlyphFileTools;
+        AddCompactItem(menu, 0, std::move(item), tools);
+    } else {
+        DestroyMenu(tools);
+    }
+
+    AddCompactSeparator(menu);
     if (UINT id = findVerb(L"properties")) {
         AddCompactCommand(menu, id, L"Properties", kGlyphWrench, L"Alt+Enter");
     }
@@ -8831,11 +9086,24 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     AddExtensionsMenu(menu, contextMenu.Get(), extensions);
     AddCustomizeMenu(menu, true);
 
-    UINT command = TrackCompactMenu(menu, pt);
+    HWND owner = viewWindow ? viewWindow : source;
+    UINT command = TrackCompactMenu(menu, pt, [&](UINT chosen) {
+        // The menu stays open, to turn a photo twice or back again.
+        int index = g_compact.rotateHot;
+        if (chosen != IDC_ROTATE_ROW || index < 0 ||
+            index >= static_cast<int>(g_compact.rotate.size())) {
+            return false;
+        }
+        if (count == 1 && !firstPath.empty()) {
+            WatchPreviewFile(pane, firstPath);
+        }
+        InvokeClassicCommand(contextMenu.Get(), owner,
+                             g_compact.rotate[index].classicId, pt);
+        return IsWindow(owner) != FALSE;
+    });
     int hot = g_compact.hot;
     bool rightClick = g_compact.rightClick;
 
-    HWND owner = viewWindow ? viewWindow : source;
     if (HandleConvertCommand(command, pane, filePaths) ||
         HandleResizeCommand(command, pane, filePaths) ||
         HandleTrimCommand(command, pane, filePaths) ||
@@ -8910,6 +9178,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     }
 
     g_compact.buttons.clear();
+    g_compact.rotate.clear();
     g_compact.apps.clear();
     DestroyMenu(classic);
     return true;
