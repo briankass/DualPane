@@ -28246,6 +28246,7 @@ void ToggleActualSize(POINT at) {
 constexpr WCHAR kPictureTextClass[] = L"DualPanePictureText";
 constexpr UINT kTextRead = WM_APP + 1;     // lParam: PictureTextRead*
 constexpr UINT kTextPicture = WM_APP + 2;  // wParam: page, lParam: HBITMAP
+constexpr UINT kTextBox = WM_APP + 3;      // lParam: PictureTextBox*
 constexpr UINT_PTR kTextTimer = 1;
 constexpr UINT kTextLargestSide = 5000;
 
@@ -28265,6 +28266,17 @@ struct PictureTextRead {
     picturetext::Result result;
 };
 
+// A part of a picture that's read again, more closely. From 0 to 1 across the
+// picture.
+struct PictureTextBox {
+    int page = 0;
+    double left = 0;
+    double top = 0;
+    double right = 0;
+    double bottom = 0;
+    picturetext::Result result;
+};
+
 // A word in the picture, and where it is in the text box: -1 once it has been
 // changed so much that it isn't there anymore.
 struct PictureTextWord {
@@ -28273,6 +28285,7 @@ struct PictureTextWord {
     int start = -1;
     int length = 0;
     int line = 0;
+    bool typed = false;  // Typed in by hand, so it may be several words
 };
 
 struct PictureTextPage {
@@ -28306,6 +28319,11 @@ struct PictureTextDialog {
     int selectionStart = 0;
     int selectionEnd = 0;
     int pressed = -1;  // The word where dragging over words started
+    // Drawing a box around something that was missed, and reading it
+    bool boxing = false;
+    bool readingBox = false;
+    POINT boxFrom = {};
+    PictureTextBox box;
     HFONT font = nullptr;
     int lineHeight = 0;
     std::wstring language;
@@ -28620,6 +28638,43 @@ void AddReadText(PictureTextDialog& dialog, const PictureTextRead& read) {
     InvalidateRect(dialog.window, nullptr, FALSE);
 }
 
+// Moves the words along after the text from `same` to `changedEnd` became
+// longer by `by`. `became` is what's there now, if someone typed it.
+void MovePictureTextWords(PictureTextDialog& dialog, int same, int changedEnd,
+                          int by, const std::wstring& became, bool byHand) {
+    bool oneWord = byHand && std::none_of(became.begin(), became.end(), iswspace);
+    bool oneLine = byHand && became.find(L'\n') == std::wstring::npos;
+    auto move = [&](int& start, int& length, bool joins) {
+        if (start < 0 || start + length < same) {
+            return;
+        }
+        if (start + length == same) {
+            if (changedEnd == same && joins) {
+                length += by;  // Typed on at its end
+            }
+            return;
+        }
+        if (start == same && start + length == changedEnd && joins) {
+            length += by;  // Replaced. The new text may come in a moment.
+            return;
+        }
+        if (start >= changedEnd) {
+            start += by;
+        } else if (start <= same && start + length >= changedEnd &&
+                   length + by > 0) {
+            length += by;
+        } else {
+            start = -1;
+        }
+    };
+    for (PictureTextPage& page : dialog.pages) {
+        move(page.start, page.length, oneWord);
+        for (PictureTextWord& word : page.words) {
+            move(word.start, word.length, word.typed ? oneLine : oneWord);
+        }
+    }
+}
+
 // Keeps the words in the picture linked to the text while it's being changed.
 void OnPictureTextEdited(PictureTextDialog& dialog) {
     if (dialog.updating) {
@@ -28639,36 +28694,10 @@ void OnPictureTextEdited(PictureTextDialog& dialog) {
     }
     int changedEnd = static_cast<int>(old.size()) - after;
     int by = static_cast<int>(text.size()) - static_cast<int>(old.size());
-    bool oneWord = std::none_of(text.begin() + same, text.end() - after, iswspace);
-    auto move = [&](int& start, int& length) {
-        if (start < 0 || start + length < same) {
-            return;
-        }
-        if (start + length == same) {
-            if (changedEnd == same && oneWord) {
-                length += by;  // Typed on at its end
-            }
-            return;
-        }
-        if (start == same && start + length == changedEnd && oneWord) {
-            length += by;  // Replaced. The new text may come in a moment.
-            return;
-        }
-        if (start >= changedEnd) {
-            start += by;
-        } else if (start <= same && start + length >= changedEnd &&
-                   length + by > 0) {
-            length += by;
-        } else {
-            start = -1;
-        }
-    };
-    for (PictureTextPage& page : dialog.pages) {
-        move(page.start, page.length);
-        for (PictureTextWord& word : page.words) {
-            move(word.start, word.length);
-        }
-    }
+    MovePictureTextWords(dialog, same, changedEnd, by,
+                         text.substr(static_cast<size_t>(same),
+                                     text.size() - static_cast<size_t>(same + after)),
+                         true);
     dialog.text = std::move(text);
     UpdatePictureTextScroll(dialog);
     UpdatePictureTextButtons(dialog);
@@ -28778,6 +28807,306 @@ void SelectPictureTextWords(PictureTextDialog& dialog, int first, int last) {
     CheckPictureTextSelection(dialog);
 }
 
+RECT PictureTextBoxPlace(const PictureTextDialog& dialog) {
+    RECT place = PictureTextPlace(dialog);
+    int width = place.right - place.left;
+    int height = place.bottom - place.top;
+    return {place.left + static_cast<LONG>(std::lround(dialog.box.left * width)),
+            place.top + static_cast<LONG>(std::lround(dialog.box.top * height)),
+            place.left + static_cast<LONG>(std::lround(dialog.box.right * width)),
+            place.top + static_cast<LONG>(std::lround(dialog.box.bottom * height))};
+}
+
+void MovePictureTextBox(PictureTextDialog& dialog, POINT pt) {
+    RECT place = PictureTextPlace(dialog);
+    double width = std::max(1L, place.right - place.left);
+    double height = std::max(1L, place.bottom - place.top);
+    auto across = [&](LONG x) { return std::clamp((x - place.left) / width, 0.0, 1.0); };
+    auto down = [&](LONG y) { return std::clamp((y - place.top) / height, 0.0, 1.0); };
+    dialog.box.page = dialog.current;
+    dialog.box.left = across(std::min(dialog.boxFrom.x, pt.x));
+    dialog.box.right = across(std::max(dialog.boxFrom.x, pt.x));
+    dialog.box.top = down(std::min(dialog.boxFrom.y, pt.y));
+    dialog.box.bottom = down(std::max(dialog.boxFrom.y, pt.y));
+    InvalidateRect(dialog.window, &dialog.pictureBox, FALSE);
+}
+
+// Reads what's in the box that was drawn.
+void ReadPictureTextBox(PictureTextDialog& dialog) {
+    RECT drawn = PictureTextBoxPlace(dialog);
+    if (drawn.right - drawn.left < S(8) || drawn.bottom - drawn.top < S(8)) {
+        return;
+    }
+    if (!dialog.pages[dialog.current].done) {
+        SayInPictureText(dialog, L"Still reading this picture. Try again in a moment");
+        return;
+    }
+    dialog.readingBox = true;
+    std::thread([box = dialog.box, path = dialog.pages[dialog.current].path,
+                 cancel = dialog.cancel, window = dialog.window] {
+        HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        auto read = std::make_unique<PictureTextBox>(box);
+        {
+            ComPtr<IWICImagingFactory> factory;
+            ViewerPixels pixels;
+            int fullWidth = 0;
+            int fullHeight = 0;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                           CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(factory.Put()))) &&
+                ReadViewerPhoto(factory.Get(), path, kTextLargestSide,
+                                kTextLargestSide, pixels, fullWidth, fullHeight)) {
+                UINT left = std::min(static_cast<UINT>(box.left * pixels.width),
+                                     pixels.width - 1);
+                UINT top = std::min(static_cast<UINT>(box.top * pixels.height),
+                                    pixels.height - 1);
+                UINT right = std::clamp(
+                    static_cast<UINT>(std::ceil(box.right * pixels.width)), left + 1,
+                    pixels.width);
+                UINT bottom = std::clamp(
+                    static_cast<UINT>(std::ceil(box.bottom * pixels.height)), top + 1,
+                    pixels.height);
+                UINT width = right - left;
+                UINT height = bottom - top;
+                std::vector<BYTE> part(static_cast<size_t>(width) * height * 4);
+                for (UINT y = 0; y < height; y++) {
+                    memcpy(&part[static_cast<size_t>(y) * width * 4],
+                           &pixels.data[(static_cast<size_t>(top + y) * pixels.width +
+                                         left) * 4],
+                           width * 4);
+                }
+                read->result = picturetext::ReadClosely(part.data(), width, height,
+                                                        *cancel);
+                for (picturetext::Line& line : read->result.lines) {
+                    for (picturetext::Word& word : line.words) {
+                        for (int i = 0; i < 4; i++) {
+                            word.x[i] = (word.x[i] * width + left) / pixels.width;
+                            word.y[i] = (word.y[i] * height + top) / pixels.height;
+                        }
+                    }
+                }
+            }
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+        if (!*cancel && PostMessageW(window, kTextBox, 0,
+                                     reinterpret_cast<LPARAM>(read.get()))) {
+            read.release();
+        }
+    }).detach();
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+// Puts words that were found in a box where they belong in the text: next to
+// the words beside them in the picture, or on a line of their own.
+void AddBoxText(PictureTextDialog& dialog, PictureTextBox& read) {
+    dialog.readingBox = false;
+    InvalidateRect(dialog.window, nullptr, FALSE);
+    PictureTextPage& page = dialog.pages[read.page];
+    auto middleX = [](const auto& word) { return (word.x[0] + word.x[2]) / 2; };
+    auto middleY = [](const auto& word) { return (word.y[0] + word.y[2]) / 2; };
+    auto isIn = [](const PictureTextWord& word) {
+        return word.start >= 0 && word.length > 0;
+    };
+
+    // What's in the text already isn't added again.
+    bool any = !read.result.lines.empty();
+    for (picturetext::Line& line : read.result.lines) {
+        std::erase_if(line.words, [&](const picturetext::Word& word) {
+            return std::any_of(
+                page.words.begin(), page.words.end(), [&](const PictureTextWord& old) {
+                    double x = middleX(word);
+                    double y = middleY(word);
+                    return isIn(old) && x > std::min(old.x[0], old.x[3]) &&
+                           x < std::max(old.x[1], old.x[2]) &&
+                           y > std::min(old.y[0], old.y[1]) &&
+                           y < std::max(old.y[2], old.y[3]);
+                });
+        });
+    }
+    std::erase_if(read.result.lines,
+                  [](const picturetext::Line& line) { return line.words.empty(); });
+    if (any && read.result.lines.empty()) {
+        SayInPictureText(dialog, L"That's in the text already");
+        return;
+    }
+    if (!any) {
+        // It can be typed in where it belongs.
+        picturetext::Word empty;
+        for (int i = 0; i < 4; i++) {
+            empty.x[i] = i == 1 || i == 2 ? read.right : read.left;
+            empty.y[i] = i >= 2 ? read.bottom : read.top;
+        }
+        read.result.lines.push_back({{empty}});
+    }
+
+    if (!dialog.problem.empty()) {
+        // There's text in it after all.
+        dialog.problem.clear();
+        ShowWindow(dialog.edit, SW_SHOW);
+        SetFocus(dialog.edit);
+    }
+    int length = static_cast<int>(dialog.text.size());
+    if (page.start < 0 || page.start + page.length > length) {
+        page.start = length;
+        page.length = 0;
+    }
+    int from = -1;
+    int to = -1;
+    std::wstring all;
+    auto put = [&](int start, int end, const std::wstring& text) {
+        int pageStart = page.start;
+        int pageLength = page.length;
+        int by = static_cast<int>(text.size()) - (end - start);
+        MovePictureTextWords(dialog, start, end, by, text, false);
+        page.start = pageStart;
+        page.length = pageLength + by;
+        dialog.text.replace(static_cast<size_t>(start),
+                            static_cast<size_t>(end - start), text);
+        dialog.updating = true;
+        SendMessageW(dialog.edit, EM_SETSEL, static_cast<WPARAM>(start), end);
+        SendMessageW(dialog.edit, EM_REPLACESEL, TRUE,
+                     reinterpret_cast<LPARAM>(text.c_str()));
+        dialog.updating = false;
+        if (from >= start) {
+            from += by;
+            to += by;
+        }
+    };
+    for (const picturetext::Line& line : read.result.lines) {
+        const picturetext::Word& first = line.words.front();
+        const picturetext::Word& last = line.words.back();
+        double height = first.y[3] - first.y[0];
+        // The nearest words on the same row
+        int before = -1;
+        int after = -1;
+        int above = -1;
+        for (size_t i = 0; i < page.words.size(); i++) {
+            const PictureTextWord& word = page.words[i];
+            if (!isIn(word)) {
+                continue;
+            }
+            double tall = std::max(height, word.y[3] - word.y[0]);
+            if (std::abs(middleY(word) - middleY(first)) < tall * 0.5) {
+                if (middleX(word) < middleX(first) &&
+                    (before < 0 || middleX(word) > middleX(page.words[before]))) {
+                    before = static_cast<int>(i);
+                } else if (middleX(word) > middleX(last) &&
+                           (after < 0 || middleX(word) < middleX(page.words[after]))) {
+                    after = static_cast<int>(i);
+                }
+            } else if (middleY(word) < middleY(first) &&
+                       (above < 0 ||
+                        middleY(word) > middleY(page.words[above]) - tall * 0.5)) {
+                above = static_cast<int>(i);
+            }
+        }
+        // Far apart is likely another column.
+        auto isNear = [&](double gap) { return gap < 0.15; };
+        if (before >= 0 && !isNear(first.x[0] - page.words[before].x[1])) {
+            before = -1;
+        }
+        if (after >= 0 && !isNear(page.words[after].x[0] - last.x[1])) {
+            after = -1;
+        }
+
+        std::wstring text;
+        std::vector<PictureTextWord> added;
+        const std::wstring* previous = nullptr;
+        for (const picturetext::Word& word : line.words) {
+            if (previous && picturetext::NeedsSpace(*previous, word.text)) {
+                text += L' ';
+            }
+            previous = &word.text;
+            PictureTextWord place;
+            std::copy_n(word.x, 4, place.x);
+            std::copy_n(word.y, 4, place.y);
+            place.start = static_cast<int>(text.size());
+            place.length = static_cast<int>(word.text.size());
+            place.typed = !any;
+            added.push_back(place);
+            text += word.text;
+        }
+        int size = static_cast<int>(text.size());
+        int at = 0;       // Where the text goes
+        int lead = 0;     // And what's put in front of it
+        size_t index = 0;  // Among the words
+        int number = page.words.empty() ? 0 : 1000000 + static_cast<int>(page.words.size());
+        auto lineEnd = [&](int position) {
+            size_t end = dialog.text.find(L"\r\n", static_cast<size_t>(position));
+            return end == std::wstring::npos ? static_cast<int>(dialog.text.size())
+                                             : static_cast<int>(end);
+        };
+        if (before >= 0) {
+            const PictureTextWord& word = page.words[before];
+            at = word.start + word.length;
+            lead = 1;
+            index = static_cast<size_t>(before) + 1;
+            number = word.line;
+            put(at, at, L" " + text);
+        } else if (after >= 0) {
+            const PictureTextWord& word = page.words[after];
+            at = word.start;
+            index = static_cast<size_t>(after);
+            number = word.line;
+            put(at, at, text + L" ");
+        } else {
+            page.lines += any;
+            if (above >= 0) {
+                at = lineEnd(page.words[above].start);
+                lead = 2;
+                index = static_cast<size_t>(above) + 1;
+                while (index < page.words.size() &&
+                       page.words[index].line == page.words[above].line) {
+                    index++;
+                }
+                put(at, at, L"\r\n" + text);
+            } else {
+                // Above everything else, but below the name of the picture
+                at = page.start;
+                if (dialog.pages.size() > 1) {
+                    at = std::min(lineEnd(at) + 2, static_cast<int>(dialog.text.size()));
+                }
+                int end = page.start + page.length;
+                const std::wstring& now = dialog.text;
+                if (std::none_of(page.words.begin(), page.words.end(), isIn) &&
+                    end > at + 1 && now[at] == L'(' &&
+                    now[end - 1] == L')') {
+                    put(at, end, text);  // Instead of "(No text found...)"
+                } else {
+                    put(at, at, end > at ? text + L"\r\n" : text);
+                }
+            }
+        }
+        for (PictureTextWord& word : added) {
+            word.start += at + lead;
+            word.line = number;
+        }
+        page.words.insert(page.words.begin() + static_cast<ptrdiff_t>(index),
+                          added.begin(), added.end());
+        from = from < 0 ? at + lead : std::min(from, at + lead);
+        to = std::max(to, at + lead + size);
+        all += (all.empty() ? L"" : L" ") + text;
+    }
+    dialog.pressed = -1;
+    SendMessageW(dialog.edit, EM_SETSEL, static_cast<WPARAM>(from), to);
+    SendMessageW(dialog.edit, EM_SCROLLCARET, 0, 0);
+    UpdatePictureTextScroll(dialog);
+    CheckPictureTextSelection(dialog);
+    UpdatePictureTextButtons(dialog);
+    if (!any) {
+        SetFocus(dialog.edit);
+        SayInPictureText(dialog, L"Couldn't read that part. Type it in: the cursor is there");
+        dialog.noteUntil += 6000;
+        return;
+    }
+    if (all.size() > 40) {
+        all = all.substr(0, 38) + L"...";
+    }
+    SayInPictureText(dialog, L"\u2713  Added \"" + all + L"\"");
+}
+
 void CopyPictureText(PictureTextDialog& dialog, bool all) {
     std::wstring text = dialog.text;
     if (!all) {
@@ -28862,7 +29191,7 @@ void LayoutPictureText(PictureTextDialog& dialog) {
     int middle = margin + (rc.right - 2 * margin - S(16)) * 11 / 20;
     bool several = dialog.pages.size() > 1;
     dialog.pictureBox = {margin, margin, middle,
-                         several ? bottom - S(34) - S(6) : bottom};
+                         bottom - lineHeight - (several ? S(34) + S(6) : 0)};
     dialog.textBox = {middle + S(16), margin, rc.right - margin, bottom - lineHeight};
     RECT inner = dialog.textBox;
     InflateRect(&inner, -S(10), -S(8));
@@ -28875,7 +29204,7 @@ void LayoutPictureText(PictureTextDialog& dialog) {
         MoveWindow(button, x, buttonTop, width, S(34), TRUE);
         x += width + S(8);
     }
-    int arrowTop = bottom - S(34);
+    int arrowTop = bottom - lineHeight - S(34);
     MoveWindow(dialog.previous, margin, arrowTop, S(36), S(34), TRUE);
     MoveWindow(dialog.next, middle - S(36), arrowTop, S(36), S(34), TRUE);
     InvalidateRect(dialog.window, nullptr, FALSE);
@@ -28973,6 +29302,17 @@ void PaintPictureText(PictureTextDialog& dialog, HDC target, const RECT& rc) {
             }
             RestoreDC(dc, saved);
         }
+        if ((dialog.boxing || dialog.readingBox) &&
+            dialog.box.page == dialog.current) {
+            RECT box = PictureTextBoxPlace(dialog);
+            HPEN outline = CreatePen(PS_INSIDEFRAME, S(2), RGB(255, 185, 0));
+            HGDIOBJ previousPen = SelectObject(dc, outline);
+            HGDIOBJ previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, box.left, box.top, box.right, box.bottom);
+            SelectObject(dc, previousBrush);
+            SelectObject(dc, previousPen);
+            DeleteObject(outline);
+        }
     } else if (dialog.pictureFailed) {
         SetTextColor(dc, g.colors.subtle);
         RECT box = dialog.pictureBox;
@@ -29028,6 +29368,16 @@ void PaintPictureText(PictureTextDialog& dialog, HDC target, const RECT& rc) {
     }
     SetTextColor(dc, g.colors.subtle);
     DrawTextW(dc, text.c_str(), -1, &status, DT_LEFT | kLine);
+
+    RECT hint = {dialog.pictureBox.left + S(2), status.top, dialog.pictureBox.right,
+                 status.bottom};
+    if (!IsRectEmpty(&place)) {
+        DrawTextW(dc,
+                  dialog.readingBox
+                      ? L"Reading that part..."
+                      : L"Missed something? Drag a box around it",
+                  -1, &hint, DT_LEFT | kLine);
+    }
 
     RECT saveButton;
     GetWindowRect(dialog.save, &saveButton);
@@ -29112,6 +29462,13 @@ LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             return 0;
         }
 
+        case kTextBox: {
+            std::unique_ptr<PictureTextBox> read(
+                reinterpret_cast<PictureTextBox*>(lParam));
+            AddBoxText(*dialog, *read);
+            return 0;
+        }
+
         case kTextPicture: {
             auto bitmap = reinterpret_cast<HBITMAP>(lParam);
             if (static_cast<int>(wParam) != dialog->current) {
@@ -29139,6 +29496,12 @@ LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                     SetCursor(LoadCursor(nullptr, IDC_IBEAM));
                     return TRUE;
                 }
+                RECT place = PictureTextPlace(*dialog);
+                if (PtInRect(&place, at)) {
+                    SetCursor(LoadCursor(nullptr, dialog->readingBox ? IDC_APPSTARTING
+                                                                     : IDC_CROSS));
+                    return TRUE;
+                }
             }
             break;
 
@@ -29154,6 +29517,13 @@ LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                              static_cast<WPARAM>(dialog->selectionStart),
                              dialog->selectionStart);
                 CheckPictureTextSelection(*dialog);
+                RECT place = PictureTextPlace(*dialog);
+                if (!IsRectEmpty(&place) && !dialog->readingBox) {
+                    dialog->boxing = true;
+                    dialog->boxFrom = pt;
+                    MovePictureTextBox(*dialog, pt);
+                    SetCapture(hWnd);
+                }
                 return 0;
             }
             // With Shift: from the word that was selected first
@@ -29172,7 +29542,9 @@ LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         }
 
         case WM_MOUSEMOVE:
-            if (dialog->pressed >= 0) {
+            if (dialog->boxing) {
+                MovePictureTextBox(*dialog, pt);
+            } else if (dialog->pressed >= 0) {
                 int word = PictureTextWordAt(*dialog, pt, true);
                 if (word >= 0) {
                     SelectPictureTextWords(*dialog, dialog->pressed, word);
@@ -29181,13 +29553,19 @@ LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             return 0;
 
         case WM_LBUTTONUP:
-            if (dialog->pressed >= 0) {
+            if (dialog->boxing) {
+                MovePictureTextBox(*dialog, pt);
+                ReleaseCapture();
+                ReadPictureTextBox(*dialog);
+            } else if (dialog->pressed >= 0) {
                 ReleaseCapture();
             }
             return 0;
 
         case WM_CAPTURECHANGED:
             dialog->pressed = -1;
+            dialog->boxing = false;
+            InvalidateRect(hWnd, &dialog->pictureBox, FALSE);
             return 0;
 
         case WM_LBUTTONDBLCLK: {
@@ -29348,6 +29726,10 @@ void ShowPictureText(const std::vector<std::wstring>& paths, HWND owner) {
             (msg.hwnd == dialog.window || IsChild(dialog.window, msg.hwnd))) {
             bool ctrl = IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU);
             if (msg.wParam == VK_ESCAPE) {
+                if (dialog.boxing) {
+                    ReleaseCapture();
+                    continue;
+                }
                 break;
             }
             if (msg.wParam == VK_TAB) {
@@ -29378,9 +29760,11 @@ void ShowPictureText(const std::vector<std::wstring>& paths, HWND owner) {
     *dialog.cancel = true;
     KillTimer(dialog.window, kTextTimer);
     MSG late;
-    while (PeekMessageW(&late, dialog.window, kTextRead, kTextPicture, PM_REMOVE)) {
+    while (PeekMessageW(&late, dialog.window, kTextRead, kTextBox, PM_REMOVE)) {
         if (late.message == kTextRead) {
             delete reinterpret_cast<PictureTextRead*>(late.lParam);
+        } else if (late.message == kTextBox) {
+            delete reinterpret_cast<PictureTextBox*>(late.lParam);
         } else if (late.lParam) {
             DeleteObject(reinterpret_cast<HBITMAP>(late.lParam));
         }

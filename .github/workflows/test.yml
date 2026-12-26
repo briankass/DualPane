@@ -1,7 +1,8 @@
 # Checks the parts of DualPane that need a real Windows PC: finding and
 # closing the programs that have a file open, finding duplicate files, and
 # adding up folder sizes. Also checks the dates of photos,
-# finding similar ones and how videos are trimmed.
+# finding similar ones, how videos are trimmed and corrections to text that
+# was read in pictures.
 name: Test
 
 on:
@@ -14,6 +15,7 @@ on:
       - "src/folder_sizes.h"
       - "src/photo_dates.h"
       - "src/similar_photos.h"
+      - "src/text_fixes.h"
       - "src/video_join.h"
       - "src/video_trim.h"
       - "tests/**"
@@ -39,13 +41,17 @@ jobs:
       - name: Build the photo and video tests
         shell: bash
         run: |
-          for name in photo_dates similar_photos video_trim video_join; do
+          for name in photo_dates similar_photos video_trim video_join text_fixes; do
             g++ -std=c++20 -O1 -Wall tests/${name}_test.cpp -o ${name}_test.exe -static
           done
       - name: Dates of photos
         if: ${{ !cancelled() }}
         shell: bash
         run: ./photo_dates_test.exe
+      - name: Corrections to text
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ./text_fixes_test.exe
       - name: Similar photos
         if: ${{ !cancelled() }}
         shell: bash

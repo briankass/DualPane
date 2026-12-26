@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "text_fixes.h"
+
 namespace picturetext {
 
 struct Word {
@@ -395,8 +397,219 @@ inline Result Read(const BYTE* pixels, UINT width, UINT height,
         }
     }
     JoinPrices(result.lines);
+    for (Line& line : result.lines) {
+        std::vector<std::wstring> texts;
+        for (const Word& word : line.words) {
+            texts.push_back(word.text);
+        }
+        textfixes::FixLoneOnes(texts);
+        for (size_t i = 0; i < texts.size(); i++) {
+            line.words[i].text = std::move(texts[i]);
+        }
+    }
     result.state = State::Done;
     return result;
+}
+
+// Letters and digits only, for comparing words
+inline std::wstring LettersOf(const std::wstring& word) {
+    std::wstring letters;
+    for (wchar_t c : word) {
+        if (iswalnum(c)) {
+            letters += static_cast<wchar_t>(towlower(c));
+        }
+    }
+    return letters;
+}
+
+// Reads a small part of a picture in several sizes and contrasts. For text that
+// Read misses in the whole picture. Print comes out the same most of the time.
+// What can't really be read comes out differently each time, so then there are
+// no lines in the result.
+inline Result ReadClosely(const BYTE* pixels, UINT width, UINT height,
+                          const std::atomic<bool>& cancel) {
+    constexpr int kEdge = 40;
+    // Gray levels, stretched so that the darkest and lightest parts are black
+    // and white, with dark letters: the edge is taken to be the background.
+    std::vector<BYTE> gray(static_cast<size_t>(width) * height);
+    std::vector<BYTE> edge;
+    size_t levels[256] = {};
+    for (UINT y = 0; y < height; y++) {
+        for (UINT x = 0; x < width; x++) {
+            const BYTE* p = pixels + (static_cast<size_t>(y) * width + x) * 4;
+            BYTE level = static_cast<BYTE>((p[0] * 29 + p[1] * 150 + p[2] * 77) >> 8);
+            gray[static_cast<size_t>(y) * width + x] = level;
+            levels[level]++;
+            if (x == 0 || y == 0 || x + 1 == width || y + 1 == height) {
+                edge.push_back(level);
+            }
+        }
+    }
+    std::nth_element(edge.begin(), edge.begin() + edge.size() / 2, edge.end());
+    int background = edge[edge.size() / 2];
+    int low = 0;
+    int high = 255;
+    size_t skip = gray.size() / 200;
+    for (size_t sum = 0; low < 255 && (sum += levels[low]) <= skip;) {
+        low++;
+    }
+    for (size_t sum = 0; high > low && (sum += levels[high]) <= skip;) {
+        high--;
+    }
+    int range = std::max(1, high - low);
+    bool invert = background - low < high - background;
+    for (BYTE& level : gray) {
+        int value = std::clamp((level - low) * 255 / range, 0, 255);
+        level = static_cast<BYTE>(invert ? 255 - value : value);
+    }
+    // The level that best parts the letters from what's behind them (Otsu)
+    size_t counts[256] = {};
+    double total = 0;
+    for (BYTE level : gray) {
+        counts[level]++;
+        total += level;
+    }
+    int split = 128;
+    double best = -1;
+    double below = 0;
+    double belowSum = 0;
+    for (int i = 0; i < 255; i++) {
+        below += static_cast<double>(counts[i]);
+        belowSum += static_cast<double>(counts[i]) * i;
+        double above = static_cast<double>(gray.size()) - below;
+        if (below > 0 && above > 0) {
+            double apart = belowSum / below - (total - belowSum) / above;
+            double value = below * above * apart * apart;
+            if (value > best) {
+                best = value;
+                split = i;
+            }
+        }
+    }
+
+    struct Try {
+        Result result;
+        std::vector<std::wstring> words;
+    };
+    std::vector<Try> tries;
+    Result failed;
+    std::vector<double> sizes;
+    double most = 2400.0 / std::max(width, height);
+    for (double size : {1.0, 1.5, 2.0, 3.0, 4.0, 5.0}) {
+        size = std::min(size, most);
+        if ((sizes.empty() || size > sizes.back() * 1.2) &&
+            (height * size >= 24 || size == most || size >= 5)) {
+            sizes.push_back(size);
+        }
+    }
+    for (double size : sizes) {
+        UINT w = std::max(1u, static_cast<UINT>(width * size));
+        UINT h = std::max(1u, static_cast<UINT>(height * size));
+        UINT fullW = w + 2 * kEdge;
+        UINT fullH = h + 2 * kEdge;
+        // 0: as it is, 1: gray with more contrast, 2: black on white
+        for (int look = 0; look < 3; look++) {
+            if (cancel) {
+                return failed;
+            }
+            std::vector<BYTE> picture(static_cast<size_t>(fullW) * fullH * 4);
+            for (UINT y = 0; y < fullH; y++) {
+                for (UINT x = 0; x < fullW; x++) {
+                    // Around it, the edge goes on.
+                    double sx = std::clamp((x - static_cast<double>(kEdge) + 0.5) /
+                                               size - 0.5, 0.0, width - 1.0);
+                    double sy = std::clamp((y - static_cast<double>(kEdge) + 0.5) /
+                                               size - 0.5, 0.0, height - 1.0);
+                    UINT x0 = static_cast<UINT>(sx);
+                    UINT y0 = static_cast<UINT>(sy);
+                    UINT x1 = std::min(x0 + 1, width - 1);
+                    UINT y1 = std::min(y0 + 1, height - 1);
+                    double fx = sx - x0;
+                    double fy = sy - y0;
+                    auto mix = [&](auto at) {
+                        return (at(x0, y0) * (1 - fx) + at(x1, y0) * fx) * (1 - fy) +
+                               (at(x0, y1) * (1 - fx) + at(x1, y1) * fx) * fy;
+                    };
+                    BYTE* p = &picture[(static_cast<size_t>(y) * fullW + x) * 4];
+                    if (look == 0) {
+                        for (int c = 0; c < 3; c++) {
+                            p[c] = static_cast<BYTE>(mix([&](UINT px, UINT py) {
+                                return static_cast<double>(
+                                    pixels[(static_cast<size_t>(py) * width + px) * 4 + c]);
+                            }));
+                        }
+                    } else {
+                        double level = mix([&](UINT px, UINT py) {
+                            return static_cast<double>(
+                                gray[static_cast<size_t>(py) * width + px]);
+                        });
+                        if (look == 2) {
+                            level = std::clamp((level - split) * 6 + 128, 0.0, 255.0);
+                        }
+                        p[0] = p[1] = p[2] = static_cast<BYTE>(level);
+                    }
+                    p[3] = 255;
+                }
+            }
+            Try attempt;
+            attempt.result = Read(picture.data(), fullW, fullH, cancel);
+            if (attempt.result.state != State::Done) {
+                failed = std::move(attempt.result);
+                continue;
+            }
+            for (Line& line : attempt.result.lines) {
+                for (Word& word : line.words) {
+                    for (int i = 0; i < 4; i++) {
+                        word.x[i] = (word.x[i] * fullW - kEdge) / w;
+                        word.y[i] = (word.y[i] * fullH - kEdge) / h;
+                    }
+                }
+            }
+            tries.push_back(std::move(attempt));
+        }
+    }
+    if (tries.empty()) {
+        return failed;
+    }
+    for (Try& attempt : tries) {
+        for (Line& line : attempt.result.lines) {
+            for (Word& word : line.words) {
+                std::wstring percent = textfixes::PercentOf(word.text);
+                if (!percent.empty()) {
+                    word.text = percent;
+                }
+                attempt.words.push_back(LettersOf(word.text));
+            }
+        }
+    }
+    constexpr int kEnough = 3;
+    size_t chosen = 0;
+    size_t chosenScore = 0;
+    for (size_t i = 0; i < tries.size(); i++) {
+        size_t score = 0;
+        size_t agreed = 0;
+        size_t all = 0;
+        for (const std::wstring& word : tries[i].words) {
+            int same = 0;
+            for (const Try& other : tries) {
+                same += std::find(other.words.begin(), other.words.end(), word) !=
+                        other.words.end();
+            }
+            all += word.size();
+            if (same >= kEnough) {
+                agreed += word.size();
+                score += word.size() * static_cast<size_t>(same);
+            }
+        }
+        if (agreed * 3 >= all * 2 && score > chosenScore) {
+            chosenScore = score;
+            chosen = i;
+        }
+    }
+    if (chosenScore == 0) {
+        tries[chosen].result.lines.clear();
+    }
+    return std::move(tries[chosen].result);
 }
 
 }  // namespace picturetext
