@@ -354,6 +354,11 @@ choose **Move them**. A file whose name is taken there is kept as
   asking. Files wait until they have fully arrived. It's off until you turn it
   on, and only works when Quick Share has a folder of its own, so that browser
   downloads are never moved.
+* **Show a popup when files are sorted** says so in the corner of the screen,
+  also when DualPane is minimized: a preview, the folder the files are in now,
+  and **Open**, **Show in DualPane** and **Undo**. Quick Share's own popup still
+  names the folder they were in before. To see only DualPane's, turn off Quick
+  Share in Windows' Settings > System > Notifications.
 * **Sort everything in the folder** also sorts the files you've already seen.
 
 ## Renaming several items at once

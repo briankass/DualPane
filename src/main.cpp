@@ -13187,6 +13187,21 @@ int RecentSuggestions(Pane* pane) {
     return y + S(6);
 }
 
+// Opens a folder with these files selected.
+void ShowFilesInPane(Pane* pane, const std::wstring& folder,
+                     const std::vector<std::wstring>& names) {
+    pane->pendingSelect = names;
+    pane->pendingSelectFolder = folder;
+    pane->pendingSelectUntil = GetTickCount64() + 10000;
+    pane->pendingMove = false;
+    if (OpenPath(pane, folder.c_str())) {
+        FocusView(pane);
+    } else {
+        pane->pendingSelect.clear();
+        MessageBeep(MB_ICONWARNING);
+    }
+}
+
 // Opens the folder a recent file is in, with the file selected.
 void ShowRecentFileInPane(Pane* pane, const std::wstring& path) {
     size_t slash = path.find_last_of(L'\\');
@@ -13197,16 +13212,7 @@ void ShowRecentFileInPane(Pane* pane, const std::wstring& path) {
     if (folder.size() == 2) {
         folder += L'\\';  // A drive's top folder: "C:\"
     }
-    pane->pendingSelect = {path.substr(slash + 1)};
-    pane->pendingSelectFolder = folder;
-    pane->pendingSelectUntil = GetTickCount64() + 10000;
-    pane->pendingMove = false;
-    if (OpenPath(pane, folder.c_str())) {
-        FocusView(pane);
-    } else {
-        pane->pendingSelect.clear();
-        MessageBeep(MB_ICONWARNING);
-    }
+    ShowFilesInPane(pane, folder, {path.substr(slash + 1)});
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -20175,6 +20181,7 @@ struct InboxSortSettings {
     std::wstring folders[kGroupCount];
     bool months = true;
     bool automatic = false;
+    bool popup = true;    // Says so in the corner of the screen
     ULONGLONG since = 0;  // Only files that arrived later sort by themselves
 };
 constexpr WCHAR kLeaveFiles[] = L"-";
@@ -20194,6 +20201,7 @@ void LoadInboxSort() {
     }
     settings.months = ReadIniInt(L"SortPhotosByMonth", 1) != 0;
     settings.automatic = ReadIniInt(L"SortQuickShareAlways", 0) != 0;
+    settings.popup = ReadIniInt(L"SortQuickSharePopup", 1) != 0;
     settings.since =
         _wcstoui64(ReadIniString(L"SortQuickShareSince").c_str(), nullptr, 10);
     if (settings.since == 0) {
@@ -20211,6 +20219,7 @@ void SaveInboxSort() {
     }
     WriteIniInt(L"SortPhotosByMonth", settings.months);
     WriteIniInt(L"SortQuickShareAlways", settings.automatic);
+    WriteIniInt(L"SortQuickSharePopup", settings.popup);
     WriteIniString(L"SortQuickShareSince", std::to_wstring(settings.since));
 }
 
@@ -20262,6 +20271,12 @@ std::wstring ShortPlace(const std::wstring& path) {
             (path.size() == folder.size() || path[folder.size()] == L'\\')) {
             return FileNameOf(folder) + path.substr(folder.size());
         }
+    }
+    // "Pictures" on this PC, when Windows' own is in OneDrive
+    static const std::wstring home = KnownFolderPath(FOLDERID_Profile) + L"\\";
+    if (home.size() > 1 && path.size() > home.size() &&
+        _wcsnicmp(path.c_str(), home.c_str(), home.size()) == 0) {
+        return path.substr(home.size());
     }
     return path;
 }
@@ -20365,8 +20380,12 @@ void PlaceSortNote() {
                  SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+void HideSortPopup();
+void CloseViewer();
+
 void HideSortNote() {
     SortNote& note = g_sortNote;
+    HideSortPopup();
     if (note.window) {
         KillTimer(note.window, 1);
         ShowWindow(note.window, SW_HIDE);
@@ -20418,25 +20437,711 @@ std::wstring CountGroups(const std::vector<FileMove>& moved) {
     return text;
 }
 
-// `more`: they join the ones the note already shows.
-void SayWhatWasSorted(std::vector<FileMove> moved, bool more) {
+////////////////////////////////////////////////////////////////////////////////
+// The popup in the corner of the screen, for files that sorted themselves
+//
+// Quick Share's own popup names the folder the files were in before. This one
+// has the folder they're in now, also when DualPane is minimized.
+
+constexpr WCHAR kSortPopupClass[] = L"DualPaneSortPopup";
+constexpr UINT kPopupPictures = WM_APP + 71;
+constexpr WCHAR kGlyphPlayVideo = 0xE768;
+
+enum : int {
+    ID_POPUP_OPEN = 1,
+    ID_POPUP_SHOW,
+    ID_POPUP_UNDO,
+    ID_POPUP_CLOSE,
+};
+
+struct PopupPicture {
+    std::wstring path;
+    bool video = false;
+    HBITMAP bitmap = nullptr;  // Empty if there's none
+    SIZE size = {};
+    RECT rect = {};
+};
+
+struct PopupLoaded {
+    int request = 0;
+    std::vector<PopupPicture> pictures;
+};
+
+struct PopupRow {
+    Group group = Group::Other;
+    size_t count = 0;
+    std::wstring folder;
+    RECT rect = {};
+};
+
+struct SortPopup {
+    HWND window = nullptr;
+    HWND open = nullptr;
+    HWND show = nullptr;
+    HWND undo = nullptr;
+    HWND close = nullptr;
+    HFONT headingFont = nullptr;
+    HICON icon = nullptr;
+    std::wstring heading;
+    std::wstring text;
+    WCHAR glyph = 0;  // Instead of a picture
+    std::vector<PopupPicture> pictures;
+    std::vector<PopupRow> rows;  // With several files
+    RECT glyphRect = {};
+    RECT headingRect = {};
+    RECT textRect = {};
+    int width = 0;
+    int height = 0;
+    int request = 0;
+    ULONGLONG showAt = 0;  // At the latest, without the pictures
+} g_sortPopup;
+
+void UndoInboxSort();
+
+void ForgetPopupPictures(std::vector<PopupPicture>& pictures) {
+    for (PopupPicture& picture : pictures) {
+        if (picture.bitmap) {
+            DeleteObject(picture.bitmap);
+        }
+    }
+    pictures.clear();
+}
+
+// Runs in the background: the picture Windows shows for the file, on this
+// color where it's see-through.
+void LoadPopupPicture(PopupPicture& picture, int side, COLORREF back) {
+    ComPtr<IShellItemImageFactory> images;
+    HBITMAP bitmap = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(picture.path.c_str(), nullptr,
+                                           IID_PPV_ARGS(images.Put()))) ||
+        FAILED(images->GetImage({side, side},
+                                SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT,
+                                &bitmap)) ||
+        !bitmap) {
+        return;
+    }
+    BITMAP info = {};
+    GetObjectW(bitmap, sizeof(info), &info);
+    BITMAPINFO header = {};
+    header.bmiHeader.biSize = sizeof(header.bmiHeader);
+    header.bmiHeader.biWidth = info.bmWidth;
+    header.bmiHeader.biHeight = -info.bmHeight;
+    header.bmiHeader.biPlanes = 1;
+    header.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC dc = GetDC(nullptr);
+    HBITMAP copy =
+        CreateDIBSection(dc, &header, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (copy && GetDIBits(dc, bitmap, 0, info.bmHeight, bits, &header,
+                          DIB_RGB_COLORS)) {
+        auto* data = static_cast<uint8_t*>(bits);
+        size_t size = static_cast<size_t>(info.bmWidth) * info.bmHeight * 4;
+        bool hasAlpha = false;
+        for (size_t i = 3; i < size && !hasAlpha; i += 4) {
+            hasAlpha = data[i] != 0;
+        }
+        const int color[] = {GetBValue(back), GetGValue(back), GetRValue(back)};
+        for (size_t i = 0; hasAlpha && i < size; i += 4) {
+            for (int c = 0; c < 3; c++) {
+                int value = data[i + c] + color[c] * (255 - data[i + 3]) / 255;
+                data[i + c] = static_cast<uint8_t>(std::min(value, 255));
+            }
+        }
+        picture.bitmap = copy;
+        picture.size = {info.bmWidth, info.bmHeight};
+    } else if (copy) {
+        DeleteObject(copy);
+    }
+    ReleaseDC(nullptr, dc);
+    DeleteObject(bitmap);
+}
+
+// Works out where everything in the popup goes, and its size.
+void LayoutSortPopup() {
+    SortPopup& popup = g_sortPopup;
+    bool sorted = !g_sortNote.moved.empty();
+    bool several = g_sortNote.moved.size() > 1;
+    int margin = S(18);
+    int width = S(400);
+    int inner = width - 2 * margin;
+    int y = S(12);
+    SetWindowPos(popup.close, nullptr, width - S(10) - S(32), y - S(2), S(32),
+                 S(32), SWP_NOZORDER | SWP_NOACTIVATE);
+    y += S(38);
+    if (popup.pictures.empty()) {
+        popup.glyphRect = {margin, y, margin + S(52), y + S(52)};
+        int left = popup.glyphRect.right + S(14);
+        popup.headingRect = {left, y + S(3), width - margin, y + S(27)};
+        popup.textRect = {left, y + S(27), width - margin, y + S(49)};
+        y += S(52);
+    } else {
+        popup.glyphRect = {};
+        popup.headingRect = {margin, y, width - margin, y + S(24)};
+        popup.textRect = {margin, y + S(24), width - margin, y + S(46)};
+        y += S(54);
+        int count = static_cast<int>(popup.pictures.size());
+        int height = S(92);
+        if (!several) {
+            // All of it, as wide as fits
+            const SIZE& size = popup.pictures[0].size;
+            height = std::clamp(MulDiv(inner, size.cy, std::max(1L, size.cx)),
+                                S(110), S(230));
+        }
+        int gap = S(8);
+        int each = (inner - gap * (count - 1)) / count;
+        for (int i = 0; i < count; i++) {
+            int left = margin + i * (each + gap);
+            popup.pictures[i].rect = {left, y, left + each, y + height};
+        }
+        y += height;
+    }
+    if (!popup.rows.empty()) {
+        y += S(8);
+        for (PopupRow& row : popup.rows) {
+            row.rect = {margin - S(6), y, width - margin + S(6), y + S(28)};
+            y += S(28);
+        }
+    }
+    ShowWindow(popup.open, sorted && !several ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(popup.show, sorted ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(popup.undo, sorted ? SW_SHOWNA : SW_HIDE);
+    if (sorted) {
+        y += S(12);
+        int half = (inner - S(8)) / 2;
+        SetWindowPos(popup.open, nullptr, margin, y, half, S(34),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(popup.show, nullptr,
+                     several ? margin : width - margin - half, y,
+                     several ? inner : half, S(34),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        if (several) {
+            SetPropW(popup.show, L"primary", reinterpret_cast<HANDLE>(1));
+        } else {
+            RemovePropW(popup.show, L"primary");
+        }
+        y += S(34) + S(6);
+        SetWindowTextW(popup.undo,
+                       several ? (L"Undo all " +
+                                  std::to_wstring(g_sortNote.moved.size()))
+                                     .c_str()
+                               : L"Undo");
+        int undo = LabelButtonWidth(popup.undo);
+        SetWindowPos(popup.undo, nullptr, (width - undo) / 2, y, undo, S(32),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        y += S(32) + S(10);
+    } else {
+        y += S(18);
+    }
+    popup.width = width;
+    popup.height = y;
+}
+
+// Where a Windows notification is on the screen now, if it's in the way.
+bool FindNotification(const RECT& mine, RECT& found) {
+    HWND window = nullptr;
+    while ((window = FindWindowExW(nullptr, window,
+                                   L"Windows.UI.Core.CoreWindow", nullptr))) {
+        RECT rc;
+        RECT both;
+        DWORD cloaked = 0;
+        DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        if (!cloaked && IsWindowVisible(window) && GetWindowRect(window, &rc) &&
+            rc.right - rc.left < S(700) && IntersectRect(&both, &rc, &mine)) {
+            found = rc;
+            return true;
+        }
+    }
+    return false;
+}
+
+// The corner of the main screen, or above or beside a notification that's
+// there. `start`: from the corner, or else only out of the way.
+void PlaceSortPopup(bool start) {
+    SortPopup& popup = g_sortPopup;
+    RECT work = {};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    RECT frame = {0, 0, popup.width, popup.height};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_BORDER, FALSE, 0, g.dpi);
+    int width = frame.right - frame.left;
+    int height = frame.bottom - frame.top;
+    int right = work.right - S(12);
+    int bottom = work.bottom - S(12);
+    RECT now;
+    GetWindowRect(popup.window, &now);
+    if (!start) {
+        right = now.right;
+        bottom = now.bottom;
+    }
+    RECT place = {right - width, bottom - height, right, bottom};
+    RECT other;
+    if (FindNotification(place, other)) {
+        if (other.top - S(8) - height >= work.top) {
+            OffsetRect(&place, 0, other.top - S(8) - place.bottom);
+        } else {
+            OffsetRect(&place, other.left - S(8) - place.right, 0);
+        }
+    }
+    if (!EqualRect(&place, &now)) {
+        SetWindowPos(popup.window, HWND_TOPMOST, place.left, place.top, width,
+                     height, SWP_NOACTIVATE);
+    }
+}
+
+void HideSortPopup() {
+    SortPopup& popup = g_sortPopup;
+    popup.request++;
+    popup.showAt = 0;
+    if (popup.window) {
+        KillTimer(popup.window, 1);
+        ShowWindow(popup.window, SW_HIDE);
+    }
+    ForgetPopupPictures(popup.pictures);
+    popup.rows.clear();
+}
+
+void RevealSortPopup() {
+    SortPopup& popup = g_sortPopup;
+    bool start = !IsWindowVisible(popup.window);
+    popup.showAt = 0;
+    LayoutSortPopup();
+    PlaceSortPopup(start);
+    if (start) {
+        g_sortNote.until = GetTickCount64() + 10000;
+        ShowWindow(popup.window, SW_SHOWNOACTIVATE);
+    }
+    InvalidateRect(popup.window, nullptr, TRUE);
+}
+
+// Not over a game, a film or a presentation that fills the screen.
+bool CanShowSortPopup() {
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    SHQueryUserNotificationState(&state);
+    return g_inboxSort.settings.popup && state != QUNS_BUSY &&
+           state != QUNS_RUNNING_D3D_FULL_SCREEN &&
+           state != QUNS_PRESENTATION_MODE;
+}
+
+bool MakeSortPopup() {
+    SortPopup& popup = g_sortPopup;
+    if (popup.window) {
+        return true;
+    }
+    // Without an owner, or it would hide when DualPane is minimized.
+    popup.window = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kSortPopupClass,
+        L"DualPane", WS_POPUP | WS_BORDER | WS_CLIPCHILDREN, 0, 0, 0, 0,
+        nullptr, nullptr, g.instance, nullptr);
+    if (!popup.window) {
+        return false;
+    }
+    StyleDialogWindow(popup.window, true);
+    popup.open = CreateButton(popup.window, ID_POPUP_OPEN, kGlyphOpen, L"Open",
+                              nullptr);
+    popup.show = CreateButton(popup.window, ID_POPUP_SHOW, kGlyphFolderOpen,
+                              L"Show in DualPane", nullptr);
+    popup.undo = CreateButton(popup.window, ID_POPUP_UNDO, kGlyphUndo, L"Undo",
+                              nullptr);
+    popup.close = CreateButton(popup.window, ID_POPUP_CLOSE, kGlyphClose, L"",
+                               nullptr);
+    SetPropW(popup.open, L"primary", reinterpret_cast<HANDLE>(1));
+    SetPropW(popup.open, L"filled", reinterpret_cast<HANDLE>(1));
+    SetPropW(popup.show, L"filled", reinterpret_cast<HANDLE>(1));
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfWeight = FW_SEMIBOLD;
+    font.lfHeight = MulDiv(font.lfHeight, 8, 7);
+    popup.headingFont = CreateFontIndirectW(&font);
+    popup.icon = static_cast<HICON>(LoadImageW(g.instance, MAKEINTRESOURCEW(1),
+                                               IMAGE_ICON, S(20), S(20), 0));
+    return true;
+}
+
+Group MoveGroup(const FileMove& move) {
+    return inboxsort::GroupOf(LowerText(PathFindExtensionW(move.path.c_str())));
+}
+
+// Shows the files in g_sortNote.moved.
+void ShowSortPopup() {
+    SortPopup& popup = g_sortPopup;
+    const std::vector<FileMove>& moved = g_sortNote.moved;
+    if (!MakeSortPopup()) {
+        return;
+    }
+    bool visible = IsWindowVisible(popup.window);
+    popup.rows.clear();
+    popup.glyph = kGlyphInbox;
+    if (moved.size() == 1) {
+        Group group = MoveGroup(moved[0]);
+        popup.glyph = kGroups[static_cast<int>(group)].glyph;
+        popup.heading = group == Group::Photos   ? L"Photo from your phone"
+                        : group == Group::Videos ? L"Video from your phone"
+                                                 : moved[0].name;
+        popup.text = L"Sorted to " + ShortPlace(moved[0].folder);
+    } else {
+        popup.heading = CountLarge(moved.size(), L"file", L"files") +
+                        L" from your phone";
+        popup.text = CountGroups(moved);
+        for (int i = 0; i < kGroupCount; i++) {
+            PopupRow row;
+            row.group = static_cast<Group>(i);
+            for (const FileMove& move : moved) {
+                if (MoveGroup(move) != row.group) {
+                    continue;
+                }
+                // The one above, if they went to different months
+                row.folder = row.count == 0 ||
+                                     SamePath(row.folder, move.folder)
+                                 ? move.folder
+                                 : SortFolder(g_inboxSort.settings, row.group);
+                row.count++;
+            }
+            if (row.count) {
+                popup.rows.push_back(std::move(row));
+            }
+        }
+    }
+
+    // The pictures first, or a moment later without them.
+    auto loading = std::make_unique<PopupLoaded>();
+    loading->request = ++popup.request;
+    for (Group wanted : {Group::Photos, Group::Videos}) {
+        for (const FileMove& move : moved) {
+            if (MoveGroup(move) == wanted && loading->pictures.size() < 3) {
+                PopupPicture picture;
+                picture.path = JoinPath(move.folder, move.name);
+                picture.video = wanted == Group::Videos;
+                loading->pictures.push_back(std::move(picture));
+            }
+        }
+    }
+    g_sortNote.until = GetTickCount64() + 10000;
+    SetTimer(popup.window, 1, 250, nullptr);
+    if (loading->pictures.empty()) {
+        ForgetPopupPictures(popup.pictures);
+        RevealSortPopup();
+        return;
+    }
+    popup.showAt = GetTickCount64() + 1500;
+    if (visible) {  // More came; keeps the pictures it has until then
+        RevealSortPopup();
+    }
+    int side = loading->pictures.size() == 1 ? S(400) : S(240);
+    std::thread([window = popup.window, side, back = g.colors.editBackground,
+                 loading = std::move(loading)]() mutable {
+        HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        for (PopupPicture& picture : loading->pictures) {
+            LoadPopupPicture(picture, side, back);
+        }
+        if (SUCCEEDED(com)) {
+            CoUninitialize();
+        }
+        PopupLoaded* result = loading.release();
+        if (!PostMessageW(window, kPopupPictures, 0,
+                          reinterpret_cast<LPARAM>(result))) {
+            ForgetPopupPictures(result->pictures);
+            delete result;
+        }
+    }).detach();
+}
+
+// "The photo is back"
+void SayInSortPopup(const std::wstring& heading, const std::wstring& text) {
+    if (!MakeSortPopup()) {
+        return;
+    }
+    g_sortPopup.heading = heading;
+    g_sortPopup.text = text;
+    g_sortPopup.glyph = kGlyphUndo;
+    SetTimer(g_sortPopup.window, 1, 250, nullptr);
+    RevealSortPopup();
+    g_sortNote.until = GetTickCount64() + 5000;
+}
+
+// Brings DualPane forward with these files selected: the ones in this folder,
+// or in the first file's.
+void ShowSortedFiles(std::wstring folder) {
+    std::vector<FileMove> moved = g_sortNote.moved;
+    if (moved.empty()) {
+        return;
+    }
+    HideSortNote();
+    if (IsIconic(g.main)) {
+        ShowWindow(g.main, SW_RESTORE);
+    }
+    SetForegroundWindow(g.main);
+    if (ViewerIsOpen()) {
+        CloseViewer();
+    }
+    if (!IsWindowEnabled(g.main) || ViewerIsOpen()) {
+        return;  // Something else is being asked there
+    }
+    if (folder.empty()) {
+        folder = moved[0].folder;
+    }
+    std::vector<std::wstring> names;
+    for (const FileMove& move : moved) {
+        if (SamePath(move.folder, folder)) {
+            names.push_back(move.name);
+        }
+    }
+    ShowFilesInPane(ActivePane(), folder, names);
+}
+
+void OpenSortedFile(std::wstring path) {
+    HideSortNote();
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, nullptr, path.c_str(),
+                                                nullptr, nullptr,
+                                                SW_SHOWNORMAL)) <= 32) {
+        MessageBeep(MB_ICONWARNING);
+    }
+}
+
+void PaintSortPopup(HDC dc, const RECT& rc) {
+    const SortPopup& popup = g_sortPopup;
+    FillRect(dc, &rc, g.barBrush);
+    SetBkMode(dc, TRANSPARENT);
+    UINT line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    if (popup.icon) {
+        DrawIconEx(dc, S(18), S(16), popup.icon, S(20), S(20), 0, nullptr,
+                   DI_NORMAL);
+    }
+    HGDIOBJ old = SelectObject(dc, g.textFont);
+    SetTextColor(dc, g.colors.subtle);
+    RECT name = {S(46), S(12), rc.right - S(50), S(40)};
+    DrawTextW(dc, kAppName, -1, &name, DT_LEFT | line);
+    if (popup.pictures.empty()) {
+        HBRUSH brush = CreateSolidBrush(g.colors.hover);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RECT box = popup.glyphRect;
+        RoundRect(dc, box.left, box.top, box.right + 1, box.bottom + 1, S(12),
+                  S(12));
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+        DrawGlyph(dc, popup.glyph, g.iconFont, box, g.colors.accent);
+    }
+    RECT heading = popup.headingRect;
+    SetTextColor(dc, g.colors.text);
+    SelectObject(dc, popup.headingFont);
+    DrawTextW(dc, popup.heading.c_str(), -1, &heading,
+              DT_LEFT | DT_END_ELLIPSIS | line);
+    SelectObject(dc, g.textFont);
+    RECT text = popup.textRect;
+    SetTextColor(dc, g.colors.subtle);
+    DrawTextW(dc, popup.text.c_str(), -1, &text,
+              DT_LEFT | DT_PATH_ELLIPSIS | line);
+
+    bool one = popup.pictures.size() == 1;
+    HDC memory = CreateCompatibleDC(dc);
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, nullptr);
+    for (const PopupPicture& picture : popup.pictures) {
+        RECT box = picture.rect;
+        FillRect(dc, &box, g.editBrush);
+        int width = box.right - box.left;
+        int height = box.bottom - box.top;
+        double across = static_cast<double>(width) / picture.size.cx;
+        double down = static_cast<double>(height) / picture.size.cy;
+        HGDIOBJ oldBitmap = SelectObject(memory, picture.bitmap);
+        if (one) {  // All of it
+            double scale = std::min(across, down);
+            int w = static_cast<int>(picture.size.cx * scale + 0.5);
+            int h = static_cast<int>(picture.size.cy * scale + 0.5);
+            StretchBlt(dc, box.left + (width - w) / 2,
+                       box.top + (height - h) / 2, w, h, memory, 0, 0,
+                       picture.size.cx, picture.size.cy, SRCCOPY);
+        } else {  // Fills its place; faces are more often near the top
+            double scale = std::max(across, down);
+            int w = std::min(static_cast<int>(width / scale + 0.5),
+                             static_cast<int>(picture.size.cx));
+            int h = std::min(static_cast<int>(height / scale + 0.5),
+                             static_cast<int>(picture.size.cy));
+            StretchBlt(dc, box.left, box.top, width, height, memory,
+                       (picture.size.cx - w) / 2, (picture.size.cy - h) / 3, w,
+                       h, SRCCOPY);
+        }
+        SelectObject(memory, oldBitmap);
+        if (picture.video) {
+            int half = S(18);
+            int x = (box.left + box.right) / 2;
+            int y = (box.top + box.bottom) / 2;
+            HBRUSH brush = CreateSolidBrush(RGB(20, 20, 20));
+            HGDIOBJ oldBrush = SelectObject(dc, brush);
+            HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, x - half, y - half, x + half, y + half);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+            DeleteObject(brush);
+            DrawGlyph(dc, kGlyphPlayVideo, g.iconFont,
+                      {x - half, y - half, x + half, y + half},
+                      RGB(255, 255, 255));
+        }
+    }
+    DeleteDC(memory);
+
+    for (const PopupRow& row : popup.rows) {
+        const GroupInfo& info = kGroups[static_cast<int>(row.group)];
+        RECT box = row.rect;
+        RECT glyph = {box.left, box.top, box.left + S(28), box.bottom};
+        DrawGlyph(dc, info.glyph, g.iconFont, glyph, g.colors.text);
+        std::wstring label =
+            CountLarge(row.count, info.one, info.many);
+        SelectObject(dc, g.textFont);
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, label.c_str(),
+                              static_cast<int>(label.size()), &size);
+        RECT left = {glyph.right + S(4), box.top, box.right, box.bottom};
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, label.c_str(), -1, &left, DT_LEFT | line);
+        RECT right = {left.left + size.cx + S(14), box.top, box.right - S(6),
+                      box.bottom};
+        SetTextColor(dc, g.colors.accent);
+        DrawTextW(dc, ShortPlace(row.folder).c_str(), -1, &right,
+                  DT_RIGHT | DT_PATH_ELLIPSIS | line);
+    }
+    SelectObject(dc, old);
+}
+
+bool WatchSortNote(HWND window);
+
+LRESULT CALLBACK SortPopupProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                               LPARAM lParam) {
+    SortPopup& popup = g_sortPopup;
+    POINT at = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    switch (uMsg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_CLOSE:
+            HideSortNote();
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            HDC memory = CreateCompatibleDC(dc);
+            HBITMAP bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ old = SelectObject(memory, bitmap);
+            PaintSortPopup(memory, rc);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, old);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case kPopupPictures: {
+            std::unique_ptr<PopupLoaded> loaded(
+                reinterpret_cast<PopupLoaded*>(lParam));
+            if (loaded->request != popup.request) {
+                ForgetPopupPictures(loaded->pictures);
+                return 0;
+            }
+            std::erase_if(loaded->pictures, [](const PopupPicture& picture) {
+                return !picture.bitmap;
+            });
+            ForgetPopupPictures(popup.pictures);
+            popup.pictures = std::move(loaded->pictures);
+            RevealSortPopup();
+            return 0;
+        }
+        case WM_TIMER:
+            if (popup.showAt && GetTickCount64() > popup.showAt) {
+                RevealSortPopup();
+            }
+            if (IsWindowVisible(hWnd) && !WatchSortNote(hWnd)) {
+                PlaceSortPopup(false);
+            }
+            return 0;
+        case WM_SETCURSOR: {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hWnd, &pt);
+            auto isOn = [&](const auto& part) { return PtInRect(&part.rect, pt); };
+            if (std::any_of(popup.pictures.begin(), popup.pictures.end(), isOn) ||
+                std::any_of(popup.rows.begin(), popup.rows.end(), isOn)) {
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_LBUTTONUP:
+            for (const PopupPicture& picture : popup.pictures) {
+                if (PtInRect(&picture.rect, at)) {
+                    OpenSortedFile(picture.path);
+                    return 0;
+                }
+            }
+            for (const PopupRow& row : popup.rows) {
+                if (PtInRect(&row.rect, at)) {
+                    ShowSortedFiles(row.folder);
+                    return 0;
+                }
+            }
+            return 0;
+        case WM_COMMAND:
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            switch (LOWORD(wParam)) {
+                case ID_POPUP_OPEN:
+                    if (g_sortNote.moved.size() == 1) {
+                        OpenSortedFile(JoinPath(g_sortNote.moved[0].folder,
+                                                g_sortNote.moved[0].name));
+                    }
+                    break;
+                case ID_POPUP_SHOW:
+                    ShowSortedFiles(L"");
+                    break;
+                case ID_POPUP_UNDO:
+                    UndoInboxSort();
+                    break;
+                case ID_POPUP_CLOSE:
+                    HideSortNote();
+                    break;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// `automatic`: nobody asked, so it's said where it will be seen, and files
+// join the ones that were just sorted.
+void SayWhatWasSorted(std::vector<FileMove> moved, bool automatic) {
     SortNote& note = g_sortNote;
-    if (!more) {
-        note.moved.clear();
-        note.folders.clear();
+    if (!automatic) {
+        HideSortNote();
     }
     note.moved.insert(note.moved.end(), moved.begin(), moved.end());
     note.folders.insert(note.folders.end(), g_sortedPhotos.folders.begin(),
                         g_sortedPhotos.folders.end());
+    if (automatic && CanShowSortPopup()) {
+        if (note.window) {
+            KillTimer(note.window, 1);
+            ShowWindow(note.window, SW_HIDE);
+        }
+        ShowSortPopup();
+        return;
+    }
     ShowSortNote(CountLarge(note.moved.size(), L"file", L"files") + L" sorted",
                  CountGroups(note.moved));
 }
 
 void UndoInboxSort() {
     if (g_inboxSort.busy || !IsWindowEnabled(g.main)) {
+        MessageBeep(MB_ICONINFORMATION);
         return;
     }
     g_inboxSort.busy = true;
+    bool popup = g_sortPopup.window && IsWindowVisible(g_sortPopup.window);
+    const GroupInfo& kind = kGroups[static_cast<int>(
+        g_sortNote.moved.empty() ? Group::Other : MoveGroup(g_sortNote.moved[0]))];
     std::vector<FileMove> back;
     for (const FileMove& move : g_sortNote.moved) {
         std::wstring now = JoinPath(move.folder, move.name);
@@ -20454,13 +21159,50 @@ void UndoInboxSort() {
     RemoveEmptyFolders(folders);
     g_inboxSort.busy = false;
     CheckInbox(true);
-    ShowSortNote(back.size() == all
-                     ? CountLarge(all, L"file is", L"files are") + L" back"
-                     : std::to_wstring(back.size()) + L" of " +
-                           CountLarge(all, L"file", L"files") + L" back",
-                 back.size() == all
-                     ? L"In the Quick Share folder"
-                     : L"The others were moved, renamed or in use");
+    std::wstring heading =
+        back.size() != all ? std::to_wstring(back.size()) + L" of " +
+                                 CountLarge(all, L"file", L"files") + L" back"
+        : all == 1 ? L"The " + std::wstring(kind.one) + L" is back"
+                   : CountLarge(all, L"file is", L"files are") + L" back";
+    std::wstring text = back.size() == all
+                            ? L"In " + ShortPlace(InboxFolder())
+                            : L"The others were moved, renamed or in use";
+    if (popup) {
+        SayInSortPopup(heading, text);
+    } else {
+        ShowSortNote(heading, text);
+    }
+}
+
+// Hides it when its time is up; it stays while the mouse is on it. Returns
+// whether it's hidden, or the mouse is on it.
+bool WatchSortNote(HWND window) {
+    SortNote& note = g_sortNote;
+    RECT rc;
+    POINT pt;
+    GetWindowRect(window, &rc);
+    GetCursorPos(&pt);
+    ULONGLONG now = GetTickCount64();
+    // Ctrl+Z in the folder may have put them back already.
+    auto isThere = [](const std::wstring& path) {
+        return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    };
+    bool undone =
+        std::any_of(note.moved.begin(), note.moved.end(),
+                    [&](const FileMove& move) { return isThere(move.path); }) &&
+        std::none_of(note.moved.begin(), note.moved.end(),
+                     [&](const FileMove& move) {
+                         return isThere(JoinPath(move.folder, move.name));
+                     });
+    bool over = IsWindowVisible(window) && PtInRect(&rc, pt);
+    if (over) {
+        note.until = std::max(note.until, now + 2000);
+    }
+    if (undone || now > note.until) {
+        HideSortNote();
+        return true;
+    }
+    return over;
 }
 
 LRESULT CALLBACK SortNoteProc(HWND hWnd, UINT uMsg, WPARAM wParam,
@@ -20498,35 +21240,9 @@ LRESULT CALLBACK SortNoteProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             EndPaint(hWnd, &ps);
             return 0;
         }
-        case WM_TIMER: {
-            // It stays while the mouse is on it.
-            RECT rc;
-            POINT pt;
-            GetWindowRect(hWnd, &rc);
-            GetCursorPos(&pt);
-            ULONGLONG now = GetTickCount64();
-            if (IsWindowVisible(hWnd) && PtInRect(&rc, pt)) {
-                note.until = std::max(note.until, now + 2000);
-            } else if (now > note.until) {
-                HideSortNote();
-            }
-            // Ctrl+Z in the folder may have put them back already.
-            if (std::any_of(note.moved.begin(), note.moved.end(),
-                            [](const FileMove& move) {
-                                return GetFileAttributesW(move.path.c_str()) !=
-                                       INVALID_FILE_ATTRIBUTES;
-                            }) &&
-                std::none_of(note.moved.begin(), note.moved.end(),
-                             [](const FileMove& move) {
-                                 return GetFileAttributesW(
-                                            JoinPath(move.folder, move.name)
-                                                .c_str()) !=
-                                        INVALID_FILE_ATTRIBUTES;
-                             })) {
-                HideSortNote();
-            }
+        case WM_TIMER:
+            WatchSortNote(hWnd);
             return 0;
-        }
         case WM_DRAWITEM:
             DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
@@ -20634,6 +21350,7 @@ enum : int {
     ID_SORT_CANCEL,
     ID_SORT_MOVE,
     ID_SORT_FOLDERS,
+    ID_SORT_POPUP,
 };
 
 struct SortFoldersDialog {
@@ -20641,6 +21358,7 @@ struct SortFoldersDialog {
     HWND change[kGroupCount] = {};
     HWND months = nullptr;
     HWND always = nullptr;
+    HWND popup = nullptr;
     HWND save = nullptr;
     HWND cancel = nullptr;
     int rowsTop = 0;
@@ -20662,13 +21380,15 @@ void UpdateSortFolders(SortFoldersDialog& dialog) {
     check(dialog.months, dialog.settings.months);
     check(dialog.always, dialog.settings.automatic && own);
     EnableWindow(dialog.always, own);
+    check(dialog.popup, dialog.settings.popup);
+    EnableWindow(dialog.popup, own && dialog.settings.automatic);
     dialog.note =
         !own ? L"Quick Share saves to Downloads, together with what browsers "
                L"save there. To sort files by themselves, give Quick Share a "
                L"folder of its own."
         : dialog.settings.automatic
             ? L"Files that arrive from now on are sorted while DualPane is "
-              L"open. A note says what moved, with an Undo button."
+              L"open. You can undo it when DualPane says what moved."
             : L"";
     InvalidateRect(dialog.window, nullptr, FALSE);
 }
@@ -20751,6 +21471,8 @@ LRESULT CALLBACK SortFoldersProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 dialog->settings.months = !dialog->settings.months;
             } else if (id == ID_SORT_ALWAYS) {
                 dialog->settings.automatic = !dialog->settings.automatic;
+            } else if (id == ID_SORT_POPUP) {
+                dialog->settings.popup = !dialog->settings.popup;
             } else if (id == ID_SORT_SAVE) {
                 dialog->apply = dialog->done = true;
             } else if (id == ID_SORT_CANCEL) {
@@ -20807,6 +21529,8 @@ bool ShowSortFolders(HWND owner) {
     int monthsTop = y;
     y += S(38);
     int alwaysTop = y;
+    y += S(38);
+    int popupTop = y;
     y += S(40);
     dialog.noteRect = {margin, y, width - margin, y + S(44)};
     y += S(54);
@@ -20841,6 +21565,9 @@ bool ShowSortFolders(HWND owner) {
     dialog.always = button(ID_SORT_ALWAYS, kGlyphCheckbox,
                            L"Sort new files by themselves while DualPane is open",
                            margin, alwaysTop);
+    dialog.popup = button(ID_SORT_POPUP, kGlyphCheckbox,
+                          L"Show a popup when files are sorted", margin + S(28),
+                          popupTop);
     dialog.save = button(ID_SORT_SAVE, kGlyphCheck, L"Save", 0, buttonsTop);
     SetPropW(dialog.save, L"primary", reinterpret_cast<HANDLE>(1));
     dialog.cancel = button(ID_SORT_CANCEL, kGlyphClose, L"Cancel", 0, buttonsTop);
@@ -21454,7 +22181,7 @@ void AutoSortInbox() {
     }
     if (!moves.empty()) {
         // Files of one batch that finish later join the same note.
-        SayWhatWasSorted(std::move(moves), !g_sortNote.moved.empty());
+        SayWhatWasSorted(std::move(moves), true);
     }
     state.busy = false;
     CheckInbox(true);
@@ -33491,7 +34218,8 @@ bool RegisterClasses() {
     for (auto [name, proc, style] :
          {std::tuple{+kInboxSortClass, &InboxSortProc, UINT{0}},
           {+kSortFoldersClass, &SortFoldersProc, UINT{0}},
-          {+kSortNoteClass, &SortNoteProc, UINT{CS_DROPSHADOW}}}) {
+          {+kSortNoteClass, &SortNoteProc, UINT{CS_DROPSHADOW}},
+          {+kSortPopupClass, &SortPopupProc, UINT{CS_DROPSHADOW}}}) {
         WNDCLASSEXW sorting = {sizeof(sorting)};
         sorting.lpfnWndProc = proc;
         sorting.style = style;
