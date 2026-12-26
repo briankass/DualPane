@@ -394,7 +394,8 @@ Ctrl+Shift+T. A window shows the picture with the text in it beside it.
 * **Copy all** copies everything, and **Save as text file** saves it.
 * **Missed something?** Drag a box around it in the picture. DualPane reads that
   part again more closely and puts it where it belongs in the text. If it can't be
-  read, such as fancy lettering, the cursor goes there so you can type it.
+  read, such as fancy lettering, a small box beside it asks you to type it. The
+  heart button types a ♥.
 * **Fix mistakes** in the text before copying. The picture isn't changed.
 * **Several pictures:** select them first. Their text comes in one list, each
   with its file's name above it. The arrows go through the pictures.

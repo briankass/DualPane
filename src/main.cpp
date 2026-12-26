@@ -28256,7 +28256,10 @@ enum : int {
     ID_TEXT_SAVE,
     ID_TEXT_PREVIOUS,
     ID_TEXT_NEXT,
+    ID_TEXT_HEART,
+    ID_TEXT_ADD,
     ID_TEXT_EDIT = 100,
+    ID_TEXT_TYPED,
 };
 
 struct PictureTextRead {
@@ -28324,6 +28327,12 @@ struct PictureTextDialog {
     bool readingBox = false;
     POINT boxFrom = {};
     PictureTextBox box;
+    // When it can't be read: asking what it says, right beside the box
+    bool asking = false;
+    RECT askPanel = {};
+    HWND typed = nullptr;
+    HWND heart = nullptr;
+    HWND add = nullptr;
     HFONT font = nullptr;
     int lineHeight = 0;
     std::wstring language;
@@ -28452,8 +28461,11 @@ RECT PictureTextPlace(const PictureTextDialog& dialog) {
     return place;
 }
 
+void FinishAsking(PictureTextDialog& dialog, bool keep);
+
 // Shows another picture on the left.
 void ShowTextPage(PictureTextDialog& dialog, int index) {
+    FinishAsking(dialog, true);
     dialog.current = index;
     dialog.pictureFailed = false;
     dialog.pressed = -1;
@@ -28900,46 +28912,13 @@ void ReadPictureTextBox(PictureTextDialog& dialog) {
 
 // Puts words that were found in a box where they belong in the text: next to
 // the words beside them in the picture, or on a line of their own.
-void AddBoxText(PictureTextDialog& dialog, PictureTextBox& read) {
-    dialog.readingBox = false;
-    InvalidateRect(dialog.window, nullptr, FALSE);
+void PutBoxText(PictureTextDialog& dialog, const PictureTextBox& read, bool typed) {
     PictureTextPage& page = dialog.pages[read.page];
     auto middleX = [](const auto& word) { return (word.x[0] + word.x[2]) / 2; };
     auto middleY = [](const auto& word) { return (word.y[0] + word.y[2]) / 2; };
     auto isIn = [](const PictureTextWord& word) {
         return word.start >= 0 && word.length > 0;
     };
-
-    // What's in the text already isn't added again.
-    bool any = !read.result.lines.empty();
-    for (picturetext::Line& line : read.result.lines) {
-        std::erase_if(line.words, [&](const picturetext::Word& word) {
-            return std::any_of(
-                page.words.begin(), page.words.end(), [&](const PictureTextWord& old) {
-                    double x = middleX(word);
-                    double y = middleY(word);
-                    return isIn(old) && x > std::min(old.x[0], old.x[3]) &&
-                           x < std::max(old.x[1], old.x[2]) &&
-                           y > std::min(old.y[0], old.y[1]) &&
-                           y < std::max(old.y[2], old.y[3]);
-                });
-        });
-    }
-    std::erase_if(read.result.lines,
-                  [](const picturetext::Line& line) { return line.words.empty(); });
-    if (any && read.result.lines.empty()) {
-        SayInPictureText(dialog, L"That's in the text already");
-        return;
-    }
-    if (!any) {
-        // It can be typed in where it belongs.
-        picturetext::Word empty;
-        for (int i = 0; i < 4; i++) {
-            empty.x[i] = i == 1 || i == 2 ? read.right : read.left;
-            empty.y[i] = i >= 2 ? read.bottom : read.top;
-        }
-        read.result.lines.push_back({{empty}});
-    }
 
     if (!dialog.problem.empty()) {
         // There's text in it after all.
@@ -29024,7 +29003,7 @@ void AddBoxText(PictureTextDialog& dialog, PictureTextBox& read) {
             std::copy_n(word.y, 4, place.y);
             place.start = static_cast<int>(text.size());
             place.length = static_cast<int>(word.text.size());
-            place.typed = !any;
+            place.typed = typed;
             added.push_back(place);
             text += word.text;
         }
@@ -29052,7 +29031,7 @@ void AddBoxText(PictureTextDialog& dialog, PictureTextBox& read) {
             number = word.line;
             put(at, at, text + L" ");
         } else {
-            page.lines += any;
+            page.lines++;
             if (above >= 0) {
                 at = lineEnd(page.words[above].start);
                 lead = 2;
@@ -29095,16 +29074,142 @@ void AddBoxText(PictureTextDialog& dialog, PictureTextBox& read) {
     UpdatePictureTextScroll(dialog);
     CheckPictureTextSelection(dialog);
     UpdatePictureTextButtons(dialog);
-    if (!any) {
-        SetFocus(dialog.edit);
-        SayInPictureText(dialog, L"Couldn't read that part. Type it in: the cursor is there");
-        dialog.noteUntil += 6000;
-        return;
-    }
     if (all.size() > 40) {
         all = all.substr(0, 38) + L"...";
     }
     SayInPictureText(dialog, L"\u2713  Added \"" + all + L"\"");
+}
+
+// Places the panel that asks what a box says: under the box, or above it if
+// there's no room.
+void LayoutAskPanel(PictureTextDialog& dialog) {
+    if (!dialog.asking) {
+        return;
+    }
+    RECT area = dialog.pictureBox;
+    InflateRect(&area, -S(6), -S(6));
+    RECT box = PictureTextBoxPlace(dialog);
+    int buttons = S(34) + S(6) + LabelButtonWidth(dialog.add);
+    int width = std::min<int>(S(230) + S(20) + S(6) + buttons, area.right - area.left);
+    int rowHeight = std::max(S(34), dialog.lineHeight + S(10));
+    int height = S(8) + g.textHeight + S(8) + rowHeight + S(10);
+    int x = std::clamp<int>(box.left, area.left, area.right - width);
+    int y = box.bottom + S(8);
+    if (y + height > area.bottom) {
+        y = std::max<int>(area.top, box.top - S(8) - height);
+    }
+    dialog.askPanel = {x, y, x + width, y + height};
+    int rowTop = y + height - S(10) - rowHeight;
+    int right = x + width - S(10);
+    int addWidth = LabelButtonWidth(dialog.add);
+    MoveWindow(dialog.add, right - addWidth, rowTop, addWidth, rowHeight, TRUE);
+    right -= addWidth + S(6);
+    MoveWindow(dialog.heart, right - S(34), rowTop, S(34), rowHeight, TRUE);
+    right -= S(34) + S(6);
+    // The frame around it is painted.
+    int left = x + S(10);
+    MoveWindow(dialog.typed, left + S(8), rowTop + (rowHeight - dialog.lineHeight) / 2,
+               right - left - S(16), dialog.lineHeight, TRUE);
+    InvalidateRect(dialog.window, &dialog.pictureBox, FALSE);
+}
+
+void ShowAskPanel(PictureTextDialog& dialog, bool show) {
+    dialog.asking = show;
+    if (show) {
+        SetWindowTextW(dialog.typed, L"");
+        LayoutAskPanel(dialog);
+    }
+    for (HWND control : {dialog.typed, dialog.heart, dialog.add}) {
+        ShowWindow(control, show ? SW_SHOW : SW_HIDE);
+    }
+    SetFocus(show ? dialog.typed : dialog.edit);
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+// Closes the panel. `keep`: what was typed goes in the text.
+void FinishAsking(PictureTextDialog& dialog, bool keep) {
+    if (!dialog.asking) {
+        return;
+    }
+    std::wstring text;
+    for (wchar_t c : EditText(dialog.typed)) {
+        // One space at a time, and none at the start
+        if (!iswspace(c)) {
+            text += c;
+        } else if (!text.empty() && text.back() != L' ') {
+            text += L' ';
+        }
+    }
+    if (!text.empty() && text.back() == L' ') {
+        text.pop_back();
+    }
+    ShowAskPanel(dialog, false);
+    if (!keep || text.empty()) {
+        return;
+    }
+    PictureTextBox box = dialog.box;
+    picturetext::Word word;
+    word.text = text;
+    for (int i = 0; i < 4; i++) {
+        word.x[i] = i == 1 || i == 2 ? box.right : box.left;
+        word.y[i] = i >= 2 ? box.bottom : box.top;
+    }
+    box.result.lines = {{{word}}};
+    PutBoxText(dialog, box, true);
+}
+
+// Puts a heart where the cursor is, with spaces around it.
+void TypeHeart(PictureTextDialog& dialog) {
+    DWORD start = 0;
+    SendMessageW(dialog.typed, EM_GETSEL, reinterpret_cast<WPARAM>(&start), 0);
+    std::wstring text = EditText(dialog.typed);
+    bool space = start > 0 && start <= text.size() && !iswspace(text[start - 1]);
+    SendMessageW(dialog.typed, EM_REPLACESEL, TRUE,
+                 reinterpret_cast<LPARAM>(space ? L" \u2665 " : L"\u2665 "));
+    SetFocus(dialog.typed);
+    DWORD caret = start + (space ? 3 : 2);
+    SendMessageW(dialog.typed, EM_SETSEL, caret, caret);
+}
+
+// A box was read.
+void AddBoxText(PictureTextDialog& dialog, PictureTextBox& read) {
+    dialog.readingBox = false;
+    InvalidateRect(dialog.window, nullptr, FALSE);
+    const PictureTextPage& page = dialog.pages[read.page];
+    auto middleX = [](const auto& word) { return (word.x[0] + word.x[2]) / 2; };
+    auto middleY = [](const auto& word) { return (word.y[0] + word.y[2]) / 2; };
+    auto isIn = [](const PictureTextWord& word) {
+        return word.start >= 0 && word.length > 0;
+    };
+
+    // What's in the text already isn't added again.
+    bool any = !read.result.lines.empty();
+    for (picturetext::Line& line : read.result.lines) {
+        std::erase_if(line.words, [&](const picturetext::Word& word) {
+            return std::any_of(
+                page.words.begin(), page.words.end(), [&](const PictureTextWord& old) {
+                    double x = middleX(word);
+                    double y = middleY(word);
+                    return isIn(old) && x > std::min(old.x[0], old.x[3]) &&
+                           x < std::max(old.x[1], old.x[2]) &&
+                           y > std::min(old.y[0], old.y[1]) &&
+                           y < std::max(old.y[2], old.y[3]);
+                });
+        });
+    }
+    std::erase_if(read.result.lines,
+                  [](const picturetext::Line& line) { return line.words.empty(); });
+    if (any && read.result.lines.empty()) {
+        SayInPictureText(dialog, L"That's in the text already");
+        return;
+    }
+    if (any) {
+        PutBoxText(dialog, read, false);
+    } else if (read.page == dialog.current) {
+        ShowAskPanel(dialog, true);
+    } else {
+        SayInPictureText(dialog, L"Couldn't read that part");
+    }
 }
 
 void CopyPictureText(PictureTextDialog& dialog, bool all) {
@@ -29198,6 +29303,7 @@ void LayoutPictureText(PictureTextDialog& dialog) {
     MoveWindow(dialog.edit, inner.left, inner.top, inner.right - inner.left + S(6),
                inner.bottom - inner.top, TRUE);
     UpdatePictureTextScroll(dialog);
+    LayoutAskPanel(dialog);
     int x = margin;
     for (HWND button : {dialog.copy, dialog.copyAll, dialog.save}) {
         int width = LabelButtonWidth(button);
@@ -29302,7 +29408,7 @@ void PaintPictureText(PictureTextDialog& dialog, HDC target, const RECT& rc) {
             }
             RestoreDC(dc, saved);
         }
-        if ((dialog.boxing || dialog.readingBox) &&
+        if ((dialog.boxing || dialog.readingBox || dialog.asking) &&
             dialog.box.page == dialog.current) {
             RECT box = PictureTextBoxPlace(dialog);
             HPEN outline = CreatePen(PS_INSIDEFRAME, S(2), RGB(255, 185, 0));
@@ -29312,6 +29418,28 @@ void PaintPictureText(PictureTextDialog& dialog, HDC target, const RECT& rc) {
             SelectObject(dc, previousBrush);
             SelectObject(dc, previousPen);
             DeleteObject(outline);
+        }
+        if (dialog.asking) {
+            const RECT& panel = dialog.askPanel;
+            HPEN line = CreatePen(PS_INSIDEFRAME, 1, g.colors.border);
+            HGDIOBJ previousPen = SelectObject(dc, line);
+            HGDIOBJ previousBrush = SelectObject(dc, g.barBrush);
+            RoundRect(dc, panel.left, panel.top, panel.right, panel.bottom, S(10), S(10));
+            RECT row;
+            GetWindowRect(dialog.heart, &row);
+            MapWindowPoints(nullptr, dialog.window, reinterpret_cast<POINT*>(&row), 2);
+            SelectObject(dc, g.dark ? g.windowBrush : g.editBrush);
+            RoundRect(dc, panel.left + S(10), row.top, row.left - S(6), row.bottom,
+                      S(6), S(6));
+            SelectObject(dc, previousBrush);
+            SelectObject(dc, previousPen);
+            DeleteObject(line);
+            RECT label = {panel.left + S(12), panel.top + S(8), panel.right - S(10),
+                          panel.top + S(8) + g.textHeight};
+            SetTextColor(dc, g.colors.text);
+            DrawTextW(dc, L"Couldn't read this. Type it here:", -1, &label,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                          DT_NOPREFIX);
         }
     } else if (dialog.pictureFailed) {
         SetTextColor(dc, g.colors.subtle);
@@ -29492,6 +29620,9 @@ LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 POINT at;
                 GetCursorPos(&at);
                 ScreenToClient(hWnd, &at);
+                if (dialog->asking && PtInRect(&dialog->askPanel, at)) {
+                    break;
+                }
                 if (PictureTextWordAt(*dialog, at, false) >= 0) {
                     SetCursor(LoadCursor(nullptr, IDC_IBEAM));
                     return TRUE;
@@ -29506,6 +29637,13 @@ LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             break;
 
         case WM_LBUTTONDOWN: {
+            if (dialog->asking) {
+                if (PtInRect(&dialog->askPanel, pt)) {
+                    SetFocus(dialog->typed);
+                    return 0;
+                }
+                FinishAsking(*dialog, true);
+            }
             SetFocus(dialog->edit);
             if (!PtInRect(&dialog->pictureBox, pt)) {
                 return 0;
@@ -29598,11 +29736,21 @@ LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 break;
             }
             switch (LOWORD(wParam)) {
+                case ID_TEXT_HEART:
+                    TypeHeart(*dialog);
+                    return 0;
+                case ID_TEXT_ADD:
+                    FinishAsking(*dialog, true);
+                    return 0;
                 case ID_TEXT_COPY:
                 case ID_TEXT_COPY_ALL:
+                    if (LOWORD(wParam) == ID_TEXT_COPY_ALL) {
+                        FinishAsking(*dialog, true);
+                    }
                     CopyPictureText(*dialog, LOWORD(wParam) == ID_TEXT_COPY_ALL);
                     return 0;
                 case ID_TEXT_SAVE:
+                    FinishAsking(*dialog, true);
                     SavePictureText(*dialog);
                     return 0;
                 case ID_TEXT_PREVIOUS:
@@ -29700,6 +29848,17 @@ void ShowPictureText(const std::vector<std::wstring>& paths, HWND owner) {
     dialog.save = add(ID_TEXT_SAVE, 0xE74E, L"Save as text file", nullptr);
     dialog.previous = add(ID_TEXT_PREVIOUS, kGlyphChevronLeft, L"", L"Previous picture");
     dialog.next = add(ID_TEXT_NEXT, kGlyphChevronRight, L"", L"Next picture");
+    dialog.typed = CreateWindowExW(
+        0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0,
+        dialog.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TEXT_TYPED)),
+        g.instance, nullptr);
+    SendMessageW(dialog.typed, WM_SETFONT, reinterpret_cast<WPARAM>(dialog.font), FALSE);
+    SendMessageW(dialog.typed, EM_SETLIMITTEXT, 500, 0);
+    dialog.heart = add(ID_TEXT_HEART, 0xEB52, L"", L"Type a heart");
+    dialog.add = add(ID_TEXT_ADD, kGlyphCheck, L"Add", L"Add it to the text (Enter)");
+    SetPropW(dialog.add, L"primary", reinterpret_cast<HANDLE>(1));
+    ShowWindow(dialog.heart, SW_HIDE);
+    ShowWindow(dialog.add, SW_HIDE);
     if (dialog.pages.size() == 1) {
         ShowWindow(dialog.previous, SW_HIDE);
         ShowWindow(dialog.next, SW_HIDE);
@@ -29730,6 +29889,10 @@ void ShowPictureText(const std::vector<std::wstring>& paths, HWND owner) {
                     ReleaseCapture();
                     continue;
                 }
+                if (dialog.asking) {
+                    FinishAsking(dialog, false);
+                    continue;
+                }
                 break;
             }
             if (msg.wParam == VK_TAB) {
@@ -29738,11 +29901,16 @@ void ShowPictureText(const std::vector<std::wstring>& paths, HWND owner) {
                 SetFocus(to ? to : dialog.edit);
                 continue;
             }
-            if (ctrl && msg.wParam == 'A') {
-                SendMessageW(dialog.edit, EM_SETSEL, 0, -1);
+            if (msg.hwnd == dialog.typed && msg.wParam == VK_RETURN) {
+                FinishAsking(dialog, true);
                 continue;
             }
-            if (ctrl && msg.wParam == 'C') {
+            if (ctrl && msg.wParam == 'A') {
+                SendMessageW(msg.hwnd == dialog.typed ? dialog.typed : dialog.edit,
+                             EM_SETSEL, 0, -1);
+                continue;
+            }
+            if (ctrl && msg.wParam == 'C' && msg.hwnd != dialog.typed) {
                 CopyPictureText(dialog, false);
                 continue;
             }
