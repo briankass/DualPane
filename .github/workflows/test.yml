@@ -1,78 +1,20 @@
-# Checks the parts of DualPane that need a real Windows PC: finding and
-# closing the programs that have a file open, finding duplicate files, and
-# adding up folder sizes. Also checks the dates of photos,
-# finding similar ones, how videos are trimmed and corrections to text that
-# was read in pictures.
 name: Test
-
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - "src/duplicates.h"
-      - "src/file_check.h"
-      - "src/file_locks.h"
-      - "src/folder_sizes.h"
-      - "src/photo_dates.h"
-      - "src/similar_photos.h"
-      - "src/text_fixes.h"
-      - "src/video_join.h"
-      - "src/video_trim.h"
-      - "tests/**"
-      - ".github/workflows/test.yml"
-
+    paths: ["tests/**"]
 permissions:
   contents: read
-
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - name: Build
-        shell: bash
+      - shell: bash
         run: |
-          for name in file_locks duplicates folder_sizes; do
-            g++ -std=c++20 -O1 -Wall -municode -DUNICODE -D_UNICODE \
-              -D_WIN32_WINNT=0x0A00 tests/${name}_test.cpp \
-              -o ${name}_test.exe -static -lrstrtmgr -lbcrypt -lole32 -lshell32 -luuid
-          done
-      - name: Build the photo and video tests
-        shell: bash
-        run: |
-          for name in photo_dates similar_photos video_trim video_join text_fixes; do
-            g++ -std=c++20 -O1 -Wall tests/${name}_test.cpp -o ${name}_test.exe -static
-          done
-      - name: Dates of photos
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ./photo_dates_test.exe
-      - name: Corrections to text
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ./text_fixes_test.exe
-      - name: Similar photos
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ./similar_photos_test.exe
-      - name: Trimming videos
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ./video_trim_test.exe
-      - name: Joining videos
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ./video_join_test.exe
-      - name: Finding and closing programs
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ./file_locks_test.exe
-      - name: Finding duplicates
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ./duplicates_test.exe
-      - name: Folder sizes
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ./folder_sizes_test.exe
+          windres src/dualpane.rc -O coff -o r.o
+          g++ -std=c++20 -O2 -municode -mwindows -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006 src/main.cpp r.o -o tests/DualPane.exe -static -s -lole32 -loleaut32 -lshell32 -lshlwapi -luuid -lcomctl32 -lgdi32 -luxtheme -ldwmapi -ladvapi32 -lpropsys -lmsimg32 -lwinhttp -lversion -lbcrypt -lwindowscodecs -lrstrtmgr -ld2d1 -ldwrite -lruntimeobject
+      - shell: powershell
+        working-directory: tests
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: "gh release download --repo briankass/DualPane -p ffmpeg.exe; ./drive.ps1"

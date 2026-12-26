@@ -45,6 +45,7 @@
 #include "file_check.h"
 #include "file_locks.h"
 #include "folder_sizes.h"
+#include "inbox_sort.h"
 #include "photo_dates.h"
 #include "picture_text.h"
 #include "similar_photos.h"
@@ -499,6 +500,11 @@ void ShowFindSimilar();
 void ShowOpenFolderSizes();
 void SortOpenFolderPhotos();
 void TidyAfterUndo();
+void AutoSortInbox();
+bool ViewerIsOpen();
+std::wstring ShortName(const std::wstring& name, size_t longest);
+void LoadInboxSort();
+void PlaceSortNote();
 bool HandleTerminalCommand(UINT command, const std::wstring& folder);
 std::wstring TerminalFolder(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
@@ -10561,10 +10567,11 @@ void RememberFolder(PCIDLIST_ABSOLUTE pidl) {
 //
 // Files sent from a phone with Quick Share land in a folder on the PC
 // (Downloads, unless that was changed in Quick Share's settings). The button
-// shows how many new files have arrived, and opens the folder with them
-// selected. Right-click it to move them straight to the other pane.
+// shows how many new files have arrived. Its menu sorts them into folders,
+// opens the folder with them selected or moves them to the other pane.
 
 constexpr WCHAR kGlyphInbox = 0xE8B5;  // Download-to-tray picture
+constexpr WCHAR kGlyphFolderOpen = 0xE838;
 
 struct InboxFile {
     std::wstring name;
@@ -10695,8 +10702,9 @@ void SaveInboxSettings() {
 }
 
 // Opens the Quick Share folder in the active pane and selects the new files;
-// with `move`, then moves them to the other pane.
-void OpenInbox(bool move) {
+// with `move`, then moves them to the other pane. With `only`, just selects
+// that file.
+void OpenInbox(bool move, const std::wstring& only = L"") {
     std::wstring folder = InboxFolder();
     Pidl pidl;
     if (folder.empty() ||
@@ -10716,7 +10724,9 @@ void OpenInbox(bool move) {
     Pane* pane = ActivePane();
     pane->pendingSelect.clear();
     for (const InboxFile& file : files) {
-        pane->pendingSelect.push_back(file.name);
+        if (only.empty() || file.name == only) {
+            pane->pendingSelect.push_back(file.name);
+        }
     }
     pane->pendingSelectFolder = folder;
     pane->pendingSelectUntil = GetTickCount64() + 10000;
@@ -10729,10 +10739,12 @@ void OpenInbox(bool move) {
     if (!current || !ILIsEqual(current.Get(), pidl.Get())) {
         Navigate(pane, pidl.Get());
     }
-    g.inboxSeen = std::max(newest, g.inboxSeen);
-    g.inboxNew = 0;
-    SaveInboxSettings();
-    UpdateInboxButton();
+    if (only.empty()) {
+        g.inboxSeen = std::max(newest, g.inboxSeen);
+        g.inboxNew = 0;
+        SaveInboxSettings();
+        UpdateInboxButton();
+    }
     FocusView(pane);
 }
 
@@ -10805,29 +10817,39 @@ void ApplyPendingSelection(Pane* pane) {
     }
 }
 
-void ChooseInboxFolder() {
+// Lets the user pick a folder. Empty if cancelled.
+std::wstring PickFolder(HWND owner, PCWSTR title, std::wstring start) {
     ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr,
                                 CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(dialog.Put())))) {
-        return;
+        return L"";
     }
     FILEOPENDIALOGOPTIONS options = 0;
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dialog->SetTitle(L"Choose the folder Quick Share saves to");
-    ComPtr<IShellItem> start;
-    if (SUCCEEDED(SHCreateItemFromParsingName(InboxFolder().c_str(), nullptr,
-                                              IID_PPV_ARGS(start.Put())))) {
-        dialog->SetFolder(start.Get());
+    dialog->SetTitle(title);
+    while (!start.empty() &&
+           GetFileAttributesW(start.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        start = ParentPath(start);  // It may not be made yet
+    }
+    ComPtr<IShellItem> folder;
+    if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr,
+                                              IID_PPV_ARGS(folder.Put())))) {
+        dialog->SetFolder(folder.Get());
     }
     ComPtr<IShellItem> result;
-    PWSTR path = nullptr;
-    if (SUCCEEDED(dialog->Show(g.main)) &&
-        SUCCEEDED(dialog->GetResult(result.Put())) &&
-        SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-        g.inboxFolder = path;
-        CoTaskMemFree(path);
+    if (FAILED(dialog->Show(owner)) || FAILED(dialog->GetResult(result.Put()))) {
+        return L"";
+    }
+    return FileSystemPath(result.Get());
+}
+
+void ChooseInboxFolder() {
+    std::wstring folder = PickFolder(
+        g.main, L"Choose the folder Quick Share saves to", InboxFolder());
+    if (!folder.empty()) {
+        g.inboxFolder = folder;
         SaveInboxSettings();
         CheckInbox(true);
     }
@@ -10850,39 +10872,112 @@ enum : UINT {
     IDM_INBOX_DOWNLOADS,
     IDM_INBOX_MARK_SEEN,
     IDM_INBOX_HIDE,
+    IDM_INBOX_SORT,
+    IDM_INBOX_SORT_ALL,
+    IDM_INBOX_SORT_FOLDERS,
+    IDM_INBOX_FILE,  // One for each file shown
 };
 
-void ShowInboxMenu() {
-    std::wstring folder = InboxFolder();
-    HMENU menu = CreatePopupMenu();
-    std::wstring openText = g.inboxNew > 0
-                                ? L"Open and select the new files"
-                                : L"Open the Quick Share folder";
-    AppendMenuW(menu, MF_STRING, IDM_INBOX_OPEN, openText.c_str());
-    AppendMenuW(menu, MF_STRING | (g.inboxNew > 0 ? 0 : MF_GRAYED),
-                IDM_INBOX_MOVE, L"Move the new files to the other pane");
-    AppendMenuW(menu, MF_STRING | (g.inboxNew > 0 ? 0 : MF_GRAYED),
-                IDM_INBOX_MARK_SEEN, L"Mark as seen");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    std::wstring where = L"Folder: " + folder;
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, where.c_str());
-    AppendMenuW(menu, MF_STRING, IDM_INBOX_CHANGE, L"Change folder...");
-    if (!g.inboxFolder.empty()) {
-        AppendMenuW(menu, MF_STRING, IDM_INBOX_DOWNLOADS,
-                    L"Use the Downloads folder");
+void ShowInboxSort(bool all);
+bool ShowSortFolders(HWND owner);
+bool InboxIsOwnFolder();
+WCHAR InboxFileGlyph(const std::wstring& name);
+
+// "2 min ago"
+std::wstring TimeAgo(ULONGLONG then) {
+    ULONGLONG now = NowFileTime();
+    ULONGLONG minutes = now > then ? (now - then) / 600000000 : 0;
+    if (minutes < 1) {
+        return L"Just now";
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_INBOX_HIDE, L"Hide this button");
+    if (minutes < 60) {
+        return std::to_wstring(minutes) + L" min ago";
+    }
+    if (minutes < 24 * 60) {
+        return std::to_wstring(minutes / 60) + L" hr ago";
+    }
+    minutes /= 24 * 60;
+    return std::to_wstring(minutes) + (minutes == 1 ? L" day ago" : L" days ago");
+}
+
+void ShowInboxMenu() {
+    HideSuggestions();
+    std::wstring folder = InboxFolder();
+    std::vector<InboxFile> files = NewInboxFiles(folder, g.inboxSeen);
+    size_t total = NewInboxFiles(folder, 0).size();
+    g_compact = CompactMenu();
+    HMENU menu = CreateCompactPopup();
+    // The newest first
+    constexpr size_t kShown = 3;
+    std::vector<std::wstring> shown;
+    for (size_t i = files.size(); i-- > 0 && shown.size() < kShown;) {
+        const InboxFile& file = files[i];
+        AddCompactCommand(menu, IDM_INBOX_FILE + static_cast<UINT>(shown.size()),
+                          ShortName(file.name, 40), InboxFileGlyph(file.name),
+                          TimeAgo(file.created));
+        shown.push_back(file.name);
+    }
+    auto addNote = [&](const std::wstring& text) {
+        auto note = std::make_unique<CompactMenuItem>();
+        note->text = text;
+        note->disabled = true;
+        AddCompactItem(menu, 0, std::move(note));
+    };
+    if (files.empty()) {
+        addNote(L"No new files");
+    } else if (files.size() > shown.size()) {
+        addNote(L"and " + std::to_wstring(files.size() - shown.size()) + L" more");
+    }
+    AddCompactSeparator(menu);
+    auto count = [](size_t number) {
+        return std::to_wstring(number) + (number == 1 ? L" file" : L" files");
+    };
+    if (!files.empty()) {
+        AddCompactCommand(menu, IDM_INBOX_SORT, L"Sort into folders...",
+                          kGlyphSort, count(files.size()));
+    }
+    // Not for Downloads, which has much more in it.
+    if (total > files.size() && InboxIsOwnFolder()) {
+        AddCompactCommand(menu, IDM_INBOX_SORT_ALL,
+                          L"Sort everything in the folder...",
+                          files.empty() ? kGlyphSort : 0, count(total));
+    }
+    AddCompactCommand(menu, IDM_INBOX_OPEN,
+                      files.empty() ? L"Open the Quick Share folder"
+                                    : L"Open and select the new files",
+                      kGlyphFolderOpen);
+    if (!files.empty()) {
+        AddCompactCommand(menu, IDM_INBOX_MOVE,
+                          L"Move the new files to the other pane", kGlyphMove);
+        AddCompactCommand(menu, IDM_INBOX_MARK_SEEN, L"Mark as seen",
+                          kGlyphCheck);
+    }
+    AddCompactSeparator(menu);
+    AddCompactCommand(menu, IDM_INBOX_SORT_FOLDERS, L"Sorting folders...",
+                      kGlyphSettings);
+    AddCompactSeparator(menu);
+    addNote(L"From " + ShortName(folder, 50));
+    AddCompactCommand(menu, IDM_INBOX_CHANGE, L"Change folder...", 0);
+    if (!g.inboxFolder.empty()) {
+        AddCompactCommand(menu, IDM_INBOX_DOWNLOADS, L"Use the usual folder", 0);
+    }
+    AddCompactCommand(menu, IDM_INBOX_HIDE, L"Hide this button", 0);
 
     RECT rc;
     GetWindowRect(g.inboxButton, &rc);
-    TPMPARAMS params = {sizeof(params), rc};
-    UINT command = TrackPopupMenuEx(
-        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_TOPALIGN |
-                  TPM_VERTICAL,
-        rc.right, rc.bottom, g.main, &params);
-    DestroyMenu(menu);
+    UINT command = TrackCompactMenu(menu, {rc.left, rc.bottom + S(2)});
+    if (command >= IDM_INBOX_FILE && command - IDM_INBOX_FILE < shown.size()) {
+        OpenInbox(false, shown[command - IDM_INBOX_FILE]);
+        return;
+    }
     switch (command) {
+        case IDM_INBOX_SORT:
+        case IDM_INBOX_SORT_ALL:
+            ShowInboxSort(command == IDM_INBOX_SORT_ALL);
+            break;
+        case IDM_INBOX_SORT_FOLDERS:
+            ShowSortFolders(g.main);
+            break;
         case IDM_INBOX_OPEN:
             OpenInbox(false);
             break;
@@ -19757,82 +19852,106 @@ bool MakeFolders(const std::wstring& path, std::vector<std::wstring>& made) {
     return true;
 }
 
-void MovePhotos(Pane* pane, const PhotosDialog& dialog) {
+// A name for a file in this folder: empty if its own is free, or else with a
+// number. `taken` has the names already given out, for each folder.
+std::wstring FreeNameIn(
+    const std::wstring& folder,
+    const std::wstring& name,
+    std::map<std::wstring, std::set<std::wstring>>& taken) {
+    std::set<std::wstring>& names = taken[LowerText(folder)];
+    if (names.count(LowerText(name)) ||
+        GetFileAttributesW(JoinPath(folder, name).c_str()) !=
+            INVALID_FILE_ATTRIBUTES) {
+        return NumberedName(folder, name, false, names);
+    }
+    names.insert(LowerText(name));
+    return L"";
+}
+
+struct FileMove {
+    std::wstring path;
+    std::wstring folder;  // Where it goes
+    std::wstring name;    // And its name there; empty for the one it has
+};
+
+// Moves files into folders, and makes those that aren't there yet. Afterwards
+// `moves` has the ones that moved, with their new names. `quiet` leaves out
+// files that can't be moved, without a question or a message. Returns false if
+// it was called off.
+bool MoveFilesIntoFolders(std::vector<FileMove>& moves, bool quiet) {
     PreviewPause pause;  // It can't move a previewed file
-    std::vector<const PhotoFile*> moving;
     std::vector<std::wstring> paths;
-    for (const PhotoFile& file : dialog.files) {
-        if (file.include && PhotoCanMove(dialog, file)) {
-            moving.push_back(&file);
-            paths.push_back(file.path);
-        }
+    for (const FileMove& move : moves) {
+        paths.push_back(move.path);
     }
     std::set<std::wstring> inUse;
-    if (moving.empty() || !FreeForMove(paths, inUse)) {
-        return;
+    if (moves.empty() || (!quiet && !FreeForMove(paths, inUse))) {
+        moves.clear();
+        return false;
     }
+    std::erase_if(moves, [&](const FileMove& move) {
+        return inUse.count(move.path) != 0;
+    });
 
     // The folders are made first, not by the move: Windows' Undo would throw
     // away folders that were part of it, with the photos still inside.
     std::vector<std::wstring> made;
     std::map<std::wstring, ComPtr<IShellItem>> folders;
-    for (const PhotoFile* file : moving) {
-        std::wstring target = PhotoTarget(dialog, *file);
-        ComPtr<IShellItem>& folder = folders[LowerText(target)];
-        if (folder || inUse.count(file->path)) {
+    for (const FileMove& move : moves) {
+        ComPtr<IShellItem>& folder = folders[LowerText(move.folder)];
+        if (folder) {
             continue;
         }
-        if (!MakeFolders(target, made) ||
-            FAILED(SHCreateItemFromParsingName(target.c_str(), nullptr,
+        if (!MakeFolders(move.folder, made) ||
+            FAILED(SHCreateItemFromParsingName(move.folder.c_str(), nullptr,
                                                IID_PPV_ARGS(folder.Put())))) {
+            if (quiet) {
+                continue;  // The others can still go
+            }
             RemoveEmptyFolders(made);
             ShowMessage(L"Couldn't make the folders",
                         L"Windows didn't let DualPane make \"" +
-                            ShortName(target, 70) +
+                            ShortName(move.folder, 70) +
                             L"\". Nothing was moved.",
                         {{kGlyphClose, L"Close"}});
-            return;
+            moves.clear();
+            return false;
         }
     }
+    std::erase_if(moves, [&](const FileMove& move) {
+        return !folders[LowerText(move.folder)];
+    });
 
     ComPtr<IFileOperation> operation;
     if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
                                 IID_PPV_ARGS(operation.Put())))) {
         RemoveEmptyFolders(made);
-        return;
+        moves.clear();
+        return false;
     }
     operation->SetOwnerWindow(g.main);
-    operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR |
-                                 kFofxAddUndoRecord);
-    // Photos with a name that's taken get a number.
+    operation->SetOperationFlags(
+        FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | kFofxAddUndoRecord |
+        (quiet ? FOF_NOERRORUI | FOF_NOCONFIRMATION : 0));
+    // Files with a name that's taken get a number.
     std::map<std::wstring, std::set<std::wstring>> taken;
-    std::vector<std::wstring> before;
     int queued = 0;
-    for (const PhotoFile* file : moving) {
-        if (inUse.count(file->path)) {
-            continue;
+    for (FileMove& move : moves) {
+        std::wstring name = FileNameOf(move.path);
+        if (move.name.empty()) {
+            move.name = name;
         }
-        std::wstring target = PhotoTarget(dialog, *file);
-        std::wstring name = FileNameOf(file->path);
-        std::set<std::wstring>& names = taken[LowerText(target)];
-        std::wstring newName;
-        if (names.count(LowerText(name)) ||
-            GetFileAttributesW(JoinPath(target, name).c_str()) !=
-                INVALID_FILE_ATTRIBUTES) {
-            newName = NumberedName(target, name, false, names);
-        } else {
-            names.insert(LowerText(name));
+        std::wstring numbered = FreeNameIn(move.folder, move.name, taken);
+        if (!numbered.empty()) {
+            move.name = numbered;
         }
         ComPtr<IShellItem> item;
-        if (SUCCEEDED(SHCreateItemFromParsingName(file->path.c_str(), nullptr,
+        if (SUCCEEDED(SHCreateItemFromParsingName(move.path.c_str(), nullptr,
                                                   IID_PPV_ARGS(item.Put()))) &&
             SUCCEEDED(operation->MoveItem(
-                item.Get(), folders[LowerText(target)].Get(),
-                newName.empty() ? nullptr : newName.c_str(), nullptr))) {
+                item.Get(), folders[LowerText(move.folder)].Get(),
+                move.name == name ? nullptr : move.name.c_str(), nullptr))) {
             queued++;
-            if (before.size() < 20) {
-                before.push_back(file->path);
-            }
         }
     }
     if (queued > 0) {
@@ -19840,16 +19959,37 @@ void MovePhotos(Pane* pane, const PhotosDialog& dialog) {
     }
     // If it was stopped halfway, folders can be empty.
     RemoveEmptyFolders(made);
-    // Only photos that moved can show that Undo put them back.
-    std::erase_if(before, [](const std::wstring& path) {
-        return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    std::erase_if(moves, [](const FileMove& move) {
+        return GetFileAttributesW(move.path.c_str()) !=
+                   INVALID_FILE_ATTRIBUTES ||
+               GetFileAttributesW(JoinPath(move.folder, move.name).c_str()) ==
+                   INVALID_FILE_ATTRIBUTES;
     });
+    // Only files that moved can show that Undo put them back.
+    std::vector<std::wstring> before;
+    for (size_t i = 0; i < moves.size() && i < 20; i++) {
+        before.push_back(moves[i].path);
+    }
     g_sortedPhotos = {std::move(made), std::move(before), GetTickCount64()};
-    std::erase_if(paths, [&](const std::wstring& path) {
-        return inUse.count(path) != 0;
-    });
-    OfferWhatsUsing(paths, nullptr);
-    FocusView(pane);
+    if (!quiet) {
+        std::erase_if(paths, [&](const std::wstring& path) {
+            return inUse.count(path) != 0;
+        });
+        OfferWhatsUsing(paths, nullptr);
+    }
+    return true;
+}
+
+void MovePhotos(Pane* pane, const PhotosDialog& dialog) {
+    std::vector<FileMove> moves;
+    for (const PhotoFile& file : dialog.files) {
+        if (file.include && PhotoCanMove(dialog, file)) {
+            moves.push_back({file.path, PhotoTarget(dialog, file), L""});
+        }
+    }
+    if (MoveFilesIntoFolders(moves, false)) {
+        FocusView(pane);
+    }
 }
 
 // Sorts these files, or with none, the photos in the folder.
@@ -19989,6 +20129,1335 @@ bool HandlePhotosCommand(UINT command,
     SortPhotos(pane, files,
                folder.empty() && !files.empty() ? FolderOf(files[0]) : folder);
     return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Sorting Quick Share files into folders (which file goes where is in
+// inbox_sort.h)
+//
+// Photos, videos, music and documents from a phone each go to their own
+// folder. Shows what will go where first; or, if turned on, new files are
+// sorted by themselves while DualPane is open.
+
+constexpr WCHAR kInboxSortClass[] = L"DualPaneInboxSort";
+constexpr WCHAR kSortFoldersClass[] = L"DualPaneSortFolders";
+constexpr WCHAR kSortNoteClass[] = L"DualPaneSortNote";
+
+using inboxsort::Group;
+constexpr int kGroupCount = static_cast<int>(Group::Count);
+
+struct GroupInfo {
+    PCWSTR name;
+    PCWSTR key;  // In the settings file
+    PCWSTR one;
+    PCWSTR many;
+    WCHAR glyph;
+};
+
+const GroupInfo kGroups[kGroupCount] = {
+    {L"Photos", L"SortPhotosTo", L"photo", L"photos", kGlyphPicture},
+    {L"Videos", L"SortVideosTo", L"video", L"videos", kGlyphVideo},
+    {L"Music", L"SortMusicTo", L"sound file", L"sound files", kGlyphSound},
+    {L"Documents", L"SortDocumentsTo", L"document", L"documents",
+     kGlyphDocument},
+    {L"Everything else", L"SortOthersTo", L"other file", L"other files",
+     kGlyphFolder},
+};
+
+WCHAR InboxFileGlyph(const std::wstring& name) {
+    return kGroups[static_cast<int>(inboxsort::GroupOf(
+                       LowerText(PathFindExtensionW(name.c_str()))))]
+        .glyph;
+}
+
+struct InboxSortSettings {
+    // Empty for the usual folder, kLeaveFiles to leave those files alone.
+    std::wstring folders[kGroupCount];
+    bool months = true;
+    bool automatic = false;
+    ULONGLONG since = 0;  // Only files that arrived later sort by themselves
+};
+constexpr WCHAR kLeaveFiles[] = L"-";
+
+struct InboxSortState {
+    InboxSortSettings settings;
+    ULONGLONG checkedAt = 0;
+    std::map<std::wstring, ULONGLONG> sizes;  // At the last look
+    std::set<std::wstring> stuck;  // Couldn't be moved; not tried again
+    bool busy = false;
+} g_inboxSort;
+
+void LoadInboxSort() {
+    InboxSortSettings& settings = g_inboxSort.settings;
+    for (int i = 0; i < kGroupCount; i++) {
+        settings.folders[i] = ReadIniString(kGroups[i].key);
+    }
+    settings.months = ReadIniInt(L"SortPhotosByMonth", 1) != 0;
+    settings.automatic = ReadIniInt(L"SortQuickShareAlways", 0) != 0;
+    settings.since =
+        _wcstoui64(ReadIniString(L"SortQuickShareSince").c_str(), nullptr, 10);
+    if (settings.since == 0) {
+        settings.since = NowFileTime();
+    }
+}
+
+void SaveInboxSort() {
+    if (g.iniPath.empty() || !EnsureUnicodeIni(g.iniPath)) {
+        return;
+    }
+    const InboxSortSettings& settings = g_inboxSort.settings;
+    for (int i = 0; i < kGroupCount; i++) {
+        WriteIniString(kGroups[i].key, settings.folders[i]);
+    }
+    WriteIniInt(L"SortPhotosByMonth", settings.months);
+    WriteIniInt(L"SortQuickShareAlways", settings.automatic);
+    WriteIniString(L"SortQuickShareSince", std::to_wstring(settings.since));
+}
+
+// Where these files go if nothing else was chosen. Empty: they stay.
+std::wstring UsualSortFolder(Group group) {
+    const KNOWNFOLDERID* id = nullptr;
+    switch (group) {
+        case Group::Photos: id = &FOLDERID_Pictures; break;
+        case Group::Videos: id = &FOLDERID_Videos; break;
+        case Group::Music: id = &FOLDERID_Music; break;
+        case Group::Documents: id = &FOLDERID_Documents; break;
+        default: return L"";
+    }
+    std::wstring folder = KnownFolderPath(*id);
+    return folder.empty() ? folder : JoinPath(folder, L"From phone");
+}
+
+std::wstring SortFolder(const InboxSortSettings& settings, Group group) {
+    const std::wstring& chosen = settings.folders[static_cast<int>(group)];
+    if (chosen.empty()) {
+        return UsualSortFolder(group);
+    }
+    return chosen == kLeaveFiles ? L"" : chosen;
+}
+
+// "Pictures\From phone" rather than the whole path. OneDrive stays in it, so
+// it's clear when files would be uploaded.
+std::wstring ShortPlace(const std::wstring& path) {
+    static const std::vector<std::wstring> known = [] {
+        std::vector<std::wstring> folders;
+        for (PCWSTR name :
+             {L"OneDrive", L"OneDriveConsumer", L"OneDriveCommercial"}) {
+            WCHAR folder[MAX_PATH] = L"";
+            if (GetEnvironmentVariableW(name, folder, ARRAYSIZE(folder))) {
+                folders.push_back(folder);
+            }
+        }
+        for (const KNOWNFOLDERID* id :
+             {&FOLDERID_Pictures, &FOLDERID_Videos, &FOLDERID_Music,
+              &FOLDERID_Documents, &FOLDERID_Downloads}) {
+            folders.push_back(KnownFolderPath(*id));
+        }
+        std::erase(folders, L"");
+        return folders;
+    }();
+    for (const std::wstring& folder : known) {
+        if (path.size() >= folder.size() &&
+            _wcsnicmp(path.c_str(), folder.c_str(), folder.size()) == 0 &&
+            (path.size() == folder.size() || path[folder.size()] == L'\\')) {
+            return FileNameOf(folder) + path.substr(folder.size());
+        }
+    }
+    return path;
+}
+
+bool SamePath(const std::wstring& a, const std::wstring& b) {
+    return _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
+// Downloads also gets what browsers save, so files there never sort by
+// themselves.
+bool InboxIsOwnFolder() {
+    return !SamePath(InboxFolder(), KnownFolderPath(FOLDERID_Downloads));
+}
+
+// Whether a program is still saving to this file.
+bool IsBeingWritten(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_OPEN_NO_RECALL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_SHARING_VIOLATION;
+    }
+    CloseHandle(file);
+    return false;
+}
+
+struct InboxSortFile {
+    PhotoFile file;  // Its path, whether it's checked and, for photos, the date
+    Group group = Group::Other;
+    ULONGLONG size = 0;
+    bool arriving = false;
+    std::wstring newName;  // If its name is taken there
+};
+
+InboxSortFile MakeInboxSortFile(const std::wstring& path) {
+    InboxSortFile entry;
+    std::wstring extension = LowerText(PathFindExtensionW(path.c_str()));
+    entry.file.path = path;
+    entry.file.kind = photodates::KindOf(extension);
+    entry.group = inboxsort::GroupOf(extension);
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        entry.size = (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) |
+                     data.nFileSizeLow;
+    }
+    entry.arriving = IsBeingWritten(path);
+    return entry;
+}
+
+// Empty if it stays.
+std::wstring InboxSortTarget(const InboxSortSettings& settings,
+                             const InboxSortFile& entry) {
+    std::wstring folder = SortFolder(settings, entry.group);
+    if (!folder.empty() && entry.group == Group::Photos && settings.months &&
+        entry.file.date.month) {
+        folder = JoinPath(
+            folder, photodates::FolderFor(entry.file.date,
+                                          photodates::Layout::YearMonth,
+                                          PhotoMonthName(entry.file.date.month)));
+    }
+    if (entry.arriving || SamePath(folder, FolderOf(entry.file.path))) {
+        return L"";
+    }
+    return folder;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The note that says what was sorted, at the bottom right of the window
+
+struct SortNote {
+    HWND window = nullptr;
+    HWND undo = nullptr;
+    std::wstring heading;
+    std::wstring text;
+    std::vector<FileMove> moved;
+    std::vector<std::wstring> folders;  // Made for them
+    ULONGLONG until = 0;
+} g_sortNote;
+
+void PlaceSortNote() {
+    SortNote& note = g_sortNote;
+    if (!note.window || !IsWindowVisible(note.window)) {
+        return;
+    }
+    RECT client;
+    GetClientRect(g.main, &client);
+    POINT corner = {client.right, client.bottom};
+    ClientToScreen(g.main, &corner);
+    int width = S(360);
+    int height = S(72);
+    int bottom = corner.y - S(40);
+    if (g_convertPanel && IsWindowVisible(g_convertPanel)) {
+        bottom -= S(112) + S(8);
+    }
+    SetWindowPos(note.window, nullptr, corner.x - width - S(16),
+                 bottom - height, width, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    int button = LabelButtonWidth(note.undo);
+    SetWindowPos(note.undo, nullptr, width - S(14) - button,
+                 (height - S(32)) / 2, button, S(32),
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void HideSortNote() {
+    SortNote& note = g_sortNote;
+    if (note.window) {
+        KillTimer(note.window, 1);
+        ShowWindow(note.window, SW_HIDE);
+    }
+    note.moved.clear();
+    note.folders.clear();
+}
+
+void ShowSortNote(const std::wstring& heading, const std::wstring& text) {
+    SortNote& note = g_sortNote;
+    if (!note.window) {
+        note.window = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kSortNoteClass, L"",
+            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN, 0, 0, 0, 0, g.main, nullptr,
+            g.instance, nullptr);
+        if (!note.window) {
+            return;
+        }
+        StyleDialogWindow(note.window, true);
+        note.undo = CreateButton(note.window, 1, kGlyphUndo, L"Undo",
+                                 L"Put them back where they were");
+    }
+    note.heading = heading;
+    note.text = text;
+    ShowWindow(note.undo, note.moved.empty() ? SW_HIDE : SW_SHOWNA);
+    note.until = GetTickCount64() + (note.moved.empty() ? 5000 : 15000);
+    if (IsWindowVisible(g.main) && !IsIconic(g.main)) {
+        ShowWindow(note.window, SW_SHOWNOACTIVATE);
+    }
+    SetTimer(note.window, 1, 500, nullptr);
+    PlaceSortNote();
+    InvalidateRect(note.window, nullptr, FALSE);
+}
+
+// "3 photos, 2 videos"
+std::wstring CountGroups(const std::vector<FileMove>& moved) {
+    int counts[kGroupCount] = {};
+    for (const FileMove& move : moved) {
+        counts[static_cast<int>(inboxsort::GroupOf(
+            LowerText(PathFindExtensionW(move.path.c_str()))))]++;
+    }
+    std::wstring text;
+    for (int i = 0; i < kGroupCount; i++) {
+        if (counts[i]) {
+            text += (text.empty() ? L"" : L", ") +
+                    CountLarge(counts[i], kGroups[i].one, kGroups[i].many);
+        }
+    }
+    return text;
+}
+
+// `more`: they join the ones the note already shows.
+void SayWhatWasSorted(std::vector<FileMove> moved, bool more) {
+    SortNote& note = g_sortNote;
+    if (!more) {
+        note.moved.clear();
+        note.folders.clear();
+    }
+    note.moved.insert(note.moved.end(), moved.begin(), moved.end());
+    note.folders.insert(note.folders.end(), g_sortedPhotos.folders.begin(),
+                        g_sortedPhotos.folders.end());
+    ShowSortNote(CountLarge(note.moved.size(), L"file", L"files") + L" sorted",
+                 CountGroups(note.moved));
+}
+
+void UndoInboxSort() {
+    if (g_inboxSort.busy || !IsWindowEnabled(g.main)) {
+        return;
+    }
+    g_inboxSort.busy = true;
+    std::vector<FileMove> back;
+    for (const FileMove& move : g_sortNote.moved) {
+        std::wstring now = JoinPath(move.folder, move.name);
+        if (GetFileAttributesW(now.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            back.push_back({now, FolderOf(move.path), FileNameOf(move.path)});
+        }
+    }
+    size_t all = g_sortNote.moved.size();
+    std::vector<std::wstring> folders = std::move(g_sortNote.folders);
+    HideSortNote();
+    // They'd only be sorted again.
+    g_inboxSort.settings.since = NowFileTime();
+    SaveInboxSort();
+    MoveFilesIntoFolders(back, false);
+    RemoveEmptyFolders(folders);
+    g_inboxSort.busy = false;
+    CheckInbox(true);
+    ShowSortNote(back.size() == all
+                     ? CountLarge(all, L"file is", L"files are") + L" back"
+                     : std::to_wstring(back.size()) + L" of " +
+                           CountLarge(all, L"file", L"files") + L" back",
+                 back.size() == all
+                     ? L"In the Quick Share folder"
+                     : L"The others were moved, renamed or in use");
+}
+
+LRESULT CALLBACK SortNoteProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                              LPARAM lParam) {
+    SortNote& note = g_sortNote;
+    switch (uMsg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            RECT glyph = {S(8), 0, S(44), rc.bottom};
+            DrawGlyph(dc, note.moved.empty() ? kGlyphUndo : kGlyphCheck,
+                      g.iconFont, glyph, g.colors.accent);
+            int right = rc.right - S(14);
+            if (!note.moved.empty()) {
+                right -= LabelButtonWidth(note.undo) + S(8);
+            }
+            HGDIOBJ old = SelectObject(dc, g.textFont);
+            UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                        DT_END_ELLIPSIS | DT_NOPREFIX;
+            int middle = rc.bottom / 2;
+            RECT top = {S(50), middle - S(23), right, middle};
+            RECT bottom = {S(50), middle, right, middle + S(23)};
+            SetTextColor(dc, g.colors.text);
+            DrawTextW(dc, note.heading.c_str(), -1, &top, line);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, note.text.c_str(), -1, &bottom, line);
+            SelectObject(dc, old);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_TIMER: {
+            // It stays while the mouse is on it.
+            RECT rc;
+            POINT pt;
+            GetWindowRect(hWnd, &rc);
+            GetCursorPos(&pt);
+            ULONGLONG now = GetTickCount64();
+            if (IsWindowVisible(hWnd) && PtInRect(&rc, pt)) {
+                note.until = std::max(note.until, now + 2000);
+            } else if (now > note.until) {
+                HideSortNote();
+            }
+            // Ctrl+Z in the folder may have put them back already.
+            if (std::any_of(note.moved.begin(), note.moved.end(),
+                            [](const FileMove& move) {
+                                return GetFileAttributesW(move.path.c_str()) !=
+                                       INVALID_FILE_ATTRIBUTES;
+                            }) &&
+                std::none_of(note.moved.begin(), note.moved.end(),
+                             [](const FileMove& move) {
+                                 return GetFileAttributesW(
+                                            JoinPath(move.folder, move.name)
+                                                .c_str()) !=
+                                        INVALID_FILE_ATTRIBUTES;
+                             })) {
+                HideSortNote();
+            }
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == 1 && HIWORD(wParam) == BN_CLICKED) {
+                UndoInboxSort();
+                return 0;
+            }
+            break;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Choosing the folders
+
+// Runs a dialog until `done`. `owner` can't be used meanwhile. Returns false
+// if DualPane is closing.
+bool RunSortDialog(HWND window, HWND owner, HWND focus, const bool& done) {
+    EnableWindow(owner, FALSE);
+    ShowWindow(window, SW_SHOW);
+    SetFocus(focus);
+    MSG msg = {};
+    bool quit = false;
+    while (!done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            SendMessageW(window, WM_CLOSE, 0, 0);
+            continue;
+        }
+        WCHAR name[16] = L"";
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
+            GetParent(msg.hwnd) == window &&
+            GetClassNameW(msg.hwnd, name, ARRAYSIZE(name)) &&
+            _wcsicmp(name, L"Button") == 0) {
+            SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            continue;
+        }
+        if (IsDialogMessageW(window, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(owner, TRUE);
+    DestroyWindow(window);
+    SetActiveWindow(owner);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+    }
+    return !quit;
+}
+
+// Asks where files like these go. False if nothing changed.
+bool ChooseSortFolder(InboxSortSettings& settings, Group group, HWND owner,
+                      const RECT& anchor) {
+    std::wstring& chosen = settings.folders[static_cast<int>(group)];
+    std::wstring usual = UsualSortFolder(group);
+    std::wstring now = SortFolder(settings, group);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, L"Choose a folder...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (!usual.empty()) {
+        AppendMenuItem(menu, 2, ShortPlace(usual).c_str(), SamePath(now, usual),
+                       true);
+    }
+    AppendMenuItem(menu, 3, L"Leave them where they are", now.empty(), true);
+    TPMPARAMS params = {sizeof(params), anchor};
+    int command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        anchor.left, anchor.bottom, owner, &params);
+    DestroyMenu(menu);
+    std::wstring folder;
+    switch (command) {
+        case 1:
+            folder = PickFolder(owner,
+                                (L"Choose where " +
+                                 std::wstring(kGroups[static_cast<int>(group)].many) +
+                                 L" go")
+                                    .c_str(),
+                                now.empty() ? InboxFolder() : now);
+            if (folder.empty()) {
+                return false;
+            }
+            chosen = SamePath(folder, usual) ? L"" : folder;
+            return true;
+        case 2:
+            chosen.clear();
+            return true;
+        case 3:
+            chosen = usual.empty() ? L"" : kLeaveFiles;
+            return true;
+    }
+    return false;
+}
+
+enum : int {
+    ID_SORT_CHANGE = 4501,  // One for each group
+    ID_SORT_MONTHS = 4511,
+    ID_SORT_ALWAYS,
+    ID_SORT_SAVE,
+    ID_SORT_CANCEL,
+    ID_SORT_MOVE,
+    ID_SORT_FOLDERS,
+};
+
+struct SortFoldersDialog {
+    HWND window = nullptr;
+    HWND change[kGroupCount] = {};
+    HWND months = nullptr;
+    HWND always = nullptr;
+    HWND save = nullptr;
+    HWND cancel = nullptr;
+    int rowsTop = 0;
+    RECT noteRect = {};
+    std::wstring note;
+    InboxSortSettings settings;
+    bool apply = false;
+    bool done = false;
+};
+
+void UpdateSortFolders(SortFoldersDialog& dialog) {
+    auto check = [](HWND button, bool on) {
+        SetPropW(button, L"glyph",
+                 reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(
+                     on ? kGlyphCheckboxChecked : kGlyphCheckbox)));
+        InvalidateRect(button, nullptr, FALSE);
+    };
+    bool own = InboxIsOwnFolder();
+    check(dialog.months, dialog.settings.months);
+    check(dialog.always, dialog.settings.automatic && own);
+    EnableWindow(dialog.always, own);
+    dialog.note =
+        !own ? L"Quick Share saves to Downloads, together with what browsers "
+               L"save there. To sort files by themselves, give Quick Share a "
+               L"folder of its own."
+        : dialog.settings.automatic
+            ? L"Files that arrive from now on are sorted while DualPane is "
+              L"open. A note says what moved, with an Undo button."
+            : L"";
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+LRESULT CALLBACK SortFoldersProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                 LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog = reinterpret_cast<SortFoldersDialog*>(
+        GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            HGDIOBJ old = SelectObject(dc, g.textFont);
+            for (int i = 0; i < kGroupCount; i++) {
+                int top = dialog->rowsTop + i * S(44);
+                RECT glyph = {S(20), top, S(48), top + S(34)};
+                DrawGlyph(dc, kGroups[i].glyph, g.iconFont, glyph,
+                          g.colors.text);
+                RECT name = {S(56), top, S(180), top + S(34)};
+                DrawTextW(dc, kGroups[i].name, -1, &name,
+                          DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                RECT button;
+                GetWindowRect(dialog->change[i], &button);
+                MapWindowPoints(nullptr, hWnd,
+                                reinterpret_cast<POINT*>(&button), 2);
+                RECT box = {S(184), top, button.left - S(8), top + S(34)};
+                FillRect(dc, &box, g.editBrush);
+                HBRUSH border = CreateSolidBrush(g.colors.border);
+                FrameRect(dc, &box, border);
+                DeleteObject(border);
+                InflateRect(&box, -S(10), 0);
+                std::wstring folder =
+                    SortFolder(dialog->settings, static_cast<Group>(i));
+                SetTextColor(dc, folder.empty() ? g.colors.subtle
+                                                : g.colors.text);
+                DrawTextW(dc,
+                          folder.empty() ? L"Leave where they are"
+                                         : ShortPlace(folder).c_str(),
+                          -1, &box,
+                          DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                              DT_PATH_ELLIPSIS | DT_NOPREFIX);
+                SetTextColor(dc, g.colors.text);
+            }
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, dialog->note.c_str(), -1, &dialog->noteRect,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, old);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_COMMAND: {
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            int id = LOWORD(wParam);
+            if (id >= ID_SORT_CHANGE && id < ID_SORT_CHANGE + kGroupCount) {
+                int i = id - ID_SORT_CHANGE;
+                RECT anchor;
+                GetWindowRect(dialog->change[i], &anchor);
+                ChooseSortFolder(dialog->settings, static_cast<Group>(i), hWnd,
+                                 anchor);
+            } else if (id == ID_SORT_MONTHS) {
+                dialog->settings.months = !dialog->settings.months;
+            } else if (id == ID_SORT_ALWAYS) {
+                dialog->settings.automatic = !dialog->settings.automatic;
+            } else if (id == ID_SORT_SAVE) {
+                dialog->apply = dialog->done = true;
+            } else if (id == ID_SORT_CANCEL) {
+                dialog->done = true;
+            }
+            UpdateSortFolders(*dialog);
+            return 0;
+        }
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// The window's size and place for this much inside it, over its owner.
+HWND CreateSortWindow(PCWSTR windowClass, PCWSTR title, HWND owner, int width,
+                      int height, void* dialog) {
+    RECT over;
+    GetWindowRect(owner, &over);
+    RECT frame = {0, 0, width, height};
+    AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                             WS_EX_DLGMODALFRAME, g.dpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+    int x = over.left + (over.right - over.left - frameWidth) / 2;
+    int y = std::max(static_cast<int>(over.top),
+                     static_cast<int>(over.top + (over.bottom - over.top -
+                                                  frameHeight) / 3));
+    HWND window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, windowClass, title,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, y, frameWidth,
+        frameHeight, owner, nullptr, g.instance, dialog);
+    if (window) {
+        StyleDialogWindow(window, false);
+    }
+    return window;
+}
+
+void MakeTabStop(HWND button) {
+    SetWindowLongPtrW(button, GWL_STYLE,
+                      GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+}
+
+// Returns whether anything was saved.
+bool ShowSortFolders(HWND owner) {
+    SortFoldersDialog dialog;
+    dialog.settings = g_inboxSort.settings;
+    dialog.settings.automatic &= InboxIsOwnFolder();
+    int margin = S(24);
+    int width = S(620);
+    dialog.rowsTop = margin;
+    int y = margin + kGroupCount * S(44) + S(10);
+    int monthsTop = y;
+    y += S(38);
+    int alwaysTop = y;
+    y += S(40);
+    dialog.noteRect = {margin, y, width - margin, y + S(44)};
+    y += S(54);
+    int buttonsTop = y;
+    y += S(34) + margin;
+    dialog.window = CreateSortWindow(kSortFoldersClass, L"Sorting folders",
+                                     owner, width, y, &dialog);
+    if (!dialog.window) {
+        return false;
+    }
+    auto button = [&](int id, WCHAR glyph, PCWSTR text, int x, int top) {
+        HWND window = CreateButton(dialog.window, id, glyph, text, nullptr);
+        SetWindowPos(window, HWND_BOTTOM, x, top,
+                     std::max(LabelButtonWidth(window), S(90)), S(34),
+                     SWP_NOACTIVATE);
+        MakeTabStop(window);
+        return window;
+    };
+    for (int i = 0; i < kGroupCount; i++) {
+        dialog.change[i] = button(ID_SORT_CHANGE + i, kGlyphFolder, L"Change",
+                                  0, dialog.rowsTop + i * S(44));
+        RECT rc;
+        GetWindowRect(dialog.change[i], &rc);
+        SetWindowPos(dialog.change[i], nullptr,
+                     width - margin - (rc.right - rc.left),
+                     dialog.rowsTop + i * S(44), 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    dialog.months = button(ID_SORT_MONTHS, kGlyphCheckbox,
+                           L"Put photos in a folder for each month", margin,
+                           monthsTop);
+    dialog.always = button(ID_SORT_ALWAYS, kGlyphCheckbox,
+                           L"Sort new files by themselves while DualPane is open",
+                           margin, alwaysTop);
+    dialog.save = button(ID_SORT_SAVE, kGlyphCheck, L"Save", 0, buttonsTop);
+    SetPropW(dialog.save, L"primary", reinterpret_cast<HANDLE>(1));
+    dialog.cancel = button(ID_SORT_CANCEL, kGlyphClose, L"Cancel", 0, buttonsTop);
+    int right = width - margin;
+    for (HWND window : {dialog.cancel, dialog.save}) {
+        RECT rc;
+        GetWindowRect(window, &rc);
+        right -= rc.right - rc.left;
+        SetWindowPos(window, nullptr, right, buttonsTop, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        right -= S(8);
+    }
+    UpdateSortFolders(dialog);
+    if (!RunSortDialog(dialog.window, owner, dialog.save, dialog.done) ||
+        !dialog.apply) {
+        return false;
+    }
+    if (dialog.settings.automatic && !g_inboxSort.settings.automatic) {
+        dialog.settings.since = NowFileTime();
+    }
+    g_inboxSort.settings = dialog.settings;
+    g_inboxSort.stuck.clear();
+    SaveInboxSort();
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// What will go where
+
+struct InboxSortDialog {
+    HWND window = nullptr;
+    HWND list = nullptr;
+    HWND folders = nullptr;
+    HWND move = nullptr;
+    HWND cancel = nullptr;
+    RECT headingRect = {};
+    RECT hintRect = {};
+    RECT summaryRect = {};
+    HFONT headingFont = nullptr;
+    HFONT groupFont = nullptr;
+    std::wstring heading;
+    std::wstring hint;
+    std::vector<InboxSortFile> files;  // In the order of the groups
+    // Rows of the list: files, or -1 - group for its heading.
+    std::vector<int> rows;
+    size_t moving = 0;
+    bool apply = false;
+    bool done = false;
+    WCHAR text[1024] = {};
+};
+
+bool InboxFileMoves(const InboxSortFile& entry) {
+    return entry.file.include &&
+           !InboxSortTarget(g_inboxSort.settings, entry).empty();
+}
+
+// The folder all the group's files go to, or the one above if they differ.
+std::wstring GroupTarget(const InboxSortDialog& dialog, Group group) {
+    std::wstring target;
+    for (const InboxSortFile& entry : dialog.files) {
+        if (entry.group != group || !InboxFileMoves(entry)) {
+            continue;
+        }
+        std::wstring folder = InboxSortTarget(g_inboxSort.settings, entry);
+        if (!target.empty() && !SamePath(folder, target)) {
+            return SortFolder(g_inboxSort.settings, group);
+        }
+        target = folder;
+    }
+    return target.empty() ? SortFolder(g_inboxSort.settings, group) : target;
+}
+
+void UpdateInboxSort(InboxSortDialog& dialog) {
+    std::map<std::wstring, std::set<std::wstring>> taken;
+    dialog.moving = 0;
+    for (InboxSortFile& entry : dialog.files) {
+        entry.newName.clear();
+        if (InboxFileMoves(entry)) {
+            dialog.moving++;
+            entry.newName = FreeNameIn(
+                InboxSortTarget(g_inboxSort.settings, entry),
+                FileNameOf(entry.file.path), taken);
+        }
+    }
+    dialog.heading = dialog.moving == 0 ? L"Nothing is chosen to move"
+                                        : L"Move " + CountLarge(dialog.moving,
+                                                                L"file", L"files") +
+                                              L" into folders";
+    dialog.hint = L"From " + ShortPlace(InboxFolder());
+    EnableWindow(dialog.move, dialog.moving > 0);
+    InvalidateRect(dialog.move, nullptr, FALSE);
+    InvalidateRect(dialog.list, nullptr, FALSE);
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+InboxSortFile* InboxSortRow(InboxSortDialog& dialog, int row) {
+    return row >= 0 && row < static_cast<int>(dialog.rows.size()) &&
+                   dialog.rows[row] >= 0
+               ? &dialog.files[dialog.rows[row]]
+               : nullptr;
+}
+
+void ToggleInboxSortRow(InboxSortDialog& dialog, int row) {
+    InboxSortFile* entry = InboxSortRow(dialog, row);
+    if (!entry || InboxSortTarget(g_inboxSort.settings, *entry).empty()) {
+        return;
+    }
+    // Several selected: all like this one.
+    bool include = !entry->file.include;
+    entry->file.include = include;
+    if (ListView_GetItemState(dialog.list, row, LVIS_SELECTED)) {
+        for (int i = -1; (i = ListView_GetNextItem(dialog.list, i,
+                                                   LVNI_SELECTED)) >= 0;) {
+            if (InboxSortFile* other = InboxSortRow(dialog, i)) {
+                other->file.include = include;
+            }
+        }
+    }
+    UpdateInboxSort(dialog);
+}
+
+std::wstring InboxSortNote(const InboxSortDialog& dialog,
+                           const InboxSortFile& entry) {
+    if (entry.arriving) {
+        return L"Still arriving";
+    }
+    if (!InboxFileMoves(entry)) {
+        return L"Stays here";
+    }
+    if (!entry.newName.empty()) {
+        return L"Becomes " + entry.newName;
+    }
+    std::wstring target = InboxSortTarget(g_inboxSort.settings, entry);
+    std::wstring group = GroupTarget(dialog, entry.group);
+    return target.size() > group.size() ? target.substr(group.size() + 1) : L"";
+}
+
+// Only the heading's row: its picture, name and, at the right, its folder.
+void DrawInboxSortGroup(const InboxSortDialog& dialog, HDC dc, int row,
+                        Group group) {
+    RECT rc = {};
+    ListView_GetItemRect(dialog.list, row, &rc, LVIR_BOUNDS);
+    RECT client;
+    GetClientRect(dialog.list, &client);
+    rc.right = client.right;
+    FillRect(dc, &rc, g.editBrush);
+    RECT line = {rc.left + S(8), rc.bottom - 1, rc.right - S(8), rc.bottom};
+    HBRUSH border = CreateSolidBrush(g.colors.border);
+    FillRect(dc, &line, border);
+    DeleteObject(border);
+    const GroupInfo& info = kGroups[static_cast<int>(group)];
+    RECT glyph = {rc.left, rc.top, rc.left + S(40), rc.bottom};
+    DrawGlyph(dc, info.glyph, g.iconFont, glyph, g.colors.text);
+    size_t count = std::count_if(
+        dialog.files.begin(), dialog.files.end(),
+        [&](const InboxSortFile& entry) { return entry.group == group; });
+    std::wstring name =
+        std::wstring(info.name) + L" (" + std::to_wstring(count) + L")";
+    UINT format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    HGDIOBJ old = SelectObject(dc, dialog.groupFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g.colors.text);
+    RECT text = {rc.left + S(44), rc.top, rc.right, rc.bottom};
+    DrawTextW(dc, name.c_str(), -1, &text, DT_LEFT | format);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, name.c_str(), static_cast<int>(name.size()), &size);
+    SelectObject(dc, g.textFont);
+    std::wstring target = GroupTarget(dialog, group);
+    RECT place = {text.left + size.cx + S(24), rc.top, rc.right - S(10),
+                  rc.bottom};
+    SetTextColor(dc, g.colors.accent);
+    DrawTextW(dc,
+              target.empty() ? L"Stay where they are"
+                             : ShortPlace(target).c_str(),
+              -1, &place, DT_RIGHT | DT_PATH_ELLIPSIS | format);
+    SelectObject(dc, old);
+}
+
+LRESULT CALLBACK InboxSortProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                               LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog = reinterpret_cast<InboxSortDialog*>(
+        GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    // Asks for the folder of the group on this row.
+    auto changeGroup = [&](int row) {
+        if (row < 0 || row >= static_cast<int>(dialog->rows.size()) ||
+            dialog->rows[row] >= 0) {
+            return;
+        }
+        RECT rc = {};
+        ListView_GetItemRect(dialog->list, row, &rc, LVIR_BOUNDS);
+        MapWindowPoints(dialog->list, nullptr, reinterpret_cast<POINT*>(&rc), 2);
+        POINT pt;
+        GetCursorPos(&pt);
+        if (PtInRect(&rc, pt)) {
+            rc.left = pt.x;
+        }
+        if (ChooseSortFolder(g_inboxSort.settings,
+                             static_cast<Group>(-1 - dialog->rows[row]), hWnd,
+                             rc)) {
+            SaveInboxSort();
+            UpdateInboxSort(*dialog);
+        }
+    };
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                        DT_END_ELLIPSIS | DT_NOPREFIX;
+            HGDIOBJ old = SelectObject(dc, dialog->headingFont);
+            SetTextColor(dc, g.colors.text);
+            DrawTextW(dc, dialog->heading.c_str(), -1, &dialog->headingRect,
+                      line);
+            SelectObject(dc, g.textFont);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, dialog->hint.c_str(), -1, &dialog->hintRect,
+                      line | DT_PATH_ELLIPSIS);
+            DrawTextW(dc,
+                      L"Uncheck what should stay. Click a group's folder to "
+                      L"change it.",
+                      -1, &dialog->summaryRect, line);
+            SelectObject(dc, old);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_NOTIFY: {
+            auto* header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->hwndFrom != dialog->list) {
+                break;
+            }
+            if (header->code == LVN_GETDISPINFOW) {
+                auto* info = reinterpret_cast<NMLVDISPINFOW*>(lParam);
+                int row = info->item.iItem;
+                if (!(info->item.mask & LVIF_TEXT) || row < 0 ||
+                    row >= static_cast<int>(dialog->rows.size())) {
+                    return 0;
+                }
+                std::wstring text;
+                const InboxSortFile* entry = InboxSortRow(*dialog, row);
+                if (!entry) {  // For screen readers; drawn by us
+                    Group group = static_cast<Group>(-1 - dialog->rows[row]);
+                    if (info->item.iSubItem == 0) {
+                        text = kGroups[static_cast<int>(group)].name;
+                    } else if (info->item.iSubItem == 3) {
+                        text = GroupTarget(*dialog, group);
+                    }
+                } else if (info->item.iSubItem == 0) {
+                    text = InboxFileMoves(*entry) ? L"Checked" : L"Not checked";
+                } else if (info->item.iSubItem == 1) {
+                    text = FileNameOf(entry->file.path);
+                } else if (info->item.iSubItem == 2) {
+                    text = FormatBytes(entry->size);
+                } else {
+                    text = InboxSortNote(*dialog, *entry);
+                }
+                lstrcpynW(dialog->text, text.c_str(), ARRAYSIZE(dialog->text));
+                info->item.pszText = dialog->text;
+                return 0;
+            }
+            if (header->code == NM_CLICK || header->code == NM_DBLCLK) {
+                auto* click = reinterpret_cast<NMITEMACTIVATE*>(lParam);
+                const InboxSortFile* entry = InboxSortRow(*dialog, click->iItem);
+                if (!entry) {
+                    if (header->code == NM_CLICK) {
+                        changeGroup(click->iItem);
+                    }
+                } else if (click->iSubItem == 0) {  // Quick clicks count too
+                    ToggleInboxSortRow(*dialog, click->iItem);
+                } else if (header->code == NM_DBLCLK) {
+                    ShellExecuteW(hWnd, nullptr, entry->file.path.c_str(),
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                return 0;
+            }
+            if (header->code == LVN_KEYDOWN) {
+                if (reinterpret_cast<NMLVKEYDOWN*>(lParam)->wVKey == VK_SPACE) {
+                    int row = ListView_GetNextItem(dialog->list, -1,
+                                                   LVNI_FOCUSED);
+                    if (InboxSortRow(*dialog, row)) {
+                        ToggleInboxSortRow(*dialog, row);
+                    } else {
+                        changeGroup(row);
+                    }
+                }
+                return 0;
+            }
+            if (header->code == NM_CUSTOMDRAW) {
+                auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                int row = static_cast<int>(draw->nmcd.dwItemSpec);
+                switch (draw->nmcd.dwDrawStage) {
+                    case CDDS_PREPAINT:
+                        return CDRF_NOTIFYITEMDRAW;
+                    case CDDS_ITEMPREPAINT:
+                        if (row >= 0 &&
+                            row < static_cast<int>(dialog->rows.size()) &&
+                            dialog->rows[row] < 0) {
+                            DrawInboxSortGroup(
+                                *dialog, draw->nmcd.hdc, row,
+                                static_cast<Group>(-1 - dialog->rows[row]));
+                            return CDRF_SKIPDEFAULT;
+                        }
+                        return CDRF_NOTIFYSUBITEMDRAW;
+                    case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+                        const InboxSortFile* entry = InboxSortRow(*dialog, row);
+                        if (!entry) {
+                            return CDRF_DODEFAULT;
+                        }
+                        bool moves = InboxFileMoves(*entry);
+                        if (draw->iSubItem == 0) {
+                            RECT box = {};
+                            ListView_GetSubItemRect(dialog->list, row, 0,
+                                                    LVIR_LABEL, &box);
+                            box.left = 0;
+                            FillRect(draw->nmcd.hdc, &box, g.editBrush);
+                            if (!InboxSortTarget(g_inboxSort.settings, *entry)
+                                     .empty()) {
+                                DrawGlyph(draw->nmcd.hdc,
+                                          moves ? kGlyphCheckboxChecked
+                                                : kGlyphCheckbox,
+                                          g.iconFont, box,
+                                          moves ? g.colors.accent
+                                                : g.colors.subtle);
+                            }
+                            return CDRF_SKIPDEFAULT;
+                        }
+                        draw->clrText = moves && draw->iSubItem != 2
+                                            ? g.colors.text
+                                            : g.colors.subtle;
+                        return CDRF_NEWFONT;
+                    }
+                }
+            }
+            break;
+        }
+        case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                switch (LOWORD(wParam)) {
+                    case ID_SORT_FOLDERS:
+                        if (ShowSortFolders(hWnd)) {
+                            UpdateInboxSort(*dialog);
+                        }
+                        break;
+                    case ID_SORT_MOVE:
+                        dialog->apply = dialog->done = dialog->moving > 0;
+                        break;
+                    case ID_SORT_CANCEL:
+                        dialog->done = true;
+                        break;
+                }
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+bool ShowInboxSortWindow(InboxSortDialog& dialog) {
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfWeight = FW_SEMIBOLD;
+    dialog.groupFont = CreateFontIndirectW(&font);
+    font.lfHeight = font.lfHeight * 4 / 3;
+    dialog.headingFont = CreateFontIndirectW(&font);
+
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int margin = S(24);
+    int buttonHeight = S(34);
+    int width = S(760);
+    int inner = width - 2 * margin;
+    int y = margin;
+    dialog.headingRect = {margin, y, width - margin, y + S(32)};
+    y += S(34);
+    dialog.hintRect = {margin, y, width - margin, y + S(24)};
+    y += S(32);
+    int listTop = y;
+    int most = std::max(S(220), std::min(S(520), static_cast<int>(
+                                                     owner.bottom - owner.top) -
+                                                     S(290)));
+    int listHeight = std::clamp(
+        static_cast<int>(dialog.rows.size()) * S(27) + S(12), S(220), most);
+    y += listHeight + S(10);
+    dialog.summaryRect = {margin, y, width - margin, y + S(24)};
+    y += S(36);
+    int buttonsTop = y;
+    y += buttonHeight + margin;
+    dialog.window = CreateSortWindow(kInboxSortClass, L"Sort into folders",
+                                     g.main, width, y, &dialog);
+    bool finished = false;
+    if (dialog.window) {
+        dialog.list = CreateWindowExW(
+            0, WC_LISTVIEWW, L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA |
+                LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
+            margin, listTop, inner, listHeight, dialog.window, nullptr,
+            g.instance, nullptr);
+        ListView_SetExtendedListViewStyle(
+            dialog.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        SendMessageW(dialog.list, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(g.textFont), FALSE);
+        StyleList(dialog.list);
+        // An empty picture this tall makes the rows taller.
+        HIMAGELIST spacer = ImageList_Create(1, S(26), ILC_COLOR32, 1, 1);
+        ListView_SetImageList(dialog.list, spacer, LVSIL_SMALL);
+        int widths[] = {S(40), inner - S(24) - S(40) - S(90) - S(240), S(90),
+                        S(240)};
+        for (int i = 0; i < 4; i++) {
+            LVCOLUMNW column = {};
+            column.mask = LVCF_WIDTH | LVCF_FMT;
+            column.fmt = LVCFMT_LEFT;
+            column.cx = widths[i];
+            ListView_InsertColumn(dialog.list, i, &column);
+        }
+        dialog.folders = CreateButton(dialog.window, ID_SORT_FOLDERS,
+                                      kGlyphSettings, L"Sorting folders",
+                                      nullptr);
+        dialog.move = CreateButton(dialog.window, ID_SORT_MOVE, kGlyphMove,
+                                   L"Move them", nullptr);
+        SetPropW(dialog.move, L"primary", reinterpret_cast<HANDLE>(1));
+        dialog.cancel = CreateButton(dialog.window, ID_SORT_CANCEL, kGlyphClose,
+                                     L"Cancel", nullptr);
+        int moveWidth = std::max(LabelButtonWidth(dialog.move), S(120));
+        int cancelWidth = std::max(LabelButtonWidth(dialog.cancel), S(90));
+        int right = width - margin;
+        SetWindowPos(dialog.folders, dialog.list, margin, buttonsTop,
+                     LabelButtonWidth(dialog.folders) + S(8), buttonHeight,
+                     SWP_NOACTIVATE);
+        SetWindowPos(dialog.move, dialog.folders,
+                     right - cancelWidth - S(8) - moveWidth, buttonsTop,
+                     moveWidth, buttonHeight, SWP_NOACTIVATE);
+        SetWindowPos(dialog.cancel, dialog.move, right - cancelWidth,
+                     buttonsTop, cancelWidth, buttonHeight, SWP_NOACTIVATE);
+        for (HWND button : {dialog.folders, dialog.move, dialog.cancel}) {
+            MakeTabStop(button);
+        }
+        ListView_SetItemCountEx(dialog.list,
+                                static_cast<int>(dialog.rows.size()), 0);
+        UpdateInboxSort(dialog);
+        finished = RunSortDialog(dialog.window, g.main, dialog.list, dialog.done);
+    }
+    DeleteObject(dialog.headingFont);
+    DeleteObject(dialog.groupFont);
+    return finished && dialog.apply;
+}
+
+// Sorts the new files, or all that are in the Quick Share folder.
+void ShowInboxSort(bool all) {
+    if (g_inboxSort.busy) {
+        return;
+    }
+    std::wstring folder = InboxFolder();
+    ULONGLONG newest = g.inboxSeen;
+    auto state = std::make_shared<std::vector<InboxSortFile>>();
+    for (const InboxFile& file :
+         NewInboxFiles(folder, all ? 0 : g.inboxSeen, &newest)) {
+        InboxSortFile entry;
+        entry.file.path = JoinPath(folder, file.name);
+        state->push_back(std::move(entry));
+    }
+    if (state->empty()) {
+        ShowMessage(L"No files to sort",
+                    L"There are no files from your phone in \"" +
+                        ShortPlace(folder) + L"\" right now.",
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+    g_inboxSort.busy = true;
+    bool finished = RunFileTask(
+        L"Looking at the files", state->size(),
+        [state](FileTask& task) {
+            HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            for (InboxSortFile& entry : *state) {
+                if (task.cancel) {
+                    break;
+                }
+                entry = MakeInboxSortFile(entry.file.path);
+                if (entry.group == Group::Photos) {
+                    ReadPhotoDate(entry.file);
+                }
+                task.Add(1);
+            }
+            if (SUCCEEDED(com)) {
+                CoUninitialize();
+            }
+        },
+        L"Reading what they are and when photos were taken...");
+    InboxSortDialog dialog;
+    if (finished) {
+        dialog.files = std::move(*state);
+        std::erase_if(dialog.files, [](const InboxSortFile& entry) {
+            return entry.file.path.empty();
+        });
+        std::stable_sort(dialog.files.begin(), dialog.files.end(),
+                         [](const InboxSortFile& a, const InboxSortFile& b) {
+                             return a.group < b.group;
+                         });
+        for (size_t i = 0; i < dialog.files.size(); i++) {
+            Group group = dialog.files[i].group;
+            if (i == 0 || dialog.files[i - 1].group != group) {
+                dialog.rows.push_back(-1 - static_cast<int>(group));
+            }
+            dialog.rows.push_back(static_cast<int>(i));
+        }
+    }
+    if (!dialog.files.empty() && ShowInboxSortWindow(dialog)) {
+        std::vector<FileMove> moves;
+        bool arriving = false;
+        for (const InboxSortFile& entry : dialog.files) {
+            arriving |= entry.arriving;
+            if (InboxFileMoves(entry)) {
+                moves.push_back({entry.file.path,
+                                 InboxSortTarget(g_inboxSort.settings, entry),
+                                 L""});
+            }
+        }
+        if (MoveFilesIntoFolders(moves, false) && !moves.empty()) {
+            if (!arriving) {  // The rest was seen in the window
+                g.inboxSeen = std::max(newest, g.inboxSeen);
+                SaveInboxSettings();
+            }
+            SayWhatWasSorted(std::move(moves), false);
+        }
+    }
+    g_inboxSort.busy = false;
+    CheckInbox(true);
+    FocusView(ActivePane());
+}
+
+// Runs with the status timer: sorts what arrived, if that's turned on.
+void AutoSortInbox() {
+    InboxSortState& state = g_inboxSort;
+    ULONGLONG tick = GetTickCount64();
+    if (!state.settings.automatic || state.busy ||
+        tick - state.checkedAt < 3000) {
+        return;
+    }
+    state.checkedAt = tick;
+    // Not while someone is in the middle of something.
+    GUITHREADINFO gui = {sizeof(gui)};
+    GetGUIThreadInfo(GetCurrentThreadId(), &gui);
+    WCHAR focus[16] = L"";
+    if (gui.hwndFocus) {
+        GetClassNameW(gui.hwndFocus, focus, ARRAYSIZE(focus));
+    }
+    bool renaming = _wcsicmp(focus, L"Edit") == 0 &&
+                    gui.hwndFocus != g.panes[0]->search &&
+                    gui.hwndFocus != g.panes[1]->search;
+    if (!IsWindowEnabled(g.main) || ViewerIsOpen() || gui.hwndCapture || renaming ||
+        (gui.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE)) ||
+        GetAsyncKeyState(VK_LBUTTON) < 0 || !InboxIsOwnFolder()) {
+        return;
+    }
+    std::wstring folder = InboxFolder();
+    std::map<std::wstring, ULONGLONG> sizes;
+    std::vector<FileMove> moves;
+    for (const InboxFile& file : NewInboxFiles(folder, state.settings.since)) {
+        std::wstring path = JoinPath(folder, file.name);
+        if (state.stuck.count(path)) {
+            continue;
+        }
+        InboxSortFile entry = MakeInboxSortFile(path);
+        // Finished once nothing writes to it and it stopped growing.
+        sizes[path] = entry.size;
+        auto before = state.sizes.find(path);
+        if (entry.arriving || entry.size == 0 || before == state.sizes.end() ||
+            before->second != entry.size || filelocks::IsHeld(path)) {
+            continue;
+        }
+        if (entry.group == Group::Photos) {
+            ReadPhotoDate(entry.file);
+            if (entry.file.path.empty()) {
+                continue;
+            }
+        }
+        std::wstring target = InboxSortTarget(state.settings, entry);
+        if (!target.empty()) {
+            moves.push_back({path, target, L""});
+        }
+    }
+    state.sizes = std::move(sizes);
+    if (moves.empty()) {
+        return;
+    }
+    state.busy = true;
+    std::vector<FileMove> tried = moves;
+    MoveFilesIntoFolders(moves, true);
+    for (const FileMove& move : tried) {
+        if (GetFileAttributesW(move.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            state.stuck.insert(move.path);
+        }
+    }
+    if (!moves.empty()) {
+        // Files of one batch that finish later join the same note.
+        SayWhatWasSorted(std::move(moves), !g_sortNote.moved.empty());
+    }
+    state.busy = false;
+    CheckInbox(true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -26809,7 +28278,7 @@ void RunCommand(int id) {
             OfferUpdate();
             break;
         case ID_INBOX:
-            OpenInbox(false);
+            ShowInboxMenu();
             break;
         case IDM_FAVORITES_BAR:
             g.favoritesOnBar = !g.favoritesOnBar;
@@ -26831,11 +28300,13 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                 LayoutMain();
             }
             PlaceConvertPanel();
+            PlaceSortNote();
             return 0;
 
         case WM_MOVE:
             HideSuggestions();
             PlaceConvertPanel();
+            PlaceSortNote();
             break;
 
         case kConvertChanged:
@@ -27000,6 +28471,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             if (wParam == kStatusTimer) {
                 TidyAfterUndo();
                 CheckInbox();
+                AutoSortInbox();
                 CheckWallpaper();
                 for (Pane* pane : g.panes) {
                     if (pane) {
@@ -27311,6 +28783,8 @@ struct Viewer {
     ComPtr<IDWriteTextFormat> smallIcons;
 };
 std::unique_ptr<Viewer> g_viewer;
+
+bool ViewerIsOpen() { return g_viewer != nullptr; }
 
 bool IsViewablePhoto(const std::wstring& path) {
     return photodates::KindOf(LowerText(PathFindExtensionW(path.c_str()))) ==
@@ -28282,6 +29756,8 @@ struct PictureTextBox {
 
 // A word in the picture, and where it is in the text box: -1 once it has been
 // changed so much that it isn't there anymore.
+constexpr int kAddedLine = 1000000;  // Lines from here on were added later
+
 struct PictureTextWord {
     double x[4];
     double y[4];
@@ -29011,7 +30487,7 @@ void PutBoxText(PictureTextDialog& dialog, const PictureTextBox& read, bool type
         int at = 0;       // Where the text goes
         int lead = 0;     // And what's put in front of it
         size_t index = 0;  // Among the words
-        int number = page.words.empty() ? 0 : 1000000 + static_cast<int>(page.words.size());
+        int number = kAddedLine + static_cast<int>(page.words.size());
         auto lineEnd = [&](int position) {
             size_t end = dialog.text.find(L"\r\n", static_cast<size_t>(position));
             return end == std::wstring::npos ? static_cast<int>(dialog.text.size())
@@ -29031,7 +30507,6 @@ void PutBoxText(PictureTextDialog& dialog, const PictureTextBox& read, bool type
             number = word.line;
             put(at, at, text + L" ");
         } else {
-            page.lines++;
             if (above >= 0) {
                 at = lineEnd(page.words[above].start);
                 lead = 2;
@@ -29487,6 +30962,14 @@ void PaintPictureText(PictureTextDialog& dialog, HDC target, const RECT& rc) {
         int lines = 0;
         for (const PictureTextPage& page : dialog.pages) {
             lines += page.lines;
+            // And those added by hand, unless that was undone
+            std::set<int> added;
+            for (const PictureTextWord& word : page.words) {
+                if (word.line >= kAddedLine && word.start >= 0) {
+                    added.insert(word.line);
+                }
+            }
+            lines += static_cast<int>(added.size());
         }
         text = std::to_wstring(lines) + (lines == 1 ? L" line" : L" lines") +
                L" found";
@@ -32005,6 +33488,21 @@ bool RegisterClasses() {
         return false;
     }
 
+    for (auto [name, proc, style] :
+         {std::tuple{+kInboxSortClass, &InboxSortProc, UINT{0}},
+          {+kSortFoldersClass, &SortFoldersProc, UINT{0}},
+          {+kSortNoteClass, &SortNoteProc, UINT{CS_DROPSHADOW}}}) {
+        WNDCLASSEXW sorting = {sizeof(sorting)};
+        sorting.lpfnWndProc = proc;
+        sorting.style = style;
+        sorting.hInstance = g.instance;
+        sorting.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        sorting.lpszClassName = name;
+        if (!RegisterClassExW(&sorting)) {
+            return false;
+        }
+    }
+
     WNDCLASSEXW duplicate = {sizeof(duplicate)};
     duplicate.lpfnWndProc = DuplicatesWndProc;
     duplicate.hInstance = g.instance;
@@ -32095,6 +33593,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         // First run: only files that arrive from now on are new.
         g.inboxSeen = NowFileTime();
     }
+    LoadInboxSort();
     g.previewRatio = std::clamp(ReadIniInt(L"PreviewPercent", 36), 15, 75) / 100.0;
 
     g.dpi = GetDpiForSystem();
@@ -32138,8 +33637,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     CreateBasketButton();
     g.inboxButton = CreateButton(
         g.main, ID_INBOX, kGlyphInbox, L"Quick Share",
-        L"Open the Quick Share folder with the new files selected. "
-        L"Right-click for more");
+        L"Files from your phone: sort them into folders, or open them");
     if (!g.showInbox) {
         ShowWindow(g.inboxButton, SW_HIDE);
     }
