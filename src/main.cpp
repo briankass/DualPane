@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <future>
@@ -45,6 +46,7 @@
 #include "file_locks.h"
 #include "folder_sizes.h"
 #include "photo_dates.h"
+#include "picture_text.h"
 #include "similar_photos.h"
 #include "video_player.h"
 #include "video_join.h"
@@ -466,6 +468,7 @@ bool AllInBasket(const std::vector<std::wstring>& paths);
 void ToggleInBasket(const std::vector<std::wstring>& paths);
 void HideBasketPanel(bool activateMain = true);
 bool ShowViewer(Pane* pane);
+bool CopyTextFromPictures(const std::vector<std::wstring>& paths);
 bool IsViewablePhoto(const std::wstring& path);
 bool ActivateViewer();
 void ShowSortMenu(HWND button);
@@ -7880,6 +7883,7 @@ enum : UINT {
     IDC_ROTATE_ROW,
     IDC_BUTTON_LABELS,
     IDC_VIEW_PHOTO = 0x70F0,
+    IDC_PICTURE_TEXT = 0x70F1,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -7902,6 +7906,7 @@ constexpr WCHAR kGlyphChart = 0xE9D9;
 constexpr WCHAR kGlyphAdd = 0xE710;
 constexpr WCHAR kGlyphTrim = 0xE78A;
 constexpr WCHAR kGlyphPicture = 0xEB9F;
+constexpr WCHAR kGlyphLetter = 0xE8D2;
 constexpr WCHAR kGlyphCalendar = 0xE787;
 constexpr WCHAR kGlyphNewFolder = 0xE8F4;
 constexpr WCHAR kGlyphPaste = 0xE77F;
@@ -9653,6 +9658,10 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         AddCompactCommand(menu, IDC_VIEW_PHOTO,
                           count == 1 ? L"View photo" : L"View photos",
                           kGlyphPicture, L"Space");
+        AddCompactCommand(menu, IDC_PICTURE_TEXT,
+                          count == 1 ? L"Copy text from picture"
+                                     : L"Copy text from pictures",
+                          kGlyphLetter, L"Ctrl+Shift+T");
     }
     const ClassicEntry* rotateLeft = nullptr;
     const ClassicEntry* rotateRight = nullptr;
@@ -9798,6 +9807,8 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         Navigate(g.panes[1 - pane->index], firstPidl.Get());
     } else if (command == IDC_VIEW_PHOTO) {
         ShowViewer(pane);
+    } else if (command == IDC_PICTURE_TEXT) {
+        CopyTextFromPictures(filePaths);
     } else if (command == IDC_COPY_PATH) {
         CopyItemPaths(items.Get());
     } else if (command == IDC_BASKET) {
@@ -27227,6 +27238,7 @@ enum ViewerButton : int {
     VB_ACTUAL,
     VB_ZOOM_IN,
     VB_BASKET,
+    VB_TEXT,
     VB_COPY,
     VB_DELETE,
     VB_CLOSE,
@@ -28228,6 +28240,1183 @@ void ToggleActualSize(POINT at) {
     }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Copying the text in a picture
+
+constexpr WCHAR kPictureTextClass[] = L"DualPanePictureText";
+constexpr UINT kTextRead = WM_APP + 1;     // lParam: PictureTextRead*
+constexpr UINT kTextPicture = WM_APP + 2;  // wParam: page, lParam: HBITMAP
+constexpr UINT_PTR kTextTimer = 1;
+constexpr UINT kTextLargestSide = 5000;
+
+enum : int {
+    ID_TEXT_COPY = 1,
+    ID_TEXT_COPY_ALL,
+    ID_TEXT_SAVE,
+    ID_TEXT_PREVIOUS,
+    ID_TEXT_NEXT,
+    ID_TEXT_EDIT = 100,
+};
+
+struct PictureTextRead {
+    int page = 0;
+    bool readable = false;
+    bool onlineOnly = false;
+    picturetext::Result result;
+};
+
+// A word in the picture, and where it is in the text box: -1 once it has been
+// changed so much that it isn't there anymore.
+struct PictureTextWord {
+    double x[4];
+    double y[4];
+    int start = -1;
+    int length = 0;
+    int line = 0;
+};
+
+struct PictureTextPage {
+    std::wstring path;
+    bool done = false;
+    int start = -1;  // In the text box, with its name above it
+    int length = 0;
+    int lines = 0;
+    std::vector<PictureTextWord> words;
+};
+
+struct PictureTextDialog {
+    std::vector<PictureTextPage> pages;
+    std::shared_ptr<std::atomic<bool>> cancel;
+    HWND window = nullptr;
+    HWND edit = nullptr;
+    HWND copy = nullptr;
+    HWND copyAll = nullptr;
+    HWND save = nullptr;
+    HWND previous = nullptr;
+    HWND next = nullptr;
+    RECT pictureBox = {};
+    RECT textBox = {};
+    int current = 0;
+    int read = 0;
+    HBITMAP bitmap = nullptr;
+    int bitmapPage = -1;
+    bool pictureFailed = false;
+    std::wstring text;  // What the text box holds
+    bool updating = false;
+    int selectionStart = 0;
+    int selectionEnd = 0;
+    int pressed = -1;  // The word where dragging over words started
+    HFONT font = nullptr;
+    int lineHeight = 0;
+    std::wstring language;
+    std::wstring problem;
+    std::wstring note;
+    ULONGLONG noteUntil = 0;
+    bool done = false;
+};
+
+// Reads the text of one picture. On a background thread.
+void ReadPictureText(const std::wstring& path,
+                     const std::atomic<bool>& cancel,
+                     PictureTextRead& read) {
+    if (IsOnlineOnly(path)) {
+        read.onlineOnly = true;
+        return;
+    }
+    ComPtr<IWICImagingFactory> factory;
+    ViewerPixels pixels;
+    int width = 0;
+    int height = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.Put()))) ||
+        !ReadViewerPhoto(factory.Get(), path, kTextLargestSide, kTextLargestSide,
+                         pixels, width, height)) {
+        return;
+    }
+    read.readable = true;
+    // Windows has trouble with small letters, such as in screenshots, and
+    // doesn't read very small pictures at all.
+    UINT largest = std::max(pixels.width, pixels.height);
+    UINT smallest = std::min(pixels.width, pixels.height);
+    if (UINT times = largest < 700 ? 3 : largest < 2000 ? 2 : 1;
+        times > 1 || smallest < 60) {
+        ComPtr<IWICBitmap> bitmap;
+        ComPtr<IWICBitmapScaler> scaler;
+        ViewerPixels larger;
+        larger.width = pixels.width * times;
+        larger.height = pixels.height * times;
+        larger.data.resize(static_cast<size_t>(larger.width) * larger.height * 4);
+        if (SUCCEEDED(factory->CreateBitmapFromMemory(
+                pixels.width, pixels.height, GUID_WICPixelFormat32bppBGR,
+                pixels.width * 4, static_cast<UINT>(pixels.data.size()),
+                pixels.data.data(), bitmap.Put())) &&
+            SUCCEEDED(factory->CreateBitmapScaler(scaler.Put())) &&
+            SUCCEEDED(scaler->Initialize(bitmap.Get(), larger.width, larger.height,
+                                         WICBitmapInterpolationModeCubic)) &&
+            SUCCEEDED(scaler->CopyPixels(nullptr, larger.width * 4,
+                                         static_cast<UINT>(larger.data.size()),
+                                         larger.data.data()))) {
+            pixels = std::move(larger);
+        }
+    }
+    if (pixels.width < 60 || pixels.height < 60) {
+        // Give it an edge in the color of its corner.
+        ViewerPixels framed;
+        framed.width = pixels.width + 80;
+        framed.height = pixels.height + 80;
+        framed.data.resize(static_cast<size_t>(framed.width) * framed.height * 4);
+        for (size_t i = 0; i < framed.data.size(); i += 4) {
+            memcpy(&framed.data[i], pixels.data.data(), 4);
+        }
+        for (UINT y = 0; y < pixels.height; y++) {
+            memcpy(&framed.data[(static_cast<size_t>(y + 40) * framed.width + 40) * 4],
+                   &pixels.data[static_cast<size_t>(y) * pixels.width * 4],
+                   pixels.width * 4);
+        }
+        read.result = picturetext::Read(framed.data.data(), framed.width,
+                                        framed.height, cancel);
+        for (picturetext::Line& line : read.result.lines) {
+            for (picturetext::Word& word : line.words) {
+                for (int i = 0; i < 4; i++) {
+                    word.x[i] = (word.x[i] * framed.width - 40) / pixels.width;
+                    word.y[i] = (word.y[i] * framed.height - 40) / pixels.height;
+                }
+            }
+        }
+        return;
+    }
+    read.result = picturetext::Read(pixels.data.data(), pixels.width,
+                                    pixels.height, cancel);
+}
+
+void StartReadingPictures(PictureTextDialog& dialog) {
+    std::vector<std::wstring> paths;
+    for (const PictureTextPage& page : dialog.pages) {
+        paths.push_back(page.path);
+    }
+    std::thread([paths, cancel = dialog.cancel, window = dialog.window] {
+        HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (size_t i = 0; i < paths.size() && !*cancel; i++) {
+            auto read = std::make_unique<PictureTextRead>();
+            read->page = static_cast<int>(i);
+            ReadPictureText(paths[i], *cancel, *read);
+            if (!*cancel && PostMessageW(window, kTextRead, 0,
+                                         reinterpret_cast<LPARAM>(read.get()))) {
+                read.release();
+            }
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+    }).detach();
+}
+
+// Where the picture itself is drawn
+RECT PictureTextPlace(const PictureTextDialog& dialog) {
+    RECT place = {};
+    BITMAP info = {};
+    if (!dialog.bitmap || dialog.bitmapPage != dialog.current ||
+        !GetObjectW(dialog.bitmap, sizeof(info), &info)) {
+        return place;
+    }
+    RECT area = dialog.pictureBox;
+    InflateRect(&area, -S(10), -S(10));
+    double scale =
+        std::min((area.right - area.left) / static_cast<double>(info.bmWidth),
+                 (area.bottom - area.top) / static_cast<double>(info.bmHeight));
+    int width = std::max(1, static_cast<int>(info.bmWidth * scale));
+    int height = std::max(1, static_cast<int>(info.bmHeight * scale));
+    place.left = (area.left + area.right - width) / 2;
+    place.top = (area.top + area.bottom - height) / 2;
+    place.right = place.left + width;
+    place.bottom = place.top + height;
+    return place;
+}
+
+// Shows another picture on the left.
+void ShowTextPage(PictureTextDialog& dialog, int index) {
+    dialog.current = index;
+    dialog.pictureFailed = false;
+    dialog.pressed = -1;
+    std::wstring title = dialog.pages.size() == 1 ? L"Text in " : L"Text in pictures - ";
+    title += PathFindFileNameW(dialog.pages[index].path.c_str());
+    SetWindowTextW(dialog.window, title.c_str());
+    EnableWindow(dialog.previous, index > 0);
+    EnableWindow(dialog.next, index + 1 < static_cast<int>(dialog.pages.size()));
+    InvalidateRect(dialog.window, nullptr, FALSE);
+    RECT work = GlassMonitor();
+    std::thread([path = dialog.pages[index].path, window = dialog.window, index,
+                 width = static_cast<int>(work.right - work.left) * 2 / 3,
+                 height = static_cast<int>(work.bottom - work.top)] {
+        HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        HBITMAP bitmap = nullptr;
+        {
+            ComPtr<IWICImagingFactory> factory;
+            ViewerPixels pixels;
+            int fullWidth = 0;
+            int fullHeight = 0;
+            if (!IsOnlineOnly(path) &&
+                SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                           CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(factory.Put()))) &&
+                ReadViewerPhoto(factory.Get(), path, width, height, pixels,
+                                fullWidth, fullHeight)) {
+                BITMAPINFO info = {};
+                info.bmiHeader.biSize = sizeof(info.bmiHeader);
+                info.bmiHeader.biWidth = static_cast<LONG>(pixels.width);
+                info.bmiHeader.biHeight = -static_cast<LONG>(pixels.height);
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                void* bits = nullptr;
+                bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits,
+                                          nullptr, 0);
+                if (bitmap) {
+                    memcpy(bits, pixels.data.data(), pixels.data.size());
+                }
+            }
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+        if (!PostMessageW(window, kTextPicture, static_cast<WPARAM>(index),
+                          reinterpret_cast<LPARAM>(bitmap)) &&
+            bitmap) {
+            DeleteObject(bitmap);
+        }
+    }).detach();
+}
+
+std::wstring EditText(HWND edit) {
+    std::wstring text(static_cast<size_t>(GetWindowTextLengthW(edit)) + 1, 0);
+    text.resize(static_cast<size_t>(
+        GetWindowTextW(edit, text.data(), static_cast<int>(text.size()))));
+    return text;
+}
+
+// Only while there's more text than fits
+void UpdatePictureTextScroll(PictureTextDialog& dialog) {
+    RECT rc;
+    GetClientRect(dialog.edit, &rc);
+    auto lines = SendMessageW(dialog.edit, EM_GETLINECOUNT, 0, 0);
+    bool needed = lines * dialog.lineHeight > rc.bottom;
+    bool shown = GetWindowLongPtrW(dialog.edit, GWL_STYLE) & WS_VSCROLL;
+    if (needed != shown) {
+        ShowScrollBar(dialog.edit, SB_VERT, needed);
+    }
+}
+
+void SayInPictureText(PictureTextDialog& dialog, const std::wstring& note) {
+    dialog.note = note;
+    dialog.noteUntil = GetTickCount64() + 4000;
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+void UpdatePictureTextButtons(PictureTextDialog& dialog) {
+    bool selected = dialog.selectionEnd > dialog.selectionStart;
+    bool any = !dialog.text.empty();
+    EnableWindow(dialog.copy, selected);
+    EnableWindow(dialog.copyAll, any);
+    EnableWindow(dialog.save, any);
+    // The one that's most likely wanted stands out.
+    SetPropW(dialog.copy, L"primary", reinterpret_cast<HANDLE>(1));
+    if (selected) {
+        RemovePropW(dialog.copyAll, L"primary");
+    } else {
+        SetPropW(dialog.copyAll, L"primary", reinterpret_cast<HANDLE>(1));
+    }
+    InvalidateRect(dialog.copy, nullptr, FALSE);
+    InvalidateRect(dialog.copyAll, nullptr, FALSE);
+}
+
+// Puts what was read in one picture at the end of the text box.
+void AddReadText(PictureTextDialog& dialog, const PictureTextRead& read) {
+    PictureTextPage& page = dialog.pages[read.page];
+    page.done = true;
+    dialog.read++;
+    if (!read.result.language.empty()) {
+        dialog.language = read.result.language;
+    }
+    std::wstring problem;
+    if (read.onlineOnly) {
+        problem = L"This picture is only online. Open it once to download it, "
+                  L"then try again.";
+    } else if (!read.readable) {
+        problem = L"This picture can't be opened.";
+    } else if (read.result.state == picturetext::State::NoReader) {
+        problem = L"Windows has no text reader for your language yet. Add it in "
+                  L"Settings > Time & language > Language & region.";
+    } else if (read.result.state == picturetext::State::Failed) {
+        WCHAR code[16];
+        swprintf(code, ARRAYSIZE(code), L"%08lX",
+                 static_cast<unsigned long>(read.result.error));
+        problem = std::wstring(L"Windows couldn't read this picture (") + code + L").";
+    } else if (read.result.lines.empty()) {
+        problem = L"No text found in this picture.";
+    }
+    bool several = dialog.pages.size() > 1;
+    if (!several && !problem.empty()) {
+        dialog.problem = problem;
+        ShowWindow(dialog.edit, SW_HIDE);
+        InvalidateRect(dialog.window, nullptr, FALSE);
+        return;
+    }
+
+    std::wstring added;
+    int base = static_cast<int>(dialog.text.size());
+    if (several) {
+        if (base > 0) {
+            added += L"\r\n\r\n";
+        }
+        page.start = base + static_cast<int>(added.size());
+        added += PathFindFileNameW(page.path.c_str());
+        added += L"\r\n";
+        if (!problem.empty()) {
+            added += L"(" + problem.substr(0, problem.size() - 1) + L")";
+        }
+    } else {
+        page.start = base;
+    }
+    for (size_t i = 0; i < read.result.lines.size(); i++) {
+        if (i > 0) {
+            added += L"\r\n";
+        }
+        const std::wstring* before = nullptr;
+        for (const picturetext::Word& word : read.result.lines[i].words) {
+            if (before && picturetext::NeedsSpace(*before, word.text)) {
+                added += L' ';
+            }
+            before = &word.text;
+            PictureTextWord place;
+            std::copy_n(word.x, 4, place.x);
+            std::copy_n(word.y, 4, place.y);
+            place.start = base + static_cast<int>(added.size());
+            place.length = static_cast<int>(word.text.size());
+            place.line = static_cast<int>(i);
+            page.words.push_back(place);
+            added += word.text;
+        }
+    }
+    page.lines = static_cast<int>(read.result.lines.size());
+    page.length = base + static_cast<int>(added.size()) - page.start;
+
+    // Someone may already be selecting in what came before.
+    DWORD start = 0;
+    DWORD end = 0;
+    int top = static_cast<int>(SendMessageW(dialog.edit, EM_GETFIRSTVISIBLELINE, 0, 0));
+    SendMessageW(dialog.edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                 reinterpret_cast<LPARAM>(&end));
+    dialog.updating = true;
+    dialog.text += added;
+    SendMessageW(dialog.edit, WM_SETREDRAW, FALSE, 0);
+    SetWindowTextW(dialog.edit, dialog.text.c_str());
+    SendMessageW(dialog.edit, EM_SETSEL, start, end);
+    SendMessageW(dialog.edit, EM_LINESCROLL, 0, top);
+    SendMessageW(dialog.edit, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(dialog.edit, nullptr, TRUE);
+    dialog.updating = false;
+    UpdatePictureTextScroll(dialog);
+    UpdatePictureTextButtons(dialog);
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+// Keeps the words in the picture linked to the text while it's being changed.
+void OnPictureTextEdited(PictureTextDialog& dialog) {
+    if (dialog.updating) {
+        return;
+    }
+    std::wstring text = EditText(dialog.edit);
+    const std::wstring& old = dialog.text;
+    int same = 0;
+    int shorter = static_cast<int>(std::min(old.size(), text.size()));
+    while (same < shorter && old[same] == text[same]) {
+        same++;
+    }
+    int after = 0;
+    while (after < shorter - same &&
+           old[old.size() - 1 - after] == text[text.size() - 1 - after]) {
+        after++;
+    }
+    int changedEnd = static_cast<int>(old.size()) - after;
+    int by = static_cast<int>(text.size()) - static_cast<int>(old.size());
+    bool oneWord = std::none_of(text.begin() + same, text.end() - after, iswspace);
+    auto move = [&](int& start, int& length) {
+        if (start < 0 || start + length < same) {
+            return;
+        }
+        if (start + length == same) {
+            if (changedEnd == same && oneWord) {
+                length += by;  // Typed on at its end
+            }
+            return;
+        }
+        if (start == same && start + length == changedEnd && oneWord) {
+            length += by;  // Replaced. The new text may come in a moment.
+            return;
+        }
+        if (start >= changedEnd) {
+            start += by;
+        } else if (start <= same && start + length >= changedEnd &&
+                   length + by > 0) {
+            length += by;
+        } else {
+            start = -1;
+        }
+    };
+    for (PictureTextPage& page : dialog.pages) {
+        move(page.start, page.length);
+        for (PictureTextWord& word : page.words) {
+            move(word.start, word.length);
+        }
+    }
+    dialog.text = std::move(text);
+    UpdatePictureTextScroll(dialog);
+    UpdatePictureTextButtons(dialog);
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+// The text box doesn't tell when its selection changes, so this runs often.
+void CheckPictureTextSelection(PictureTextDialog& dialog) {
+    if (!dialog.note.empty() && GetTickCount64() > dialog.noteUntil) {
+        dialog.note.clear();
+        InvalidateRect(dialog.window, nullptr, FALSE);
+    }
+    DWORD start = 0;
+    DWORD end = 0;
+    SendMessageW(dialog.edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                 reinterpret_cast<LPARAM>(&end));
+    int from = static_cast<int>(start);
+    int to = static_cast<int>(end);
+    if (from == dialog.selectionStart && to == dialog.selectionEnd) {
+        return;
+    }
+    bool had = dialog.selectionEnd > dialog.selectionStart;
+    dialog.selectionStart = from;
+    dialog.selectionEnd = to;
+    if (had != (to > from)) {
+        UpdatePictureTextButtons(dialog);
+    }
+    // Show the picture that this part of the text is from.
+    for (size_t i = 0; i < dialog.pages.size() && dialog.pressed < 0; i++) {
+        const PictureTextPage& page = dialog.pages[i];
+        if (page.start >= 0 && from >= page.start && from <= page.start + page.length) {
+            if (static_cast<int>(i) != dialog.current) {
+                ShowTextPage(dialog, static_cast<int>(i));
+            }
+            break;
+        }
+    }
+    InvalidateRect(dialog.window, &dialog.pictureBox, FALSE);
+}
+
+void WordCorners(const PictureTextWord& word, const RECT& place, POINT corners[4]) {
+    // A little room around it, along its own slant
+    double width = place.right - place.left;
+    double height = place.bottom - place.top;
+    double x[4];
+    double y[4];
+    for (int i = 0; i < 4; i++) {
+        x[i] = place.left + word.x[i] * width;
+        y[i] = place.top + word.y[i] * height;
+    }
+    double length = std::max(1.0, std::hypot(x[1] - x[0], y[1] - y[0]));
+    double alongX = (x[1] - x[0]) / length * S(2);
+    double alongY = (y[1] - y[0]) / length * S(2);
+    for (int i = 0; i < 4; i++) {
+        double side = i == 1 || i == 2 ? 1 : -1;
+        double down = i >= 2 ? 1 : -1;
+        corners[i] = {
+            static_cast<LONG>(std::lround(x[i] + side * alongX - down * alongY)),
+            static_cast<LONG>(std::lround(y[i] + side * alongY + down * alongX))};
+    }
+}
+
+// The word at a point in the picture, or the nearest one; -1 if none is near.
+int PictureTextWordAt(const PictureTextDialog& dialog, POINT pt, bool nearest) {
+    RECT place = PictureTextPlace(dialog);
+    if (IsRectEmpty(&place)) {
+        return -1;
+    }
+    const PictureTextPage& page = dialog.pages[dialog.current];
+    int best = -1;
+    double bestDistance = nearest ? 1e9 : S(4);
+    for (size_t i = 0; i < page.words.size(); i++) {
+        if (page.words[i].start < 0 || page.words[i].length == 0) {
+            continue;
+        }
+        POINT c[4];
+        WordCorners(page.words[i], place, c);
+        double distance = 0;
+        for (int k = 0; k < 4; k++) {
+            const POINT& a = c[k];
+            const POINT& b = c[(k + 1) % 4];
+            double length = std::max(1.0, std::hypot(b.x - a.x, b.y - a.y));
+            // Outside of this side by this much
+            double outside = ((b.y - a.y) * static_cast<double>(pt.x - a.x) -
+                              (b.x - a.x) * static_cast<double>(pt.y - a.y)) /
+                             length;
+            distance = std::max(distance, outside);
+        }
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+void SelectPictureTextWords(PictureTextDialog& dialog, int first, int last) {
+    const auto& words = dialog.pages[dialog.current].words;
+    const PictureTextWord& a = words[std::min(first, last)];
+    const PictureTextWord& b = words[std::max(first, last)];
+    if (a.start < 0 || b.start < 0) {
+        return;
+    }
+    SendMessageW(dialog.edit, EM_SETSEL, static_cast<WPARAM>(a.start),
+                 b.start + b.length);
+    SendMessageW(dialog.edit, EM_SCROLLCARET, 0, 0);
+    CheckPictureTextSelection(dialog);
+}
+
+void CopyPictureText(PictureTextDialog& dialog, bool all) {
+    std::wstring text = dialog.text;
+    if (!all) {
+        CheckPictureTextSelection(dialog);
+        text = text.substr(
+            std::min<size_t>(dialog.selectionStart, text.size()),
+            static_cast<size_t>(dialog.selectionEnd - dialog.selectionStart));
+    }
+    if (text.empty()) {
+        return;
+    }
+    if (!SetClipboardText(text)) {
+        SayInPictureText(dialog, L"Another program is using the clipboard. Try again.");
+        return;
+    }
+    auto lines = std::count(text.begin(), text.end(), L'\n') + 1;
+    if (lines > 1) {
+        SayInPictureText(dialog, L"\u2713  Copied " + std::to_wstring(lines) + L" lines");
+    } else {
+        if (text.size() > 40) {
+            text = text.substr(0, 38) + L"...";
+        }
+        SayInPictureText(dialog, L"\u2713  Copied \"" + text + L"\"");
+    }
+}
+
+void SavePictureText(PictureTextDialog& dialog) {
+    ComPtr<IFileSaveDialog> choose;
+    ComPtr<IShellItem> folder;
+    ComPtr<IShellItem> chosen;
+    PWSTR path = nullptr;
+    const std::wstring& picture = dialog.pages[0].path;
+    std::wstring name = PathFindFileNameW(picture.c_str());
+    name.resize(name.size() - wcslen(PathFindExtensionW(name.c_str())));
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(choose.Put())))) {
+        return;
+    }
+    COMDLG_FILTERSPEC types[] = {{L"Text file", L"*.txt"}};
+    choose->SetFileTypes(1, types);
+    choose->SetDefaultExtension(L"txt");
+    choose->SetFileName((name + L".txt").c_str());
+    if (SUCCEEDED(SHCreateItemFromParsingName(ParentPath(picture).c_str(), nullptr,
+                                              IID_PPV_ARGS(folder.Put())))) {
+        choose->SetFolder(folder.Get());
+    }
+    if (FAILED(choose->Show(dialog.window)) ||
+        FAILED(choose->GetResult(chosen.Put())) ||
+        FAILED(chosen->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        return;
+    }
+    std::wstring target = path;
+    CoTaskMemFree(path);
+    int length = static_cast<int>(dialog.text.size());
+    std::string bytes(static_cast<size_t>(length) * 3 + 1, 0);
+    bytes.resize(static_cast<size_t>(
+        WideCharToMultiByte(CP_UTF8, 0, dialog.text.c_str(), length, bytes.data(),
+                            static_cast<int>(bytes.size()), nullptr, nullptr)));
+    HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD written = 0;
+    bool ok = file != INVALID_HANDLE_VALUE &&
+              WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()),
+                        &written, nullptr) &&
+              written == bytes.size();
+    if (file != INVALID_HANDLE_VALUE) {
+        CloseHandle(file);
+    }
+    SayInPictureText(dialog, ok ? std::wstring(L"\u2713  Saved as ") +
+                                      PathFindFileNameW(target.c_str())
+                                : L"It couldn't be saved there");
+}
+
+void LayoutPictureText(PictureTextDialog& dialog) {
+    RECT rc;
+    GetClientRect(dialog.window, &rc);
+    int margin = S(18);
+    int buttonTop = rc.bottom - margin - S(34);
+    int bottom = buttonTop - S(14);
+    int lineHeight = g.textHeight + S(12);
+    int middle = margin + (rc.right - 2 * margin - S(16)) * 11 / 20;
+    bool several = dialog.pages.size() > 1;
+    dialog.pictureBox = {margin, margin, middle,
+                         several ? bottom - S(34) - S(6) : bottom};
+    dialog.textBox = {middle + S(16), margin, rc.right - margin, bottom - lineHeight};
+    RECT inner = dialog.textBox;
+    InflateRect(&inner, -S(10), -S(8));
+    MoveWindow(dialog.edit, inner.left, inner.top, inner.right - inner.left + S(6),
+               inner.bottom - inner.top, TRUE);
+    UpdatePictureTextScroll(dialog);
+    int x = margin;
+    for (HWND button : {dialog.copy, dialog.copyAll, dialog.save}) {
+        int width = LabelButtonWidth(button);
+        MoveWindow(button, x, buttonTop, width, S(34), TRUE);
+        x += width + S(8);
+    }
+    int arrowTop = bottom - S(34);
+    MoveWindow(dialog.previous, margin, arrowTop, S(36), S(34), TRUE);
+    MoveWindow(dialog.next, middle - S(36), arrowTop, S(36), S(34), TRUE);
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+// Marks words in the picture with a color that lets them show through.
+void MarkPictureTextWords(const PictureTextDialog& dialog, HDC dc,
+                          const RECT& place, bool selected) {
+    int width = place.right - place.left;
+    int height = place.bottom - place.top;
+    HDC memory = CreateCompatibleDC(dc);
+    HBITMAP bitmap = CreateCompatibleBitmap(dc, width, height);
+    HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+    BitBlt(memory, 0, 0, width, height, dc, place.left, place.top, SRCCOPY);
+    COLORREF color = selected ? RGB(0, 120, 215) : RGB(76, 194, 255);
+    HBRUSH brush = CreateSolidBrush(color);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), color);
+    HGDIOBJ oldBrush = SelectObject(memory, brush);
+    HGDIOBJ oldPen = SelectObject(memory, pen);
+    std::vector<std::array<POINT, 4>> outlines;
+    for (const PictureTextWord& word : dialog.pages[dialog.current].words) {
+        bool on = word.start >= 0 && word.start < dialog.selectionEnd &&
+                  word.start + word.length > dialog.selectionStart;
+        if (word.start < 0 || word.length == 0 || on != selected) {
+            continue;
+        }
+        std::array<POINT, 4> corners;
+        WordCorners(word, place, corners.data());
+        outlines.push_back(corners);
+        for (POINT& corner : corners) {
+            corner.x -= place.left;
+            corner.y -= place.top;
+        }
+        Polygon(memory, corners.data(), 4);
+    }
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, static_cast<BYTE>(selected ? 130 : 45), 0};
+    AlphaBlend(dc, place.left, place.top, width, height, memory, 0, 0, width,
+               height, blend);
+    SelectObject(memory, oldPen);
+    SelectObject(memory, oldBrush);
+    SelectObject(memory, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    oldPen = SelectObject(dc, pen);
+    oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    for (const auto& corners : outlines) {
+        Polygon(dc, corners.data(), 4);
+    }
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+void PaintPictureText(PictureTextDialog& dialog, HDC target, const RECT& rc) {
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1L, rc.right),
+                                            std::max(1L, rc.bottom));
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+    FillRect(dc, &rc, g.barBrush);
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+
+    HPEN pen = CreatePen(PS_INSIDEFRAME, 1, g.colors.border);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, g.dark ? g.windowBrush : g.editBrush);
+    for (const RECT& box : {dialog.pictureBox, dialog.textBox}) {
+        RoundRect(dc, box.left, box.top, box.right, box.bottom, S(10), S(10));
+    }
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+
+    RECT place = PictureTextPlace(dialog);
+    if (!IsRectEmpty(&place)) {
+        BITMAP info = {};
+        GetObjectW(dialog.bitmap, sizeof(info), &info);
+        HDC memory = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(memory, dialog.bitmap);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        StretchBlt(dc, place.left, place.top, place.right - place.left,
+                   place.bottom - place.top, memory, 0, 0, info.bmWidth,
+                   info.bmHeight, SRCCOPY);
+        SelectObject(memory, old);
+        DeleteDC(memory);
+        if (!dialog.pages[dialog.current].words.empty()) {
+            int saved = SaveDC(dc);
+            RECT box = dialog.pictureBox;
+            IntersectClipRect(dc, box.left + 1, box.top + 1, box.right - 1,
+                              box.bottom - 1);
+            MarkPictureTextWords(dialog, dc, place, false);
+            if (dialog.selectionEnd > dialog.selectionStart) {
+                MarkPictureTextWords(dialog, dc, place, true);
+            }
+            RestoreDC(dc, saved);
+        }
+    } else if (dialog.pictureFailed) {
+        SetTextColor(dc, g.colors.subtle);
+        RECT box = dialog.pictureBox;
+        DrawTextW(dc, L"This picture can't be shown", -1, &box,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    int count = static_cast<int>(dialog.pages.size());
+    if (count > 1) {
+        RECT line = {dialog.pictureBox.left + S(40), dialog.pictureBox.bottom + S(6),
+                     dialog.pictureBox.right - S(40),
+                     dialog.pictureBox.bottom + S(6) + S(34)};
+        std::wstring which =
+            std::wstring(PathFindFileNameW(dialog.pages[dialog.current].path.c_str())) +
+            L"  \u00B7  " + std::to_wstring(dialog.current + 1) + L" of " +
+            std::to_wstring(count);
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, which.c_str(), -1, &line,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+    }
+
+    if (!dialog.problem.empty()) {
+        RECT box = dialog.textBox;
+        InflateRect(&box, -S(20), -S(20));
+        RECT measure = box;
+        DrawTextW(dc, dialog.problem.c_str(), -1, &measure,
+                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        box.top += (box.bottom - box.top - (measure.bottom - measure.top)) / 2;
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, dialog.problem.c_str(), -1, &box,
+                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+    }
+
+    constexpr UINT kLine = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+    RECT status = {dialog.textBox.left + S(2), dialog.textBox.bottom,
+                   dialog.textBox.right, dialog.textBox.bottom + g.textHeight + S(12)};
+    std::wstring text;
+    if (dialog.read < count) {
+        text = count == 1 ? std::wstring(L"Reading the picture...")
+                          : L"Reading " + std::to_wstring(dialog.read + 1) + L" of " +
+                                std::to_wstring(count) + L"...";
+    } else if (dialog.problem.empty()) {
+        int lines = 0;
+        for (const PictureTextPage& page : dialog.pages) {
+            lines += page.lines;
+        }
+        text = std::to_wstring(lines) + (lines == 1 ? L" line" : L" lines") +
+               L" found";
+        if (!dialog.language.empty()) {
+            text += L"  \u00B7  " + dialog.language;
+        }
+    }
+    SetTextColor(dc, g.colors.subtle);
+    DrawTextW(dc, text.c_str(), -1, &status, DT_LEFT | kLine);
+
+    RECT saveButton;
+    GetWindowRect(dialog.save, &saveButton);
+    MapWindowPoints(nullptr, dialog.window, reinterpret_cast<POINT*>(&saveButton), 2);
+    RECT note = {saveButton.right + S(16), saveButton.top, rc.right - S(20),
+                 saveButton.bottom};
+    SetTextColor(dc, dialog.note.empty() ? g.colors.subtle : g.colors.text);
+    DrawTextW(dc,
+              dialog.note.empty() ? L"Read on this PC, nothing is uploaded"
+                                  : dialog.note.c_str(),
+              -1, &note, DT_RIGHT | kLine);
+
+    SelectObject(dc, oldFont);
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+LRESULT CALLBACK PictureTextWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                    LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog = reinterpret_cast<PictureTextDialog*>(
+        GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            PaintPictureText(*dialog, dc, rc);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_SIZE:
+            if (dialog->edit && wParam != SIZE_MINIMIZED) {
+                LayoutPictureText(*dialog);
+            }
+            return 0;
+
+        case WM_GETMINMAXINFO: {
+            auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+            info->ptMinTrackSize = {S(720), S(420)};
+            return 0;
+        }
+
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, g.colors.text);
+            SetBkColor(dc, g.dark ? g.colors.window : g.colors.editBackground);
+            return reinterpret_cast<LRESULT>(g.dark ? g.windowBrush : g.editBrush);
+        }
+
+        case WM_SETFOCUS:
+            SetFocus(dialog->edit);
+            return 0;
+
+        case WM_TIMER:
+            CheckPictureTextSelection(*dialog);
+            return 0;
+
+        case kTextRead: {
+            std::unique_ptr<PictureTextRead> read(
+                reinterpret_cast<PictureTextRead*>(lParam));
+            AddReadText(*dialog, *read);
+            return 0;
+        }
+
+        case kTextPicture: {
+            auto bitmap = reinterpret_cast<HBITMAP>(lParam);
+            if (static_cast<int>(wParam) != dialog->current) {
+                if (bitmap) {
+                    DeleteObject(bitmap);
+                }
+                return 0;
+            }
+            if (dialog->bitmap) {
+                DeleteObject(dialog->bitmap);
+            }
+            dialog->bitmap = bitmap;
+            dialog->bitmapPage = dialog->current;
+            dialog->pictureFailed = !bitmap;
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_SETCURSOR:
+            if (reinterpret_cast<HWND>(wParam) == hWnd && LOWORD(lParam) == HTCLIENT) {
+                POINT at;
+                GetCursorPos(&at);
+                ScreenToClient(hWnd, &at);
+                if (PictureTextWordAt(*dialog, at, false) >= 0) {
+                    SetCursor(LoadCursor(nullptr, IDC_IBEAM));
+                    return TRUE;
+                }
+            }
+            break;
+
+        case WM_LBUTTONDOWN: {
+            SetFocus(dialog->edit);
+            if (!PtInRect(&dialog->pictureBox, pt)) {
+                return 0;
+            }
+            int word = PictureTextWordAt(*dialog, pt, false);
+            const auto& words = dialog->pages[dialog->current].words;
+            if (word < 0) {
+                SendMessageW(dialog->edit, EM_SETSEL,
+                             static_cast<WPARAM>(dialog->selectionStart),
+                             dialog->selectionStart);
+                CheckPictureTextSelection(*dialog);
+                return 0;
+            }
+            // With Shift: from the word that was selected first
+            int from = word;
+            for (size_t i = 0; IsKeyDown(VK_SHIFT) && i < words.size(); i++) {
+                if (words[i].start >= dialog->selectionStart &&
+                    words[i].start < dialog->selectionEnd) {
+                    from = static_cast<int>(i);
+                    break;
+                }
+            }
+            dialog->pressed = from;
+            SetCapture(hWnd);
+            SelectPictureTextWords(*dialog, from, word);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE:
+            if (dialog->pressed >= 0) {
+                int word = PictureTextWordAt(*dialog, pt, true);
+                if (word >= 0) {
+                    SelectPictureTextWords(*dialog, dialog->pressed, word);
+                }
+            }
+            return 0;
+
+        case WM_LBUTTONUP:
+            if (dialog->pressed >= 0) {
+                ReleaseCapture();
+            }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            dialog->pressed = -1;
+            return 0;
+
+        case WM_LBUTTONDBLCLK: {
+            // The whole line
+            int word = PictureTextWordAt(*dialog, pt, false);
+            if (word >= 0) {
+                const auto& words = dialog->pages[dialog->current].words;
+                int first = word;
+                int last = word;
+                while (first > 0 && words[first - 1].line == words[word].line) {
+                    first--;
+                }
+                while (last + 1 < static_cast<int>(words.size()) &&
+                       words[last + 1].line == words[word].line) {
+                    last++;
+                }
+                SelectPictureTextWords(*dialog, first, last);
+            }
+            return 0;
+        }
+
+        case WM_COMMAND:
+            if (LOWORD(wParam) == ID_TEXT_EDIT) {
+                if (HIWORD(wParam) == EN_CHANGE) {
+                    OnPictureTextEdited(*dialog);
+                }
+                return 0;
+            }
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            switch (LOWORD(wParam)) {
+                case ID_TEXT_COPY:
+                case ID_TEXT_COPY_ALL:
+                    CopyPictureText(*dialog, LOWORD(wParam) == ID_TEXT_COPY_ALL);
+                    return 0;
+                case ID_TEXT_SAVE:
+                    SavePictureText(*dialog);
+                    return 0;
+                case ID_TEXT_PREVIOUS:
+                case ID_TEXT_NEXT: {
+                    int to = dialog->current +
+                             (LOWORD(wParam) == ID_TEXT_NEXT ? 1 : -1);
+                    if (to >= 0 && to < static_cast<int>(dialog->pages.size())) {
+                        ShowTextPage(*dialog, to);
+                        const PictureTextPage& page = dialog->pages[to];
+                        if (page.start >= 0) {
+                            // Its text comes to the top.
+                            SendMessageW(dialog->edit, EM_SETSEL,
+                                         static_cast<WPARAM>(page.start), page.start);
+                            auto line = SendMessageW(dialog->edit, EM_LINEFROMCHAR,
+                                                     static_cast<WPARAM>(page.start), 0);
+                            auto top = SendMessageW(dialog->edit,
+                                                    EM_GETFIRSTVISIBLELINE, 0, 0);
+                            SendMessageW(dialog->edit, EM_LINESCROLL, 0, line - top);
+                        }
+                    }
+                    return 0;
+                }
+            }
+            break;
+
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows the pictures next to the text in them, for copying.
+void ShowPictureText(const std::vector<std::wstring>& paths, HWND owner) {
+    PictureTextDialog dialog;
+    for (const std::wstring& path : paths) {
+        PictureTextPage page;
+        page.path = path;
+        dialog.pages.push_back(std::move(page));
+    }
+    if (dialog.pages.empty()) {
+        return;
+    }
+    dialog.cancel = std::make_shared<std::atomic<bool>>(false);
+
+    RECT around;
+    GetWindowRect(owner, &around);
+    MONITORINFO monitor = {sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor);
+    const RECT& work = monitor.rcWork;
+    int width = std::clamp<int>((around.right - around.left) * 7 / 10, S(800), S(1300));
+    int height = std::clamp<int>((around.bottom - around.top) * 8 / 10, S(540), S(860));
+    width = std::min<int>(width, work.right - work.left);
+    height = std::min<int>(height, work.bottom - work.top);
+    int x = std::clamp<int>(around.left + (around.right - around.left - width) / 2,
+                            work.left, work.right - width);
+    int y = std::clamp<int>(around.top + (around.bottom - around.top - height) / 2,
+                            work.top, work.bottom - height);
+    dialog.window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kPictureTextClass, L"Text",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN, x, y,
+        width, height, owner, nullptr, g.instance, &dialog);
+    if (!dialog.window) {
+        return;
+    }
+    BOOL dark = g.dark;
+    DwmSetWindowAttribute(dialog.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+
+    auto add = [&](int id, WCHAR glyph, PCWSTR label, PCWSTR tooltip) {
+        HWND button = CreateButton(dialog.window, id, glyph, label, tooltip);
+        SetWindowLongPtrW(button, GWL_STYLE,
+                          GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
+        return button;
+    };
+    dialog.edit = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
+            ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
+        0, 0, 0, 0, dialog.window,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TEXT_EDIT)), g.instance,
+        nullptr);
+    SendMessageW(dialog.edit, EM_SETLIMITTEXT, 0, 0);
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfHeight = font.lfHeight * 5 / 4;
+    dialog.font = CreateFontIndirectW(&font);
+    dialog.lineHeight = MeasureLine(dialog.font, L"Ag").cy;
+    SendMessageW(dialog.edit, WM_SETFONT, reinterpret_cast<WPARAM>(dialog.font), FALSE);
+    AllowDarkModeForWindow(dialog.edit, g.dark);
+    SetWindowTheme(dialog.edit, g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    dialog.copy = add(ID_TEXT_COPY, kGlyphCopy, L"Copy selected",
+                      L"Copy what's selected (Ctrl+C)");
+    dialog.copyAll = add(ID_TEXT_COPY_ALL, kGlyphCopy, L"Copy all", nullptr);
+    dialog.save = add(ID_TEXT_SAVE, 0xE74E, L"Save as text file", nullptr);
+    dialog.previous = add(ID_TEXT_PREVIOUS, kGlyphChevronLeft, L"", L"Previous picture");
+    dialog.next = add(ID_TEXT_NEXT, kGlyphChevronRight, L"", L"Next picture");
+    if (dialog.pages.size() == 1) {
+        ShowWindow(dialog.previous, SW_HIDE);
+        ShowWindow(dialog.next, SW_HIDE);
+    }
+    UpdatePictureTextButtons(dialog);
+    LayoutPictureText(dialog);
+    ShowTextPage(dialog, 0);
+    StartReadingPictures(dialog);
+    SetTimer(dialog.window, kTextTimer, 80, nullptr);
+
+    EnableWindow(g.main, FALSE);
+    EnableWindow(owner, FALSE);
+    ShowWindow(dialog.window, SW_SHOW);
+    SetFocus(dialog.edit);
+
+    MSG msg = {};
+    bool quit = false;
+    while (!dialog.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN &&
+            (msg.hwnd == dialog.window || IsChild(dialog.window, msg.hwnd))) {
+            bool ctrl = IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU);
+            if (msg.wParam == VK_ESCAPE) {
+                break;
+            }
+            if (msg.wParam == VK_TAB) {
+                HWND to = GetNextDlgTabItem(dialog.window, GetFocus(),
+                                            IsKeyDown(VK_SHIFT));
+                SetFocus(to ? to : dialog.edit);
+                continue;
+            }
+            if (ctrl && msg.wParam == 'A') {
+                SendMessageW(dialog.edit, EM_SETSEL, 0, -1);
+                continue;
+            }
+            if (ctrl && msg.wParam == 'C') {
+                CopyPictureText(dialog, false);
+                continue;
+            }
+            if (msg.wParam == VK_RETURN && msg.hwnd != dialog.edit) {
+                if (!(HIWORD(msg.lParam) & KF_REPEAT)) {
+                    SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+                }
+                continue;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    *dialog.cancel = true;
+    KillTimer(dialog.window, kTextTimer);
+    MSG late;
+    while (PeekMessageW(&late, dialog.window, kTextRead, kTextPicture, PM_REMOVE)) {
+        if (late.message == kTextRead) {
+            delete reinterpret_cast<PictureTextRead*>(late.lParam);
+        } else if (late.lParam) {
+            DeleteObject(reinterpret_cast<HBITMAP>(late.lParam));
+        }
+    }
+    EnableWindow(owner, TRUE);
+    EnableWindow(g.main, TRUE);
+    SetWindowLongPtrW(dialog.window, GWLP_USERDATA, 0);
+    DestroyWindow(dialog.window);
+    if (dialog.bitmap) {
+        DeleteObject(dialog.bitmap);
+    }
+    DeleteObject(dialog.font);
+    SetActiveWindow(owner);
+    if (quit) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+    }
+}
+
+bool CopyTextFromPictures(const std::vector<std::wstring>& paths) {
+    std::vector<std::wstring> pictures;
+    for (const std::wstring& path : paths) {
+        if (IsViewablePhoto(path) && !IsFolderPath(path)) {
+            pictures.push_back(path);
+        }
+    }
+    if (pictures.empty()) {
+        ShowMessage(L"Select a picture first",
+                    L"Then DualPane can read the text in it, so you can copy it.",
+                    {{kGlyphCheck, L"OK"}});
+        return false;
+    }
+    ShowPictureText(pictures, g.main);
+    FocusView(ActivePane());
+    return true;
+}
+
 // While Windows or DualPane asks something, the viewer waits behind it.
 struct ViewerBusy {
     ViewerBusy() {
@@ -28432,6 +29621,16 @@ void CopyViewerPhoto() {
         v.done.push_back({ViewerDone::Copied, copy, 0});
         SayInViewer(L"Copied to " + v.copyName);
     }
+}
+
+void CopyTextInViewer() {
+    std::wstring path = ViewerPath();
+    if (g_viewer->turns.count(path)) {
+        SayInViewer(L"Still saving this photo. Try again in a moment");
+        return;
+    }
+    ViewerBusy busy;
+    ShowPictureText({path}, g_viewer->window);
 }
 
 void ToggleViewerBasket() {
@@ -28828,6 +30027,7 @@ void DrawViewerBar() {
         {VB_ZOOM_IN, kGlyphZoomIn, L"", L""},
         {VB_NONE, 0, L"", L""},
         {VB_BASKET, kGlyphBasket, basket, L""},
+        {VB_TEXT, kGlyphLetter, L"Text", L""},
         {VB_COPY, kGlyphCopy,
          v.copyPath.empty() ? L"Copy to other pane" : L"Copy to ",
          v.copyPath.empty() ? L"" : ViewerFolderLabel()},
@@ -29076,6 +30276,7 @@ void DrawViewerHints() {
         {{L"Shift+R"}, L"Rotate left", 6},
         {{L"1"}, L"Actual size", 5},
         {{L"B"}, L"Basket", 3},
+        {{L"T"}, L"Text", 2},
         {{L"Del"}, L"Delete", 7},
         {{L"Wheel"}, L"Zoom", 8},
         {{L"Space", L"Esc"}, L"Close", 0},
@@ -29178,6 +30379,7 @@ void DrawViewerHoverTip() {
                                                    : L"Put in the basket";
             key = L"B";
             break;
+        case VB_TEXT: text = L"Copy text from this picture"; key = L"T"; break;
         case VB_COPY:
             text = v.copyPath.empty()
                        ? L"The other pane has to show a folder to copy to"
@@ -29378,6 +30580,7 @@ void RunViewerButton(int button) {
             }
             break;
         case VB_BASKET: ToggleViewerBasket(); break;
+        case VB_TEXT: CopyTextInViewer(); break;
         case VB_COPY: CopyViewerPhoto(); break;
         case VB_DELETE: DeleteViewerPhoto(); break;
         case VB_CLOSE: CloseViewer(); break;
@@ -29444,6 +30647,7 @@ bool OnViewerKey(WPARAM key, bool repeated) {
         case '0':
         case VK_NUMPAD0: RunViewerButton(VB_FIT); return true;
         case 'B': ToggleViewerBasket(); return true;
+        case 'T': CopyTextInViewer(); return true;
         case VK_F7: CopyViewerPhoto(); return true;
         case VK_DELETE:
             if (!shift) {
@@ -30030,6 +31234,13 @@ bool HandleAppKeys(const MSG& msg) {
         CopySelectedPaths(pane);
         return true;
     }
+    if (ctrl && shift && !alt && key == 'T' && !inTextBox &&
+        PaneFromWindow(msg.hwnd)) {
+        if (!(msg.lParam & 0x40000000)) {  // Not again while it's held down
+            CopyTextFromPictures(SelectedPaths(pane));
+        }
+        return true;
+    }
     // Ctrl+`: the key left of 1, whatever the keyboard layout calls it.
     if (ctrl && !alt && ((msg.lParam >> 16) & 0x1FF) == 0x29) {
         if (!(msg.lParam & 0x40000000)) {  // Not again while it's held down
@@ -30287,6 +31498,12 @@ bool RegisterClasses() {
     }
     conflict.lpfnWndProc = CompareWndProc;
     conflict.lpszClassName = kCompareClass;
+    if (!RegisterClassExW(&conflict)) {
+        return false;
+    }
+    conflict.style = CS_DBLCLKS;
+    conflict.lpfnWndProc = PictureTextWndProc;
+    conflict.lpszClassName = kPictureTextClass;
     return RegisterClassExW(&conflict) != 0;
 }
 

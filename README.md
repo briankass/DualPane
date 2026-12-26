@@ -373,6 +373,8 @@ right-click menu. It fills the screen DualPane is on.
   as with the right-click menu's Rotate.
 * **Basket:** B adds the photo to the [basket](#basket) or takes it out. Photos
   that are in it have a checkmark in the strip.
+* **Text** shows the text in the photo, to copy it: the button or T. See
+  [Copying text from pictures](#copying-text-from-pictures).
 * **Copy to** the other pane's folder: the button or F7.
 * **Delete** moves the photo to the Recycle Bin and shows the next one.
 * **Ctrl+Z** undoes the last rotation, deletion or copy.
@@ -380,6 +382,23 @@ right-click menu. It fills the screen DualPane is on.
 
 The buttons fade away when the mouse is still. Videos are skipped. HEIC, AVIF
 and raw photos need Windows' own extensions for them, from the Microsoft Store.
+
+## Copying text from pictures
+
+Right-click a picture and choose **Copy text from picture**, or press
+Ctrl+Shift+T. A window shows the picture with the text in it beside it.
+
+* **Copy a part:** click a word in the picture, drag over several, or
+  double-click for the whole line. Or select in the text. Then **Copy selected**
+  or Ctrl+C.
+* **Copy all** copies everything, and **Save as text file** saves it.
+* **Fix mistakes** in the text before copying. The picture isn't changed.
+* **Several pictures:** select them first. Their text comes in one list, each
+  with its file's name above it. The arrows go through the pictures.
+
+It uses the text reader that's part of Windows. The pictures stay on this PC. It
+reads the languages you've added in Windows, and works best with print, signs
+and screenshots. Handwriting and blurry or dark photos are harder.
 
 ## Converting files
 
