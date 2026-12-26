@@ -13,6 +13,7 @@ on:
       - "src/file_check.h"
       - "src/file_locks.h"
       - "src/folder_sizes.h"
+      - "src/inbox_sort.h"
       - "src/photo_dates.h"
       - "src/similar_photos.h"
       - "src/text_fixes.h"
@@ -41,13 +42,17 @@ jobs:
       - name: Build the photo and video tests
         shell: bash
         run: |
-          for name in photo_dates similar_photos video_trim video_join text_fixes; do
+          for name in photo_dates similar_photos video_trim video_join text_fixes inbox_sort; do
             g++ -std=c++20 -O1 -Wall tests/${name}_test.cpp -o ${name}_test.exe -static
           done
       - name: Dates of photos
         if: ${{ !cancelled() }}
         shell: bash
         run: ./photo_dates_test.exe
+      - name: Kinds of files from a phone
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ./inbox_sort_test.exe
       - name: Corrections to text
         if: ${{ !cancelled() }}
         shell: bash

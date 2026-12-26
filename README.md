@@ -326,17 +326,35 @@ Files sent from a phone with Quick Share land in a folder on the PC: Downloads,
 unless you changed it in Quick Share's settings. The **Quick Share** button at
 the top right shows how many new files have arrived, like **Quick Share (3)**.
 
-* **Click it** to open that folder in the active pane with the new files
-  selected. Then press F8, or use Move on the right-click menu, to move them to
-  the other pane.
-* **Right-click it** for **Move the new files to the other pane** (one click),
-  **Mark as seen**, and **Change folder** if Quick Share saves somewhere else.
-  If `Downloads\Quick Share` exists, DualPane uses it automatically.
+* **Click it** for a menu with the newest files. **Sort into folders** sends
+  them where they belong (see below), **Open and select the new files** shows
+  them in the active pane, and **Move the new files to the other pane** moves
+  them in one go. Click one of the files to go to it.
+* The menu also has **Mark as seen**, and **Change folder** if Quick Share saves
+  somewhere else. If `Downloads\Quick Share` exists, DualPane uses it
+  automatically.
 * Files count as new once they arrive after you last opened them with the
   button. Anything else that lands in that folder, such as browser downloads,
   counts too.
 * To hide the button, right-click it and choose **Hide this button**. The ⋯
   menu brings it back.
+
+### Sorting files from your phone
+
+**Sort into folders** shows every new file and where it will go: photos to
+`Pictures\From phone\2026\December`, videos to `Videos\From phone`, and music
+and documents to folders like that too. Everything else stays. Uncheck a file to
+leave it, or click a group's folder to pick another one. Nothing moves until you
+choose **Move them**. A file whose name is taken there is kept as
+`name (2).jpg`, and the note that says what was sorted has an **Undo** button.
+
+* **Sorting folders** on the menu sets the folder for each kind of file, and
+  whether photos get a folder for each month.
+* **Sort new files by themselves while DualPane is open** does all this without
+  asking. Files wait until they have fully arrived. It's off until you turn it
+  on, and only works when Quick Share has a folder of its own, so that browser
+  downloads are never moved.
+* **Sort everything in the folder** also sorts the files you've already seen.
 
 ## Renaming several items at once
 
