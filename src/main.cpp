@@ -20480,6 +20480,9 @@ struct SortPopup {
     HWND show = nullptr;
     HWND undo = nullptr;
     HWND close = nullptr;
+    int dpi = 0;  // Of the screen it's on, and a bit larger
+    HFONT textFont = nullptr;
+    HFONT iconFont = nullptr;
     HFONT headingFont = nullptr;
     HICON icon = nullptr;
     std::wstring heading;
@@ -20495,6 +20498,62 @@ struct SortPopup {
     int request = 0;
     ULONGLONG showAt = 0;  // At the latest, without the pictures
 } g_sortPopup;
+
+// While this exists, sizes and fonts are the popup's: DualPane's own window
+// can be on a screen with another zoom.
+struct PopupScale {
+    int dpi = g.dpi;
+    HFONT textFont = g.textFont;
+    HFONT iconFont = g.iconFont;
+    PopupScale() {
+        g.dpi = g_sortPopup.dpi;
+        g.textFont = g_sortPopup.textFont;
+        g.iconFont = g_sortPopup.iconFont;
+    }
+    ~PopupScale() {
+        g.dpi = dpi;
+        g.textFont = textFont;
+        g.iconFont = iconFont;
+    }
+    PopupScale(const PopupScale&) = delete;
+    PopupScale& operator=(const PopupScale&) = delete;
+};
+
+// Finds the zoom of the main screen, where the popup goes.
+void UpdatePopupScale() {
+    SortPopup& popup = g_sortPopup;
+    if (IsWindowVisible(popup.window)) {
+        return;
+    }
+    SetWindowPos(popup.window, nullptr, 0, 0, 1, 1,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    int dpi = MulDiv(GetDpiForWindow(popup.window), 6, 5);
+    if (dpi == popup.dpi || dpi <= 0) {
+        return;
+    }
+    popup.dpi = dpi;
+    for (HFONT* font : {&popup.textFont, &popup.iconFont, &popup.headingFont}) {
+        if (*font) {
+            DeleteObject(*font);
+        }
+    }
+    LOGFONTW font = {};
+    GetObjectW(g.iconFont, sizeof(font), &font);
+    font.lfHeight = MulDiv(font.lfHeight, dpi, g.dpi);
+    popup.iconFont = CreateFontIndirectW(&font);
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfHeight = MulDiv(font.lfHeight, dpi, g.dpi);
+    popup.textFont = CreateFontIndirectW(&font);
+    font.lfWeight = FW_SEMIBOLD;
+    font.lfHeight = MulDiv(font.lfHeight, 8, 7);
+    popup.headingFont = CreateFontIndirectW(&font);
+    if (popup.icon) {
+        DestroyIcon(popup.icon);
+    }
+    PopupScale scale;
+    popup.icon = static_cast<HICON>(LoadImageW(g.instance, MAKEINTRESOURCEW(1),
+                                               IMAGE_ICON, S(20), S(20), 0));
+}
 
 void UndoInboxSort();
 
@@ -20558,6 +20617,7 @@ void LoadPopupPicture(PopupPicture& picture, int side, COLORREF back) {
 
 // Works out where everything in the popup goes, and its size.
 void LayoutSortPopup() {
+    PopupScale scale;
     SortPopup& popup = g_sortPopup;
     bool sorted = !g_sortNote.moved.empty();
     bool several = g_sortNote.moved.size() > 1;
@@ -20584,8 +20644,12 @@ void LayoutSortPopup() {
         if (!several) {
             // All of it, as wide as fits
             const SIZE& size = popup.pictures[0].size;
+            RECT work = {};
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+            int highest = std::min(
+                S(250), static_cast<int>(work.bottom - work.top) - S(230));
             height = std::clamp(MulDiv(inner, size.cy, std::max(1L, size.cx)),
-                                S(110), S(230));
+                                S(110), std::max(S(110), highest));
         }
         int gap = S(8);
         int each = (inner - gap * (count - 1)) / count;
@@ -20657,6 +20721,7 @@ bool FindNotification(const RECT& mine, RECT& found) {
 // The corner of the main screen, or above or beside a notification that's
 // there. `start`: from the corner, or else only out of the way.
 void PlaceSortPopup(bool start) {
+    PopupScale scale;
     SortPopup& popup = g_sortPopup;
     RECT work = {};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
@@ -20724,6 +20789,7 @@ bool CanShowSortPopup() {
 bool MakeSortPopup() {
     SortPopup& popup = g_sortPopup;
     if (popup.window) {
+        UpdatePopupScale();
         return true;
     }
     // Without an owner, or it would hide when DualPane is minimized.
@@ -20746,13 +20812,7 @@ bool MakeSortPopup() {
     SetPropW(popup.open, L"primary", reinterpret_cast<HANDLE>(1));
     SetPropW(popup.open, L"filled", reinterpret_cast<HANDLE>(1));
     SetPropW(popup.show, L"filled", reinterpret_cast<HANDLE>(1));
-    LOGFONTW font = {};
-    GetObjectW(g.textFont, sizeof(font), &font);
-    font.lfWeight = FW_SEMIBOLD;
-    font.lfHeight = MulDiv(font.lfHeight, 8, 7);
-    popup.headingFont = CreateFontIndirectW(&font);
-    popup.icon = static_cast<HICON>(LoadImageW(g.instance, MAKEINTRESOURCEW(1),
-                                               IMAGE_ICON, S(20), S(20), 0));
+    UpdatePopupScale();
     return true;
 }
 
@@ -20825,7 +20885,7 @@ void ShowSortPopup() {
     if (visible) {  // More came; keeps the pictures it has until then
         RevealSortPopup();
     }
-    int side = loading->pictures.size() == 1 ? S(400) : S(240);
+    int side = MulDiv(loading->pictures.size() == 1 ? 400 : 240, popup.dpi, 96);
     std::thread([window = popup.window, side, back = g.colors.editBackground,
                  loading = std::move(loading)]() mutable {
         HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -20897,6 +20957,7 @@ void OpenSortedFile(std::wstring path) {
 }
 
 void PaintSortPopup(HDC dc, const RECT& rc) {
+    PopupScale scale;
     const SortPopup& popup = g_sortPopup;
     FillRect(dc, &rc, g.barBrush);
     SetBkMode(dc, TRANSPARENT);
@@ -21033,9 +21094,11 @@ LRESULT CALLBACK SortPopupProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             EndPaint(hWnd, &ps);
             return 0;
         }
-        case WM_DRAWITEM:
+        case WM_DRAWITEM: {
+            PopupScale scale;
             DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
+        }
         case kPopupPictures: {
             std::unique_ptr<PopupLoaded> loaded(
                 reinterpret_cast<PopupLoaded*>(lParam));

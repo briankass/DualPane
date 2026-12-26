@@ -357,8 +357,10 @@ choose **Move them**. A file whose name is taken there is kept as
 * **Show a popup when files are sorted** says so in the corner of the screen,
   also when DualPane is minimized: a preview, the folder the files are in now,
   and **Open**, **Show in DualPane** and **Undo**. Quick Share's own popup still
-  names the folder they were in before. To see only DualPane's, turn off Quick
-  Share in Windows' Settings > System > Notifications.
+  names the folder they were in before. To see only DualPane's, sign in to
+  Quick Share with the same Google account as on the phone, so that it no longer
+  asks to accept files, and then turn it off in Windows' Settings > System >
+  Notifications. Its question to accept a file is a notification, too.
 * **Sort everything in the folder** also sorts the files you've already seen.
 
 ## Renaming several items at once
