@@ -45,6 +45,7 @@
 #include "file_check.h"
 #include "file_locks.h"
 #include "folder_sizes.h"
+#include "history.h"
 #include "inbox_sort.h"
 #include "photo_dates.h"
 #include "picture_text.h"
@@ -148,6 +149,8 @@ enum : UINT {
     IDM_SIMILAR,
     IDM_SIZES,
     IDM_SORT_PHOTOS,
+    IDM_HISTORY,
+    IDM_UNDO_LAST,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -500,6 +503,12 @@ void ShowFindSimilar();
 void ShowOpenFolderSizes();
 void SortOpenFolderPhotos();
 void TidyAfterUndo();
+Pane* PaneFromWindow(HWND hWnd);
+void ShowHistory();
+void UndoLastInHistory();
+std::wstring LastInHistoryName();
+bool DeleteSelection(Pane* pane);
+bool PasteFiles(Pane* pane);
 void AutoSortInbox();
 bool ViewerIsOpen();
 std::wstring ShortName(const std::wstring& name, size_t longest);
@@ -1964,6 +1973,228 @@ bool CompareClashes(const std::vector<Clash>& clashes,
                     bool move,
                     std::vector<ConflictChoice>& choices);
 
+////////////////////////////////////////////////////////////////////////////////
+// Keeping a history of what was done (the window for it is further down)
+
+std::wstring Widen(const std::string& text);
+std::string Narrow(const std::wstring& text);
+ULONGLONG NowFileTime();
+bool SamePath(const std::wstring& a, const std::wstring& b);
+
+// Hears from Windows what it did with each file: where it really went, also
+// when a question was asked meanwhile.
+class HistorySink final : public IFileOperationProgressSink {
+   public:
+    std::vector<history::Event> events;
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IFileOperationProgressSink) {
+            *ppv = static_cast<IFileOperationProgressSink*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override {
+        return InterlockedIncrement(&references_);
+    }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG left = InterlockedDecrement(&references_);
+        if (!left) {
+            delete this;
+        }
+        return left;
+    }
+
+    IFACEMETHODIMP StartOperations() override { return S_OK; }
+    IFACEMETHODIMP FinishOperations(HRESULT) override { return S_OK; }
+    IFACEMETHODIMP PreRenameItem(DWORD, IShellItem*, LPCWSTR) override {
+        return S_OK;
+    }
+    IFACEMETHODIMP PostRenameItem(DWORD, IShellItem* item, LPCWSTR, HRESULT hr,
+                                  IShellItem* result) override {
+        Add(item, hr, result);
+        return S_OK;
+    }
+    IFACEMETHODIMP PreMoveItem(DWORD, IShellItem* item, IShellItem* folder,
+                               LPCWSTR name) override {
+        LookAt(item, folder, name);
+        return S_OK;
+    }
+    IFACEMETHODIMP PostMoveItem(DWORD, IShellItem* item, IShellItem*, LPCWSTR,
+                                HRESULT hr, IShellItem* result) override {
+        Add(item, hr, result);
+        return S_OK;
+    }
+    IFACEMETHODIMP PreCopyItem(DWORD, IShellItem* item, IShellItem* folder,
+                               LPCWSTR name) override {
+        LookAt(item, folder, name);
+        return S_OK;
+    }
+    IFACEMETHODIMP PostCopyItem(DWORD, IShellItem* item, IShellItem*, LPCWSTR,
+                                HRESULT hr, IShellItem* result) override {
+        Add(item, hr, result);
+        return S_OK;
+    }
+    IFACEMETHODIMP PreDeleteItem(DWORD, IShellItem*) override { return S_OK; }
+    IFACEMETHODIMP PostDeleteItem(DWORD, IShellItem* item, HRESULT hr,
+                                  IShellItem* result) override {
+        Add(item, hr, result);  // Without a result if it's gone for good
+        return S_OK;
+    }
+    IFACEMETHODIMP PreNewItem(DWORD, IShellItem*, LPCWSTR) override {
+        return S_OK;
+    }
+    IFACEMETHODIMP PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD,
+                               HRESULT, IShellItem*) override {
+        return S_OK;
+    }
+    IFACEMETHODIMP UpdateProgress(UINT, UINT) override { return S_OK; }
+    IFACEMETHODIMP ResetTimer() override { return S_OK; }
+    IFACEMETHODIMP PauseTimer() override { return S_OK; }
+    IFACEMETHODIMP ResumeTimer() override { return S_OK; }
+
+   private:
+    // What has the new name before the file gets there.
+    void LookAt(IShellItem* item, IShellItem* folder, LPCWSTR name) {
+        if (!item || !folder) {
+            return;
+        }
+        std::wstring from = FileSystemPath(item);
+        std::wstring to = FileSystemPath(folder);
+        if (from.empty() || to.empty()) {
+            return;
+        }
+        if (to.back() != L'\\') {
+            to += L'\\';
+        }
+        to += name && *name ? name : PathFindFileNameW(from.c_str());
+        before_[from] = {to, GetFileAttributesW(to.c_str())};
+    }
+
+    void Add(IShellItem* item, HRESULT hr, IShellItem* result) {
+        constexpr HRESULT kSkippedByUser = 0x00270005;
+        if (!item) {
+            return;
+        }
+        history::Event event;
+        event.item.from = FileSystemPath(item);
+        auto found = before_.find(event.item.from);
+        std::pair<std::wstring, DWORD> before = {L"", INVALID_FILE_ATTRIBUTES};
+        if (found != before_.end()) {
+            before = std::move(found->second);
+            before_.erase(found);
+        }
+        if (FAILED(hr) || hr == kSkippedByUser || !result) {
+            return;
+        }
+        event.item.to = FileSystemPath(result);
+        DWORD attributes = GetFileAttributesW(event.item.to.c_str());
+        event.item.folder = attributes != INVALID_FILE_ATTRIBUTES &&
+                            (attributes & FILE_ATTRIBUTE_DIRECTORY);
+        if (before.second != INVALID_FILE_ATTRIBUTES &&
+            _wcsicmp(before.first.c_str(), event.item.to.c_str()) == 0 &&
+            _wcsicmp(before.first.c_str(), event.item.from.c_str()) != 0) {
+            event.merged = event.item.folder;
+            event.item.replaced = !event.item.folder;
+        }
+        events.push_back(std::move(event));
+    }
+
+    ~HistorySink() = default;
+    LONG references_ = 1;
+    std::map<std::wstring, std::pair<std::wstring, DWORD>> before_;
+};
+
+// Call this before the operation, and AddHistory with it afterwards.
+ComPtr<HistorySink> WatchOperation(IFileOperation* operation) {
+    ComPtr<HistorySink> sink;
+    *sink.Put() = new HistorySink;
+    DWORD cookie = 0;
+    operation->Advise(sink.Get(), &cookie);
+    return sink;
+}
+
+std::wstring HistoryPath() {
+    return ParentPath(g.iniPath) + L"\\DualPaneHistory.txt";
+}
+
+std::vector<history::Entry> LoadHistory() {
+    std::string data;
+    HANDLE file = CreateFileW(HistoryPath().c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    LARGE_INTEGER size = {};
+    if (GetFileSizeEx(file, &size) && size.QuadPart < 256 * 1024 * 1024) {
+        data.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        if (!ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read,
+                      nullptr)) {
+            read = 0;
+        }
+        data.resize(read);
+    }
+    CloseHandle(file);
+    return history::Read(Widen(data));
+}
+
+bool SaveHistory(std::vector<history::Entry>& entries) {
+    history::Trim(entries, NowFileTime());
+    std::wstring path = HistoryPath();
+    if (entries.empty()) {
+        return DeleteFileW(path.c_str()) ||
+               GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    // First next to it, so that the old one stays if this doesn't work.
+    std::wstring partial = path + L".new";
+    std::string data = Narrow(history::Write(entries));
+    HANDLE file = CreateFileW(partial.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()),
+                        &written, nullptr) &&
+              written == data.size();
+    CloseHandle(file);
+    ok = ok && MoveFileExW(partial.c_str(), path.c_str(),
+                           MOVEFILE_REPLACE_EXISTING);
+    if (!ok) {
+        DeleteFileW(partial.c_str());
+    }
+    return ok;
+}
+
+void AddHistoryItems(history::Kind kind, std::vector<history::Item> items,
+                     const std::vector<std::wstring>& folders = {}) {
+    if (items.empty()) {
+        return;
+    }
+    std::vector<history::Entry> entries = LoadHistory();
+    history::Entry entry;
+    entry.id = entries.empty() ? 1 : entries.back().id + 1;
+    entry.time = NowFileTime();
+    entry.kind = kind;
+    entry.count = items.size();
+    entry.folders = folders;
+    if (items.size() <= history::kMostItems) {
+        entry.items = std::move(items);
+    }
+    entries.push_back(std::move(entry));
+    SaveHistory(entries);
+}
+
+void AddHistory(history::Kind kind, const ComPtr<HistorySink>& sink,
+                const std::vector<std::wstring>& folders = {}) {
+    AddHistoryItems(kind, history::ItemsOf(sink->events), folders);
+}
+
+
 // Where files put in this folder go on disk. For a library, like Pictures,
 // that's one of the folders in it. Empty if it isn't on disk.
 std::wstring SaveFolderPath(PCIDLIST_ABSOLUTE pidl) {
@@ -2226,7 +2457,9 @@ void TransferItems(IShellItemArray* selection,
     if (FAILED(hr)) {
         return;
     }
+    ComPtr<HistorySink> sink = WatchOperation(operation.Get());
     operation->PerformOperations();
+    AddHistory(move ? history::Kind::Moved : history::Kind::Copied, sink);
     if (!move) {
         return;
     }
@@ -5167,7 +5400,9 @@ void RunSync(const SyncDialog& dialog) {
         }
     }
     if (any) {
+        ComPtr<HistorySink> sink = WatchOperation(operation.Get());
         operation->PerformOperations();
+        AddHistory(history::Kind::Synced, sink);
     }
 }
 
@@ -7774,6 +8009,18 @@ void ShowMoreMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_JUMP, L"Find a folder or file\tCtrl+P");
     AppendMenuW(menu, MF_STRING, IDM_RECENT, L"Recent files");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_HISTORY, L"History\tCtrl+H");
+    std::wstring last = LastInHistoryName();
+    if (!last.empty()) {
+        for (size_t at = 0; (at = last.find(L'&', at)) != std::wstring::npos;
+             at += 2) {
+            last.insert(at, 1, L'&');  // Or it would underline a letter
+        }
+        AppendMenuW(menu, MF_STRING, IDM_UNDO_LAST,
+                    (L"Undo \"" + last + L"\"").c_str());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuItem(menu, IDM_SHOW_INBOX, L"Show the Quick Share button",
                    g.showInbox, false);
     AppendTerminalMenu(menu, ActivePane());
@@ -7827,6 +8074,12 @@ void ShowMoreMenu() {
             break;
         case IDM_RECENT:
             ShowRecentFiles(ActivePane());
+            break;
+        case IDM_HISTORY:
+            ShowHistory();
+            break;
+        case IDM_UNDO_LAST:
+            UndoLastInHistory();
             break;
         case IDM_DUPLICATES:
             ShowFindDuplicates();
@@ -9354,6 +9607,9 @@ bool ShowFolderMenu(Pane* pane,
     view->GetWindow(&viewWindow);
     if (button.action == TopAction::Refresh) {
         Refresh(pane);
+    } else if (button.action == TopAction::Paste && command &&
+               PasteFiles(pane)) {
+        // Done
     } else if (command >= kClassicFirst && command <= kClassicLast) {
         bool creates = std::any_of(
             newEntries.begin(), newEntries.end(),
@@ -9799,6 +10055,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
             TransferSelection(true);
         } else if (button.action == TopAction::Copy && rightClick) {
             TransferSelection(false);
+        } else if (button.action == TopAction::Delete && !IsKeyDown(VK_SHIFT) &&
+                   DeleteSelection(pane)) {
+            // Done
         } else if (button.classicId) {
             InvokeClassicCommand(contextMenu.Get(), owner, button.classicId,
                                  pt);
@@ -13766,7 +14025,9 @@ bool ShowBatchRename(Pane* pane) {
             if (queued > 0) {
                 {
                     PreviewPause pause;  // It can't rename a previewed file
+                    ComPtr<HistorySink> sink = WatchOperation(operation.Get());
                     operation->PerformOperations();
+                    AddHistory(history::Kind::Renamed, sink);
                 }
                 OfferWhatsUsing(sources, nullptr);
             }
@@ -18137,7 +18398,10 @@ bool RemoveDuplicates(std::vector<duplicates::Group>& groups,
                 forGood.clear();
             }
         }
-        duplicates::DeleteFiles(g.main, recycle, true);
+        ComPtr<HistorySink> sink;
+        *sink.Put() = new HistorySink;
+        duplicates::DeleteFiles(g.main, recycle, true, sink.Get());
+        AddHistory(history::Kind::Deleted, sink);
         duplicates::DeleteFiles(g.main, forGood, false);
         for (const std::vector<std::wstring>* list : {&recycle, &forGood}) {
             for (const std::wstring& path : *list) {
@@ -19883,8 +20147,9 @@ struct FileMove {
 // Moves files into folders, and makes those that aren't there yet. Afterwards
 // `moves` has the ones that moved, with their new names. `quiet` leaves out
 // files that can't be moved, without a question or a message. Returns false if
-// it was called off.
-bool MoveFilesIntoFolders(std::vector<FileMove>& moves, bool quiet) {
+// it was called off. `kind` is for the history; Count keeps it out of it.
+bool MoveFilesIntoFolders(std::vector<FileMove>& moves, bool quiet,
+                          history::Kind kind) {
     PreviewPause pause;  // It can't move a previewed file
     std::vector<std::wstring> paths;
     for (const FileMove& move : moves) {
@@ -19960,11 +20225,15 @@ bool MoveFilesIntoFolders(std::vector<FileMove>& moves, bool quiet) {
             queued++;
         }
     }
+    ComPtr<HistorySink> sink = WatchOperation(operation.Get());
     if (queued > 0) {
         operation->PerformOperations();
     }
     // If it was stopped halfway, folders can be empty.
     RemoveEmptyFolders(made);
+    if (kind != history::Kind::Count) {
+        AddHistory(kind, sink, made);
+    }
     std::erase_if(moves, [](const FileMove& move) {
         return GetFileAttributesW(move.path.c_str()) !=
                    INVALID_FILE_ATTRIBUTES ||
@@ -19993,7 +20262,7 @@ void MovePhotos(Pane* pane, const PhotosDialog& dialog) {
             moves.push_back({file.path, PhotoTarget(dialog, file), L""});
         }
     }
-    if (MoveFilesIntoFolders(moves, false)) {
+    if (MoveFilesIntoFolders(moves, false, history::Kind::SortedPhotos)) {
         FocusView(pane);
     }
 }
@@ -20147,6 +20416,8 @@ bool HandlePhotosCommand(UINT command,
 
 constexpr WCHAR kInboxSortClass[] = L"DualPaneInboxSort";
 constexpr WCHAR kSortFoldersClass[] = L"DualPaneSortFolders";
+constexpr WCHAR kHistoryClass[] = L"DualPaneHistory";
+constexpr WCHAR kHistoryListClass[] = L"DualPaneHistoryList";
 constexpr WCHAR kSortNoteClass[] = L"DualPaneSortNote";
 
 using inboxsort::Group;
@@ -20353,8 +20624,11 @@ struct SortNote {
     std::wstring text;
     std::vector<FileMove> moved;
     std::vector<std::wstring> folders;  // Made for them
+    bool redo = false;  // The button does again what the history undid
     ULONGLONG until = 0;
 } g_sortNote;
+
+bool RedoHistory(HWND owner);
 
 void PlaceSortNote() {
     SortNote& note = g_sortNote;
@@ -20392,9 +20666,11 @@ void HideSortNote() {
     }
     note.moved.clear();
     note.folders.clear();
+    note.redo = false;
 }
 
-void ShowSortNote(const std::wstring& heading, const std::wstring& text) {
+void ShowSortNote(const std::wstring& heading, const std::wstring& text,
+                  bool redo = false) {
     SortNote& note = g_sortNote;
     if (!note.window) {
         note.window = CreateWindowExW(
@@ -20405,13 +20681,18 @@ void ShowSortNote(const std::wstring& heading, const std::wstring& text) {
             return;
         }
         StyleDialogWindow(note.window, true);
-        note.undo = CreateButton(note.window, 1, kGlyphUndo, L"Undo",
-                                 L"Put them back where they were");
+        note.undo = CreateButton(note.window, 1, kGlyphUndo, L"Undo", nullptr);
     }
+    note.redo = redo;
+    SetWindowTextW(note.undo, redo ? L"Redo" : L"Undo");
+    SetPropW(note.undo, L"glyph",
+             reinterpret_cast<HANDLE>(
+                 static_cast<UINT_PTR>(redo ? 0xE7A6 : kGlyphUndo)));
     note.heading = heading;
     note.text = text;
-    ShowWindow(note.undo, note.moved.empty() ? SW_HIDE : SW_SHOWNA);
-    note.until = GetTickCount64() + (note.moved.empty() ? 5000 : 15000);
+    bool button = redo || !note.moved.empty();
+    ShowWindow(note.undo, button ? SW_SHOWNA : SW_HIDE);
+    note.until = GetTickCount64() + (button ? 15000 : 5000);
     if (IsWindowVisible(g.main) && !IsIconic(g.main)) {
         ShowWindow(note.window, SW_SHOWNOACTIVATE);
     }
@@ -21218,7 +21499,7 @@ void UndoInboxSort() {
     // They'd only be sorted again.
     g_inboxSort.settings.since = NowFileTime();
     SaveInboxSort();
-    MoveFilesIntoFolders(back, false);
+    MoveFilesIntoFolders(back, false, history::Kind::Count);
     RemoveEmptyFolders(folders);
     g_inboxSort.busy = false;
     CheckInbox(true);
@@ -21286,7 +21567,7 @@ LRESULT CALLBACK SortNoteProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             DrawGlyph(dc, note.moved.empty() ? kGlyphUndo : kGlyphCheck,
                       g.iconFont, glyph, g.colors.accent);
             int right = rc.right - S(14);
-            if (!note.moved.empty()) {
+            if (note.redo || !note.moved.empty()) {
                 right -= LabelButtonWidth(note.undo) + S(8);
             }
             HGDIOBJ old = SelectObject(dc, g.textFont);
@@ -21311,7 +21592,14 @@ LRESULT CALLBACK SortNoteProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             return TRUE;
         case WM_COMMAND:
             if (LOWORD(wParam) == 1 && HIWORD(wParam) == BN_CLICKED) {
-                UndoInboxSort();
+                if (note.redo) {
+                    HideSortNote();
+                    if (IsWindowEnabled(g.main)) {
+                        RedoHistory(g.main);
+                    }
+                } else {
+                    UndoInboxSort();
+                }
                 return 0;
             }
             break;
@@ -22166,7 +22454,8 @@ void ShowInboxSort(bool all) {
                                  L""});
             }
         }
-        if (MoveFilesIntoFolders(moves, false) && !moves.empty()) {
+        if (MoveFilesIntoFolders(moves, false, history::Kind::SortedInbox) &&
+            !moves.empty()) {
             if (!arriving) {  // The rest was seen in the window
                 g.inboxSeen = std::max(newest, g.inboxSeen);
                 SaveInboxSettings();
@@ -22236,7 +22525,7 @@ void AutoSortInbox() {
     }
     state.busy = true;
     std::vector<FileMove> tried = moves;
-    MoveFilesIntoFolders(moves, true);
+    MoveFilesIntoFolders(moves, true, history::Kind::SortedInbox);
     for (const FileMove& move : tried) {
         if (GetFileAttributesW(move.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
             state.stuck.insert(move.path);
@@ -22248,6 +22537,1670 @@ void AutoSortInbox() {
     }
     state.busy = false;
     CheckInbox(true);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// History: undoing what was done, also long after it
+//
+// Ctrl+Z is Windows' own and only goes back from the last thing. This list has
+// all that DualPane did, and each can be undone by itself.
+
+bool FileExists(const std::wstring& path) {
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+ComPtr<IShellItem> ItemFromPath(const std::wstring& path) {
+    ComPtr<IShellItem> item;
+    SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.Put()));
+    return item;
+}
+
+struct PathPair {
+    std::wstring from;
+    std::wstring to;
+};
+
+using TakenNames = std::map<std::wstring, std::set<std::wstring>>;
+
+// Moves and renames files, giving those whose name is taken a number. Returns
+// where each is now, or nothing for those that couldn't be moved, and adds the
+// folders it had to make.
+std::vector<std::wstring> MoveFilesTo(const std::vector<PathPair>& moves,
+                                      HWND owner,
+                                      std::vector<std::wstring>& made) {
+    std::vector<std::wstring> results(moves.size());
+    ComPtr<IFileOperation> operation;
+    if (moves.empty() ||
+        FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(operation.Put())))) {
+        return results;
+    }
+    PreviewPause pause;
+    operation->SetOwnerWindow(owner);
+    operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR |
+                                 kFofxAddUndoRecord);
+    TakenNames taken;
+    std::set<std::wstring> leaving;  // Their names become free
+    for (const PathPair& move : moves) {
+        leaving.insert(LowerText(move.from));
+    }
+    int queued = 0;
+    // The last first: files renamed to each other's names go back the way
+    // they came.
+    for (size_t i = moves.size(); i-- > 0;) {
+        const PathPair& move = moves[i];
+        std::wstring folder = FolderOf(move.to);
+        std::wstring name = FileNameOf(move.to);
+        ComPtr<IShellItem> item = ItemFromPath(move.from);
+        if (!item || !MakeFolders(folder, made)) {
+            continue;
+        }
+        std::set<std::wstring>& names = taken[LowerText(folder)];
+        bool free = !names.count(LowerText(name)) &&
+                    (!FileExists(move.to) || leaving.count(LowerText(move.to)));
+        if (free) {
+            names.insert(LowerText(name));
+        } else {
+            name = NumberedName(folder, name, IsFolderPath(move.from), names);
+        }
+        if (SamePath(folder, FolderOf(move.from))) {
+            queued += SUCCEEDED(
+                operation->RenameItem(item.Get(), name.c_str(), nullptr));
+        } else if (ComPtr<IShellItem> into = ItemFromPath(folder)) {
+            queued += SUCCEEDED(operation->MoveItem(item.Get(), into.Get(),
+                                                    name.c_str(), nullptr));
+        }
+    }
+    ComPtr<HistorySink> sink = WatchOperation(operation.Get());
+    if (queued) {
+        operation->PerformOperations();
+    }
+    RemoveEmptyFolders(made);
+    std::map<std::wstring, std::wstring> went;
+    for (const history::Event& event : sink->events) {
+        went[LowerText(event.item.from)] = event.item.to;
+    }
+    for (size_t i = 0; i < moves.size(); i++) {
+        auto found = went.find(LowerText(moves[i].from));
+        if (found != went.end() && FileExists(found->second)) {
+            results[i] = found->second;
+        }
+    }
+    return results;
+}
+
+// Moves files to the Recycle Bin. Returns where they are in it, or nothing for
+// those that are still there; "gone" for those without a Recycle Bin.
+std::vector<std::wstring> RecycleFiles(const std::vector<std::wstring>& paths,
+                                       HWND owner) {
+    std::vector<std::wstring> results(paths.size());
+    PreviewPause pause;
+    ComPtr<HistorySink> sink;
+    *sink.Put() = new HistorySink;
+    duplicates::DeleteFiles(owner, paths, true, sink.Get());
+    std::map<std::wstring, std::wstring> went;
+    for (const history::Event& event : sink->events) {
+        went[LowerText(event.item.from)] = event.item.to;
+    }
+    for (size_t i = 0; i < paths.size(); i++) {
+        auto found = went.find(LowerText(paths[i]));
+        if (!FileExists(paths[i])) {
+            results[i] = found != went.end() ? found->second : L"gone";
+        }
+    }
+    return results;
+}
+
+// Takes files out of the Recycle Bin again. It keeps each under another name,
+// next to a note of what it was called: "$RABC123.jpg" and "$IABC123.jpg".
+std::vector<std::wstring> RestoreFiles(const std::vector<PathPair>& files,
+                                       std::vector<std::wstring>& made) {
+    std::vector<std::wstring> results(files.size());
+    TakenNames taken;
+    for (size_t i = 0; i < files.size(); i++) {
+        const PathPair& file = files[i];
+        std::wstring name = FileNameOf(file.from);
+        std::wstring folder = FolderOf(file.to);
+        if (name.compare(0, 2, L"$R") != 0 || !FileExists(file.from) ||
+            !MakeFolders(folder, made)) {
+            continue;
+        }
+        bool isFolder = IsFolderPath(file.from);
+        std::set<std::wstring>& names = taken[LowerText(folder)];
+        std::wstring target = file.to;
+        if (FileExists(target)) {
+            target = JoinPath(folder, NumberedName(folder, FileNameOf(target),
+                                                   isFolder, names));
+        }
+        if (!MoveFileExW(file.from.c_str(), target.c_str(),
+                         MOVEFILE_COPY_ALLOWED)) {
+            continue;
+        }
+        results[i] = target;
+        name[1] = L'I';
+        DeleteFileW(JoinPath(FolderOf(file.from), name).c_str());
+        SHChangeNotify(isFolder ? SHCNE_MKDIR : SHCNE_CREATE, SHCNF_PATHW,
+                       target.c_str(), nullptr);
+        SHChangeNotify(isFolder ? SHCNE_RMDIR : SHCNE_DELETE, SHCNF_PATHW,
+                       file.from.c_str(), nullptr);
+    }
+    RemoveEmptyFolders(made);
+    using UpdateIcon = void(WINAPI*)();
+    static const auto updateIcon =
+        reinterpret_cast<UpdateIcon>(reinterpret_cast<void*>(GetProcAddress(
+            GetModuleHandleW(L"shell32.dll"), "SHUpdateRecycleBinIcon")));
+    if (updateIcon) {
+        updateIcon();
+    }
+    return results;
+}
+
+// Whether something in a copy is newer than the copy.
+bool ChangedSince(const std::wstring& path, uint64_t time) {
+    time += 3 * 10000000ull;  // Drives with less exact times
+    auto newer = [time](const FILETIME& at) {
+        return (static_cast<uint64_t>(at.dwHighDateTime) << 32 |
+                at.dwLowDateTime) > time;
+    };
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        return false;
+    }
+    if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return newer(data.ftLastWriteTime) || newer(data.ftCreationTime);
+    }
+    ULONGLONG until = GetTickCount64() + 3000;
+    std::vector<std::wstring> folders = {path};
+    while (!folders.empty() && GetTickCount64() < until) {
+        std::wstring folder = std::move(folders.back());
+        folders.pop_back();
+        WIN32_FIND_DATAW found;
+        HANDLE find = FindFirstFileExW((folder + L"\\*").c_str(),
+                                       FindExInfoBasic, &found,
+                                       FindExSearchNameMatch, nullptr,
+                                       FIND_FIRST_EX_LARGE_FETCH);
+        if (find == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        bool changed = false;
+        do {
+            if (!wcscmp(found.cFileName, L".") ||
+                !wcscmp(found.cFileName, L"..")) {
+                continue;
+            }
+            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                changed = _wcsicmp(found.cFileName, L"desktop.ini") != 0 &&
+                          _wcsicmp(found.cFileName, L"Thumbs.db") != 0 &&
+                          (newer(found.ftLastWriteTime) ||
+                           newer(found.ftCreationTime));
+            } else if (!(found.dwFileAttributes &
+                         FILE_ATTRIBUTE_REPARSE_POINT)) {
+                folders.push_back(folder + L"\\" + found.cFileName);
+            }
+        } while (!changed && FindNextFileW(find, &found));
+        FindClose(find);
+        if (changed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// "lease.pdf" or "3 files"
+std::wstring HistoryCount(const history::Entry& entry) {
+    if (entry.items.size() == 1) {
+        const history::Item& item = entry.items[0];
+        return FileNameOf(entry.kind == history::Kind::Renamed ||
+                                  entry.kind == history::Kind::Deleted
+                              ? item.from
+                              : item.to);
+    }
+    size_t folders = std::count_if(
+        entry.items.begin(), entry.items.end(),
+        [](const history::Item& item) { return item.folder; });
+    if (folders == 0 && !entry.items.empty()) {
+        return CountLarge(entry.count, L"file", L"files");
+    }
+    return folders == entry.count ? CountLarge(entry.count, L"folder", L"folders")
+                                  : CountLarge(entry.count, L"item", L"items");
+}
+
+std::wstring HistoryTitle(const history::Entry& entry) {
+    std::wstring what = HistoryCount(entry);
+    switch (entry.kind) {
+        case history::Kind::Moved: return L"Moved " + what;
+        case history::Kind::Copied: return L"Copied " + what;
+        case history::Kind::Renamed: return L"Renamed " + what;
+        case history::Kind::Deleted: return L"Deleted " + what;
+        case history::Kind::Synced: return L"Synced " + what;
+        case history::Kind::SortedPhotos: return L"Sorted " + what + L" by date";
+        default: return L"Sorted " + what + L" from your phone";
+    }
+}
+
+// The folder all of these are in, or "4 folders".
+std::wstring HistoryPlace(const history::Entry& entry, bool before) {
+    std::set<std::wstring> folders;
+    std::wstring first;
+    for (const history::Item& item : entry.items) {
+        std::wstring folder = FolderOf(before ? item.from : item.to);
+        if (folders.insert(LowerText(folder)).second && first.empty()) {
+            first = folder;
+        }
+    }
+    return folders.size() == 1 ? ShortPlace(first)
+                               : CountLarge(folders.size(), L"folder", L"folders");
+}
+
+enum class HistoryState { CanUndo, Undone, Gone };
+
+// Looks at where the files are now: Ctrl+Z, or another program, may have
+// moved them.
+HistoryState StateOf(const history::Entry& entry, const history::Item& item) {
+    if (item.undone) {
+        return HistoryState::Undone;
+    }
+    if (FileExists(item.to)) {
+        return HistoryState::CanUndo;
+    }
+    return !history::MadeCopies(entry.kind) && FileExists(item.from)
+               ? HistoryState::Undone
+               : HistoryState::Gone;
+}
+
+HistoryState StateOf(const history::Entry& entry) {
+    int looked = 0;
+    bool undone = !entry.items.empty();
+    for (const history::Item& item : entry.items) {
+        HistoryState state = StateOf(entry, item);
+        if (state == HistoryState::CanUndo) {
+            return state;
+        }
+        undone = undone && state == HistoryState::Undone;
+        if (!item.undone && ++looked > 300) {
+            break;  // They're most likely all gone
+        }
+    }
+    return undone ? HistoryState::Undone : HistoryState::Gone;
+}
+
+// What was undone last, to do it again.
+struct HistoryRedo {
+    uint64_t entry = 0;
+    std::vector<size_t> items;
+    std::vector<std::wstring> now;  // Where each is after undoing it
+    std::vector<std::wstring> made;  // Folders that were made for them
+    std::wstring heading;
+    std::wstring text;
+} g_historyRedo;
+
+int AskInHistory(const std::wstring& heading, const std::wstring& body,
+                 std::vector<DialogButton> buttons, HWND owner) {
+    if (owner != g.main) {
+        EnableWindow(owner, FALSE);
+    }
+    int answer = ShowMessage(heading, body, std::move(buttons));
+    if (owner != g.main) {
+        EnableWindow(owner, TRUE);
+        EnableWindow(g.main, FALSE);
+        SetActiveWindow(owner);
+    }
+    return answer;
+}
+
+// The files are new again for the Quick Share folder, and would be sorted
+// again.
+void KeepFromSorting(const std::vector<std::wstring>& paths) {
+    std::wstring inbox = InboxFolder();
+    if (std::any_of(paths.begin(), paths.end(), [&](const std::wstring& path) {
+            return !path.empty() && SamePath(FolderOf(path), inbox);
+        })) {
+        g_inboxSort.settings.since = NowFileTime();
+        SaveInboxSort();
+        CheckInbox(true);
+    }
+}
+
+// Undoes these items of an entry. Asks first if it can't be done for all of
+// them. Returns whether anything was done.
+bool UndoHistory(uint64_t id, const std::vector<size_t>& chosen, HWND owner) {
+    if (g_inboxSort.busy) {
+        MessageBeep(MB_ICONINFORMATION);
+        return false;
+    }
+    std::vector<history::Entry> entries = LoadHistory();
+    auto found = std::find_if(
+        entries.begin(), entries.end(),
+        [id](const history::Entry& entry) { return entry.id == id; });
+    if (found == entries.end()) {
+        return false;
+    }
+    history::Entry entry = *found;
+    bool copies = history::MadeCopies(entry.kind);
+    bool deleted = entry.kind == history::Kind::Deleted;
+    std::vector<size_t> items;
+    std::vector<std::wstring> reasons;
+    size_t blocked = 0;
+    for (size_t index : chosen) {
+        if (index >= entry.items.size() || entry.items[index].undone) {
+            continue;
+        }
+        const history::Item& item = entry.items[index];
+        std::wstring reason;
+        if (!FileExists(item.to)) {
+            reason = StateOf(entry, item) == HistoryState::Undone
+                         ? L"is back already"
+                     : deleted ? L"isn't in the Recycle Bin anymore"
+                               : L"isn't in " + ShortPlace(FolderOf(item.to)) +
+                                     L" anymore";
+        } else if (copies && item.replaced) {
+            reason = L"replaced another file, which can't come back";
+        } else if (copies && ChangedSince(item.to, entry.time)) {
+            reason = L"was changed since it was copied";
+        }
+        if (reason.empty()) {
+            items.push_back(index);
+        } else if (++blocked <= 6) {
+            reasons.push_back(L"\"" +
+                              ShortName(FileNameOf(deleted ? item.from
+                                                           : item.to), 40) +
+                              L"\" " + reason);
+        }
+    }
+    if (blocked) {
+        std::wstring body;
+        for (const std::wstring& reason : reasons) {
+            body += (body.empty() ? L"" : L"\n") + reason + L".";
+        }
+        if (blocked > reasons.size()) {
+            body += L"\nAnd " + std::to_wstring(blocked - reasons.size()) +
+                    L" more.";
+        }
+        if (items.empty()) {
+            AskInHistory(L"Can't undo \"" + HistoryTitle(entry) + L"\"", body,
+                         {{kGlyphClose, L"Close"}}, owner);
+            return false;
+        }
+        std::wstring count = std::to_wstring(items.size()) + L" of " +
+                             std::to_wstring(items.size() + blocked);
+        if (AskInHistory(count + L" can be undone",
+                         body + L"\n\nUndo the others?",
+                         {{kGlyphUndo, L"Undo " + std::to_wstring(items.size())},
+                          {kGlyphClose, L"Cancel"}},
+                         owner) != 0) {
+            return false;
+        }
+    }
+    if (items.empty()) {
+        return false;
+    }
+
+    HideSortNote();  // It has an Undo button for what may be undone here
+    g_inboxSort.busy = true;
+    HistoryRedo redo;
+    std::vector<std::wstring> now;
+    if (copies) {
+        std::vector<std::wstring> paths;
+        for (size_t index : items) {
+            paths.push_back(entry.items[index].to);
+        }
+        now = RecycleFiles(paths, owner);
+    } else {
+        std::vector<PathPair> back;
+        for (size_t index : items) {
+            back.push_back({entry.items[index].to, entry.items[index].from});
+        }
+        now = deleted ? RestoreFiles(back, redo.made)
+                      : MoveFilesTo(back, owner, redo.made);
+        RemoveEmptyFolders(entry.folders);
+    }
+    g_inboxSort.busy = false;
+
+    redo.entry = id;
+    for (size_t i = 0; i < items.size(); i++) {
+        if (!now[i].empty()) {
+            entry.items[items[i]].undone = true;
+            redo.items.push_back(items[i]);
+            redo.now.push_back(now[i]);
+        }
+    }
+    if (redo.items.empty()) {
+        return false;  // Windows said why
+    }
+    KeepFromSorting(redo.now);
+    entries = LoadHistory();
+    for (history::Entry& other : entries) {
+        if (other.id == id) {
+            other.items = entry.items;
+        }
+    }
+    SaveHistory(entries);
+
+    size_t done = redo.items.size();
+    std::wstring files = done == 1 ? L"1 file" : std::to_wstring(done) + L" files";
+    if (std::any_of(redo.items.begin(), redo.items.end(),
+                    [&](size_t index) { return entry.items[index].folder; })) {
+        files = done == 1 ? L"1 folder" : std::to_wstring(done) + L" items";
+    }
+    std::wstring place = ShortPlace(FolderOf(copies ? entry.items[redo.items[0]].to
+                                                    : redo.now[0]));
+    if (copies) {
+        redo.heading = files + (done == 1 ? L" was" : L" were") + L" taken out";
+        redo.text = L"The " + std::wstring(done == 1 ? L"copy is" : L"copies are") +
+                    L" in the Recycle Bin";
+        if (std::count(redo.now.begin(), redo.now.end(), L"gone")) {
+            redo.text = L"There's no Recycle Bin on that drive";
+        }
+    } else if (entry.kind == history::Kind::Renamed) {
+        redo.heading = files + (done == 1 ? L" has its" : L" have their") +
+                       L" old name back";
+        redo.text = L"In " + place;
+    } else {
+        redo.heading = files + (done == 1 ? L" is" : L" are") + L" back";
+        redo.text = L"In " + place;
+    }
+    if (done < items.size()) {
+        redo.text = std::to_wstring(items.size() - done) + L" couldn't be undone";
+    }
+    g_historyRedo = std::move(redo);
+    return true;
+}
+
+bool RedoHistory(HWND owner) {
+    HistoryRedo redo = std::move(g_historyRedo);
+    g_historyRedo = {};
+    if (redo.items.empty()) {
+        return false;
+    }
+    std::vector<history::Entry> entries = LoadHistory();
+    auto found = std::find_if(
+        entries.begin(), entries.end(),
+        [&](const history::Entry& entry) { return entry.id == redo.entry; });
+    if (found == entries.end()) {
+        return false;
+    }
+    history::Entry entry = *found;
+    std::vector<std::wstring> now;
+    if (entry.kind == history::Kind::Deleted) {
+        now = RecycleFiles(redo.now, owner);
+    } else {
+        std::vector<PathPair> again;
+        for (size_t i = 0; i < redo.items.size(); i++) {
+            again.push_back({redo.now[i], entry.items[redo.items[i]].to});
+        }
+        std::vector<std::wstring> made;
+        now = history::MadeCopies(entry.kind)
+                  ? RestoreFiles(again, made)
+                  : MoveFilesTo(again, owner, made);
+    }
+    RemoveEmptyFolders(redo.made);
+    size_t done = 0;
+    for (size_t i = 0; i < redo.items.size(); i++) {
+        if (!now[i].empty()) {
+            entry.items[redo.items[i]].undone = false;
+            entry.items[redo.items[i]].to = now[i];
+            done++;
+        }
+    }
+    entries = LoadHistory();
+    for (history::Entry& other : entries) {
+        if (other.id == redo.entry) {
+            other.items = entry.items;
+        }
+    }
+    SaveHistory(entries);
+    if (done == 0) {
+        MessageBeep(MB_ICONWARNING);
+    }
+    return done != 0;
+}
+
+// The newest thing that can be undone; its id is 0 if there's none.
+history::Entry LastInHistory() {
+    std::vector<history::Entry> entries = LoadHistory();
+    int looked = 0;
+    for (size_t i = entries.size(); i-- > 0 && looked++ < 20;) {
+        if (StateOf(entries[i]) == HistoryState::CanUndo) {
+            return std::move(entries[i]);
+        }
+    }
+    return {};
+}
+
+std::vector<size_t> AllItems(const history::Entry& entry) {
+    std::vector<size_t> items(entry.items.size());
+    for (size_t i = 0; i < items.size(); i++) {
+        items[i] = i;
+    }
+    return items;
+}
+
+std::wstring LastInHistoryName() {
+    history::Entry entry = LastInHistory();
+    return entry.id ? ShortName(HistoryTitle(entry), 44) : L"";
+}
+
+void UndoLastInHistory() {
+    history::Entry entry = LastInHistory();
+    if (!entry.id) {
+        MessageBeep(MB_ICONINFORMATION);
+    } else if (UndoHistory(entry.id, AllItems(entry), g.main)) {
+        ShowSortNote(g_historyRedo.heading, g_historyRedo.text, true);
+    }
+    FocusView(ActivePane());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Catching what Windows does in the panes, for the history
+
+// Moves the selected items to the Recycle Bin. False leaves it to Windows:
+// for places that aren't folders on disk, and where deleting is for good.
+bool DeleteSelection(Pane* pane) {
+    ComPtr<IFolderView2> folderView;
+    int count = 0;
+    if (!pane || !pane->browser ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put()))) ||
+        FAILED(folderView->ItemCount(SVGIO_SELECTION, &count)) || count == 0) {
+        return false;
+    }
+    std::vector<std::wstring> paths = SelectedPaths(pane);
+    if (static_cast<int>(paths.size()) != count) {
+        return false;
+    }
+    std::map<std::wstring, bool> bins;  // Asked once for each folder
+    for (const std::wstring& path : paths) {
+        std::wstring folder = LowerText(FolderOf(path));
+        if (folder.empty() || folder.find(L"\\$recycle.bin") != std::wstring::npos) {
+            return false;
+        }
+        auto [bin, first] = bins.emplace(folder, false);
+        if (first) {
+            bin->second = duplicates::HasRecycleBin(path);
+        }
+        if (!bin->second) {
+            return false;
+        }
+    }
+    ComPtr<IFileOperation> operation;
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(operation.Put())))) {
+        return false;
+    }
+    // As in File Explorer: a question only if that's turned on in the Recycle
+    // Bin's properties, and a warning if a file is too large for it.
+    SHELLSTATEW state = {};
+    SHGetSetSettings(&state, SSF_NOCONFIRMRECYCLE, FALSE);
+    operation->SetOwnerWindow(g.main);
+    operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_WANTNUKEWARNING |
+                                 kFofxAddUndoRecord |
+                                 (state.fNoConfirmRecycle ? FOF_NOCONFIRMATION
+                                                          : 0));
+    int queued = 0;
+    for (const std::wstring& path : paths) {
+        if (ComPtr<IShellItem> item = ItemFromPath(path)) {
+            queued += SUCCEEDED(operation->DeleteItem(item.Get(), nullptr));
+        }
+    }
+    if (queued) {
+        PreviewPause pause;
+        ComPtr<HistorySink> sink = WatchOperation(operation.Get());
+        operation->PerformOperations();
+        AddHistory(history::Kind::Deleted, sink);
+    }
+    FocusView(pane);
+    return true;
+}
+
+// Pastes files that were copied or cut, as if they were dropped here. False
+// leaves it to Windows: for anything else than files on disk.
+bool PasteFiles(Pane* pane) {
+    if (!pane || pane->inSearchResults || !IsClipboardFormatAvailable(CF_HDROP)) {
+        return false;
+    }
+    Pidl folder = GetPaneFolder(pane);
+    std::wstring place = SaveFolderPath(folder.Get());
+    static const UINT kEffect = RegisterClipboardFormatW(L"Preferred DropEffect");
+    if (place.empty() || !OpenClipboard(g.main)) {
+        return false;
+    }
+    std::vector<std::wstring> paths;
+    if (HANDLE data = GetClipboardData(CF_HDROP)) {
+        auto* drop = static_cast<HDROP>(data);
+        UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; i++) {
+            std::wstring path(DragQueryFileW(drop, i, nullptr, 0) + 1, L'\0');
+            DragQueryFileW(drop, i, path.data(), static_cast<UINT>(path.size()));
+            path.pop_back();
+            paths.push_back(std::move(path));
+        }
+    }
+    DWORD effect = DROPEFFECT_COPY;
+    HANDLE data = GetClipboardData(kEffect);
+    if (data && GlobalSize(data) >= sizeof(DWORD)) {
+        if (auto* value = static_cast<const DWORD*>(GlobalLock(data))) {
+            effect = *value;
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    bool move = (effect & DROPEFFECT_MOVE) && !(effect & DROPEFFECT_COPY);
+    if (paths.empty() || (!move && !(effect & DROPEFFECT_COPY)) ||
+        !std::all_of(paths.begin(), paths.end(), FileExists)) {
+        return false;
+    }
+    DWORD sequence = GetClipboardSequenceNumber();
+    Pidl source;
+    SHParseDisplayName(FolderOf(paths[0]).c_str(), nullptr, source.Put(), 0,
+                       nullptr);
+    std::vector<std::wstring> names;
+    TransferItems(ItemsFromPaths(paths).Get(), folder.Get(),
+                  PidlName(source.Get(), SIGDN_NORMALDISPLAY), move, &names);
+    if (move && GetClipboardSequenceNumber() == sequence &&
+        !std::all_of(paths.begin(), paths.end(), FileExists) &&
+        OpenClipboard(g.main)) {
+        EmptyClipboard();  // They can't be moved from there twice
+        CloseClipboard();
+    }
+    if (!names.empty()) {
+        pane->pendingSelect = names;
+        pane->pendingSelectFolder = place;
+        pane->pendingSelectUntil = GetTickCount64() + 10000;
+    }
+    return true;
+}
+
+// A name typed in a pane is changed by Windows, which then tells everyone.
+constexpr UINT kFileRenamed = WM_APP + 72;
+
+struct NameEdit {
+    bool open = false;
+    std::vector<std::wstring> paths;  // Selected when it began
+    ULONGLONG seen = 0;
+    ULONG notify = 0;
+} g_nameEdit;
+
+void WatchRenames() {
+    SHChangeNotifyEntry everywhere = {nullptr, TRUE};
+    g_nameEdit.notify = SHChangeNotifyRegister(
+        g.main, SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+        SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER, kFileRenamed, 1, &everywhere);
+}
+
+// Runs after each message.
+void WatchNameEdit() {
+    HWND focus = GetFocus();
+    Pane* pane = focus && IsWindowClass(focus, L"Edit") ? PaneFromWindow(focus)
+                                                        : nullptr;
+    if (!pane || focus == pane->search || focus == pane->path) {
+        g_nameEdit.open = false;
+        return;
+    }
+    if (!g_nameEdit.open) {
+        g_nameEdit.open = true;
+        g_nameEdit.paths = SelectedPaths(pane);
+    }
+    g_nameEdit.seen = GetTickCount64();
+}
+
+void OnFileRenamed(WPARAM wParam, LPARAM lParam) {
+    PIDLIST_ABSOLUTE* pidls = nullptr;
+    LONG event = 0;
+    HANDLE lock = SHChangeNotification_Lock(
+        reinterpret_cast<HANDLE>(wParam), static_cast<DWORD>(lParam), &pidls,
+        &event);
+    if (!lock) {
+        return;
+    }
+    std::wstring from;
+    std::wstring to;
+    if (pidls && pidls[0] && pidls[1] &&
+        GetTickCount64() - g_nameEdit.seen < 5000) {
+        from = PidlName(pidls[0], SIGDN_FILESYSPATH);
+        to = PidlName(pidls[1], SIGDN_FILESYSPATH);
+    }
+    SHChangeNotification_Unlock(lock);
+    auto edited = std::find_if(
+        g_nameEdit.paths.begin(), g_nameEdit.paths.end(),
+        [&](const std::wstring& path) { return SamePath(path, from); });
+    if (from.empty() || to.empty() || from == to ||
+        edited == g_nameEdit.paths.end() ||
+        !SamePath(FolderOf(from), FolderOf(to))) {
+        return;
+    }
+    g_nameEdit.paths.erase(edited);  // Windows can tell it twice
+    history::Item item;
+    item.from = from;
+    item.to = to;
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(to.c_str(), GetFileExInfoStandard, &data)) {
+        return;
+    }
+    item.folder = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+    ULONGLONG made = static_cast<ULONGLONG>(data.ftCreationTime.dwHighDateTime)
+                         << 32 |
+                     data.ftCreationTime.dwLowDateTime;
+    ULONGLONG now = NowFileTime();
+    if (item.folder && made <= now && now - made < 60 * 10000000ull) {
+        return;  // Naming a new folder
+    }
+    AddHistoryItems(history::Kind::Renamed, {item});
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The History window
+
+enum : int {
+    ID_HISTORY_FIND = 4600,
+    ID_HISTORY_KIND,  // + index into kHistoryKinds
+    ID_HISTORY_REDO = 4610,
+    ID_HISTORY_CLEAR,
+    ID_HISTORY_CLOSE,
+};
+
+constexpr WCHAR kGlyphRedo = 0xE7A6;
+
+struct HistoryFilter {
+    PCWSTR name;
+    WCHAR glyph;
+};
+
+constexpr HistoryFilter kHistoryKinds[] = {
+    {L"All", kGlyphHistory},     {L"Moved", kGlyphMove},
+    {L"Copied", kGlyphCopy},     {L"Renamed", kGlyphRename},
+    {L"Deleted", kGlyphDelete},
+};
+constexpr int kHistoryKindCount = ARRAYSIZE(kHistoryKinds);
+constexpr size_t kMostHistoryFiles = 200;  // Shown of one entry
+
+struct HistoryRow {
+    enum Kind { Day, Entry, File, More, Actions } kind = Day;
+    int top = 0;
+    int height = 0;
+    size_t entry = 0;
+    size_t item = 0;
+    std::wstring text;
+};
+
+struct HistoryLine {  // What's shown of an entry
+    std::wstring title;
+    std::wstring text;
+    HistoryState state = HistoryState::CanUndo;
+};
+
+struct HistoryWindow {
+    HWND window = nullptr;
+    HWND list = nullptr;
+    HWND find = nullptr;
+    HWND kinds[kHistoryKindCount] = {};
+    HWND redo = nullptr;
+    HWND clear = nullptr;
+    HWND close = nullptr;
+    RECT findRect = {};
+    RECT footRect = {};
+    HFONT boldFont = nullptr;
+    std::vector<history::Entry> entries;  // The newest first
+    std::map<uint64_t, HistoryLine> lines;
+    std::vector<HistoryRow> rows;
+    int rowsHeight = 0;
+    int scroll = 0;
+    int hot = -1;
+    int hotPart = 0;  // 1 is Undo, 2 is Show in pane
+    int selected = -1;
+    int kind = 0;
+    uint64_t open = 0;             // The entry whose files are shown
+    std::vector<bool> chosen;      // Of its items
+    std::vector<HistoryState> states;
+    std::vector<size_t> order;     // Those shown, by name
+    std::wstring words;            // Searched for
+    std::wstring said;  // What was undone
+    std::wstring saidMore;
+    bool done = false;
+    // To show in the pane when the window is closed
+    std::wstring showFolder;
+    std::vector<std::wstring> showNames;
+};
+HistoryWindow* g_history = nullptr;
+
+std::wstring HistoryText(const history::Entry& entry, HistoryState state) {
+    if (entry.items.empty()) {
+        return L"Too many to undo one by one";
+    }
+    const history::Item& first = entry.items[0];
+    std::wstring dot = L"  \x00B7  ";
+    std::wstring arrow = L"  \x2192  ";
+    std::wstring from = HistoryPlace(entry, true);
+    std::wstring text;
+    if (entry.kind == history::Kind::Renamed) {
+        text = entry.items.size() == 1
+                   ? L"Now " + FileNameOf(first.to) + dot + from
+                   : from + dot + FileNameOf(first.from) + arrow +
+                         FileNameOf(first.to) + L", ...";
+    } else if (entry.kind == history::Kind::Deleted) {
+        text = L"From " + from + dot +
+               (state == HistoryState::CanUndo ? L"in the Recycle Bin"
+                : state == HistoryState::Gone
+                    ? L"not in the Recycle Bin anymore"
+                    : L"back again");
+        return text;
+    } else {
+        std::wstring to = HistoryPlace(entry, false);
+        text = from == to ? L"In " + from : from + arrow + to;
+    }
+    if (state == HistoryState::Gone) {
+        text = L"Not there anymore" + dot + text;
+    }
+    return text;
+}
+
+const HistoryLine& LineOf(const history::Entry& entry) {
+    auto [line, first] = g_history->lines.try_emplace(entry.id);
+    if (first) {
+        line->second.state = StateOf(entry);
+        line->second.title = HistoryTitle(entry);
+        line->second.text = HistoryText(entry, line->second.state);
+    }
+    return line->second;
+}
+
+std::wstring HistoryDay(uint64_t time, bool clock) {
+    FILETIME utc = {static_cast<DWORD>(time), static_cast<DWORD>(time >> 32)};
+    SYSTEMTIME at = {};
+    SYSTEMTIME local = {};
+    FileTimeToSystemTime(&utc, &at);
+    SystemTimeToTzSpecificLocalTime(nullptr, &at, &local);
+    WCHAR text[80] = L"";
+    if (clock) {
+        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &local,
+                        nullptr, text, ARRAYSIZE(text));
+        return text;
+    }
+    for (int back = 0; back < 2; back++) {
+        uint64_t other = NowFileTime() - back * history::kDay;
+        FILETIME otherUtc = {static_cast<DWORD>(other),
+                             static_cast<DWORD>(other >> 32)};
+        SYSTEMTIME day = {};
+        FileTimeToSystemTime(&otherUtc, &at);
+        SystemTimeToTzSpecificLocalTime(nullptr, &at, &day);
+        if (day.wYear == local.wYear && day.wMonth == local.wMonth &&
+            day.wDay == local.wDay) {
+            return back ? L"Yesterday" : L"Today";
+        }
+    }
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, L"dddd, MMMM d", text,
+                    ARRAYSIZE(text), nullptr);
+    return text;
+}
+
+bool ItemMatches(const history::Entry& entry, const history::Item& item) {
+    const std::wstring& words = g_history->words;
+    return words.empty() ||
+           LowerText(item.from).find(words) != std::wstring::npos ||
+           // Not where it is in the Recycle Bin
+           (entry.kind != history::Kind::Deleted &&
+            LowerText(item.to).find(words) != std::wstring::npos);
+}
+
+// Lists the files of the open entry, with those that can be undone chosen.
+// When searching, only the files that were searched for.
+void ListHistoryFiles() {
+    HistoryWindow& view = *g_history;
+    view.chosen.clear();
+    view.states.clear();
+    view.order.clear();
+    for (const history::Entry& entry : view.entries) {
+        if (entry.id != view.open) {
+            continue;
+        }
+        for (size_t i = 0; i < entry.items.size(); i++) {
+            const history::Item& item = entry.items[i];
+            bool shown = ItemMatches(entry, item);
+            view.states.push_back(shown ? StateOf(entry, item)
+                                        : HistoryState::Gone);
+            view.chosen.push_back(view.states.back() == HistoryState::CanUndo);
+            if (shown) {
+                view.order.push_back(i);
+            }
+        }
+        bool before = entry.kind == history::Kind::Deleted;
+        std::stable_sort(
+            view.order.begin(), view.order.end(), [&](size_t a, size_t b) {
+                const history::Item& first = entry.items[a];
+                const history::Item& second = entry.items[b];
+                return StrCmpLogicalW(
+                           FileNameOf(before ? first.from : first.to).c_str(),
+                           FileNameOf(before ? second.from : second.to)
+                               .c_str()) < 0;
+            });
+    }
+}
+
+bool HistoryMatches(const history::Entry& entry) {
+    using history::Kind;
+    bool shown = false;
+    switch (g_history->kind) {
+        case 0: shown = true; break;
+        case 1:
+            shown = entry.kind == Kind::Moved ||
+                    entry.kind == Kind::SortedPhotos ||
+                    entry.kind == Kind::SortedInbox;
+            break;
+        case 2: shown = history::MadeCopies(entry.kind); break;
+        case 3: shown = entry.kind == Kind::Renamed; break;
+        case 4: shown = entry.kind == Kind::Deleted; break;
+    }
+    return shown &&
+           (g_history->words.empty() ||
+            std::any_of(entry.items.begin(), entry.items.end(),
+                        [&](const history::Item& item) {
+                            return ItemMatches(entry, item);
+                        }));
+}
+
+void ScrollHistory(int position) {
+    HistoryWindow& view = *g_history;
+    RECT rc;
+    GetClientRect(view.list, &rc);
+    view.scroll = std::clamp(
+        position, 0,
+        std::max(0, view.rowsHeight - static_cast<int>(rc.bottom)));
+    SCROLLINFO info = {sizeof(info)};
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    info.nMax = std::max(0, view.rowsHeight - 1);
+    info.nPage = rc.bottom;
+    info.nPos = view.scroll;
+    SetScrollInfo(view.list, SB_VERT, &info, TRUE);
+    InvalidateRect(view.list, nullptr, FALSE);
+}
+
+void BuildHistoryRows() {
+    HistoryWindow& view = *g_history;
+    view.rows.clear();
+    view.hot = -1;
+    int y = S(4);
+    auto add = [&](HistoryRow::Kind kind, int height, size_t entry,
+                   size_t item = 0, std::wstring text = L"") {
+        view.rows.push_back({kind, y, height, entry, item, std::move(text)});
+        y += height;
+    };
+    std::wstring day;
+    for (size_t i = 0; i < view.entries.size(); i++) {
+        const history::Entry& entry = view.entries[i];
+        if (!HistoryMatches(entry)) {
+            continue;
+        }
+        std::wstring its = HistoryDay(entry.time, false);
+        if (its != day) {
+            day = its;
+            add(HistoryRow::Day, S(36), i, 0, day);
+        }
+        add(HistoryRow::Entry, S(58), i);
+        if (entry.id != view.open || entry.items.empty()) {
+            continue;
+        }
+        size_t shown = std::min(view.order.size(), kMostHistoryFiles);
+        for (size_t item = 0; item < shown; item++) {
+            add(HistoryRow::File, S(30), i, view.order[item]);
+        }
+        if (shown < view.order.size()) {
+            add(HistoryRow::More, S(30), i, 0,
+                L"And " + CountLarge(view.order.size() - shown, L"more file",
+                                     L"more files"));
+        }
+        add(HistoryRow::Actions, S(54), i);
+    }
+    view.rowsHeight = y + S(4);
+    view.selected = std::min(view.selected, static_cast<int>(view.rows.size()) - 1);
+    ScrollHistory(view.scroll);
+}
+
+void LoadHistoryWindow() {
+    HistoryWindow& view = *g_history;
+    view.entries = LoadHistory();
+    std::reverse(view.entries.begin(), view.entries.end());
+    view.lines.clear();
+    ListHistoryFiles();
+    EnableWindow(view.clear, !view.entries.empty());
+    bool redo = !g_historyRedo.items.empty();
+    view.said = redo ? g_historyRedo.heading : L"";
+    view.saidMore = redo ? g_historyRedo.text : L"";
+    ShowWindow(view.redo, redo ? SW_SHOWNA : SW_HIDE);
+    BuildHistoryRows();
+    InvalidateRect(view.window, nullptr, FALSE);
+}
+
+size_t ChosenInHistory() {
+    return std::count(g_history->chosen.begin(), g_history->chosen.end(), true);
+}
+
+std::wstring HistoryButtonText() {
+    size_t chosen = ChosenInHistory();
+    return chosen == 1 ? L"Undo this one"
+                       : L"Undo these " + std::to_wstring(chosen);
+}
+
+// The button of an entry, or one of the two under its files.
+RECT HistoryButton(const HistoryRow& row, int part, int right) {
+    int top = row.top - g_history->scroll;
+    if (row.kind == HistoryRow::Entry) {
+        return {right - S(112), top + S(12), right - S(16),
+                top + row.height - S(12)};
+    }
+    int left = S(98) + (part == 2 ? S(168) : 0);
+    return {left, top + S(9), left + S(part == 2 ? 140 : 160), top + S(43)};
+}
+
+bool HistoryButtonShown(const HistoryRow& row) {
+    if (row.kind == HistoryRow::Entry) {
+        return LineOf(g_history->entries[row.entry]).state ==
+               HistoryState::CanUndo;
+    }
+    return row.kind == HistoryRow::Actions;
+}
+
+void PaintHistoryList(HDC dc, const RECT& rc) {
+    HistoryWindow& view = *g_history;
+    FillRect(dc, &rc, g.editBrush);
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    UINT line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    auto fill = [&](const RECT& where, COLORREF color) {
+        HBRUSH brush = CreateSolidBrush(color);
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, where.left, where.top, where.right + 1, where.bottom + 1,
+                  S(8), S(8));
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+    };
+    auto button = [&](const RECT& where, WCHAR glyph, const std::wstring& text,
+                      bool hot, bool primary, bool enabled) {
+        fill(where, !enabled  ? g.colors.bar
+                    : primary ? g.colors.accent
+                    : hot     ? g.colors.pressed
+                              : g.colors.hover);
+        COLORREF color = !enabled  ? g.colors.subtle
+                         : primary ? g.colors.onAccent
+                                   : g.colors.text;
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()),
+                              &size);
+        int left = where.left +
+                   (where.right - where.left - size.cx - S(24)) / 2;
+        DrawGlyph(dc, glyph, g.iconFont,
+                  {left, where.top, left + S(18), where.bottom}, color);
+        SelectObject(dc, g.textFont);
+        SetTextColor(dc, color);
+        RECT label = {left + S(24), where.top, where.right, where.bottom};
+        DrawTextW(dc, text.c_str(), -1, &label, DT_LEFT | line);
+    };
+    if (view.rows.empty()) {
+        RECT hint = {S(30), S(40), rc.right - S(30), rc.bottom};
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc,
+                  view.entries.empty()
+                      ? L"Nothing here yet. What you move, copy, rename, delete, "
+                        L"sync or sort in DualPane from now on is listed here, "
+                        L"and you can undo each of them."
+                      : L"Nothing in the history matches this.",
+                  -1, &hint, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        return;
+    }
+    bool focused = GetFocus() == view.list;
+    for (size_t i = 0; i < view.rows.size(); i++) {
+        const HistoryRow& row = view.rows[i];
+        RECT box = {S(8), row.top - view.scroll, rc.right - S(8),
+                    row.top - view.scroll + row.height};
+        if (box.bottom <= 0 || box.top >= rc.bottom) {
+            continue;
+        }
+        bool hot = static_cast<int>(i) == view.hot;
+        bool selected = focused && static_cast<int>(i) == view.selected;
+        const history::Entry& entry = view.entries[row.entry];
+        if (row.kind == HistoryRow::Day) {
+            RECT text = {box.left + S(10), box.top + S(6), box.right, box.bottom};
+            SelectObject(dc, view.boldFont);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, row.text.c_str(), -1, &text, DT_LEFT | line);
+        } else if (row.kind == HistoryRow::Entry) {
+            const HistoryLine& shown = LineOf(entry);
+            bool can = shown.state == HistoryState::CanUndo;
+            bool open = entry.id == view.open;
+            if (hot || selected || open) {
+                fill({box.left, box.top + S(2), box.right, box.bottom - S(2)},
+                     selected ? g.colors.pressed : g.colors.hover);
+            }
+            if (!entry.items.empty()) {
+                DrawGlyph(dc, open ? kGlyphChevronDown : kGlyphChevronRight,
+                          g.smallIconFont,
+                          {box.left + S(4), box.top, box.left + S(30), box.bottom},
+                          g.colors.subtle);
+            }
+            WCHAR glyph = kGlyphInbox;
+            switch (entry.kind) {
+                case history::Kind::Moved: glyph = kGlyphMove; break;
+                case history::Kind::Copied: glyph = kGlyphCopy; break;
+                case history::Kind::Renamed: glyph = kGlyphRename; break;
+                case history::Kind::Deleted: glyph = kGlyphDelete; break;
+                case history::Kind::Synced: glyph = kGlyphSync; break;
+                case history::Kind::SortedPhotos: glyph = kGlyphCalendar; break;
+                default: break;
+            }
+            DrawGlyph(dc, glyph, g.iconFont,
+                      {box.left + S(32), box.top, box.left + S(72), box.bottom},
+                      can ? g.colors.accent : g.colors.subtle);
+            RECT place = HistoryButton(row, 1, rc.right);
+            int middle = (box.top + box.bottom) / 2;
+            std::wstring clock = HistoryDay(entry.time, true);
+            SelectObject(dc, g.textFont);
+            SIZE size = {};
+            GetTextExtentPoint32W(dc, clock.c_str(),
+                                  static_cast<int>(clock.size()), &size);
+            RECT when = {place.left - S(14) - size.cx, box.top,
+                         place.left - S(14), box.bottom};
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, clock.c_str(), -1, &when,
+                      DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
+            RECT title = {box.left + S(82), middle - S(23), when.left - S(14),
+                          middle};
+            RECT text = {title.left, middle, title.right, middle + S(22)};
+            DrawTextW(dc, shown.text.c_str(), -1, &text, DT_LEFT | line);
+            SelectObject(dc, view.boldFont);
+            SetTextColor(dc, can ? g.colors.text : g.colors.subtle);
+            DrawTextW(dc, shown.title.c_str(), -1, &title, DT_LEFT | line);
+            SelectObject(dc, g.textFont);
+            if (can) {
+                button(place, kGlyphUndo, L"Undo", hot && view.hotPart == 1,
+                       false, true);
+            } else {
+                SetTextColor(dc, g.colors.subtle);
+                DrawTextW(dc,
+                          shown.state == HistoryState::Undone ? L"Undone"
+                                                              : L"Can't undo",
+                          -1, &place, DT_CENTER | line);
+            }
+        } else if (row.kind == HistoryRow::File) {
+            const history::Item& item = entry.items[row.item];
+            HistoryState state = view.states[row.item];
+            bool can = state == HistoryState::CanUndo;
+            if (hot || selected) {
+                fill({S(94), box.top, box.right, box.bottom},
+                     selected ? g.colors.pressed : g.colors.hover);
+            }
+            if (can) {
+                bool on = view.chosen[row.item];
+                DrawGlyph(dc, on ? kGlyphCheckboxChecked : kGlyphCheckbox,
+                          g.iconFont, {S(98), box.top, S(118), box.bottom},
+                          on ? g.colors.accent : g.colors.subtle);
+            }
+            std::wstring name =
+                FileNameOf(entry.kind == history::Kind::Deleted ? item.from
+                                                                : item.to);
+            std::wstring before = FileNameOf(item.from);
+            std::wstring more =
+                state == HistoryState::Undone ? L"Undone"
+                : state == HistoryState::Gone ? L"Not there anymore"
+                : entry.kind == history::Kind::Renamed ||
+                        (name != before && !history::MadeCopies(entry.kind))
+                    ? L"was " + before
+                : entry.kind == history::Kind::Deleted
+                    ? ShortPlace(FolderOf(item.from))
+                    : ShortPlace(FolderOf(item.from)) + L"  \x2192  " +
+                          ShortPlace(FolderOf(item.to));
+            SelectObject(dc, g.textFont);
+            int half = S(126) + (box.right - S(126)) * 45 / 100;
+            RECT left = {S(126), box.top, half, box.bottom};
+            RECT right = {half + S(12), box.top, box.right - S(10), box.bottom};
+            SetTextColor(dc, can ? g.colors.text : g.colors.subtle);
+            DrawTextW(dc, name.c_str(), -1, &left, DT_LEFT | line);
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, more.c_str(), -1, &right,
+                      DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
+                          DT_PATH_ELLIPSIS);
+        } else if (row.kind == HistoryRow::More) {
+            SelectObject(dc, g.textFont);
+            SetTextColor(dc, g.colors.subtle);
+            RECT text = {S(126), box.top, box.right, box.bottom};
+            DrawTextW(dc, row.text.c_str(), -1, &text, DT_LEFT | line);
+        } else {
+            bool any = ChosenInHistory() > 0;
+            RECT undo = HistoryButton(row, 1, rc.right);
+            button(undo, kGlyphUndo, any ? HistoryButtonText() : L"Undo",
+                   false, any, any);
+            button(HistoryButton(row, 2, rc.right), kGlyphFolderOpen,
+                   L"Show in pane", hot && view.hotPart == 2, false, true);
+            if (selected) {
+                FrameRect(dc, &undo, g.windowBrush);
+            }
+        }
+    }
+    SelectObject(dc, oldFont);
+}
+
+void UndoFromHistory(uint64_t id, const std::vector<size_t>& items) {
+    UndoHistory(id, items, g_history->window);
+    LoadHistoryWindow();  // Also if not: what was shown may be out of date
+}
+
+// Opens and closes the list of files of an entry.
+void ToggleHistoryEntry(size_t index) {
+    HistoryWindow& view = *g_history;
+    const history::Entry& entry = view.entries[index];
+    if (entry.items.empty()) {
+        return;
+    }
+    view.open = view.open == entry.id ? 0 : entry.id;
+    ListHistoryFiles();
+    BuildHistoryRows();
+    for (size_t i = 0; i < view.rows.size(); i++) {
+        const HistoryRow& row = view.rows[i];
+        if (row.kind == HistoryRow::Entry && row.entry == index) {
+            view.selected = static_cast<int>(i);
+            RECT rc;
+            GetClientRect(view.list, &rc);
+            int height = row.height;
+            for (size_t j = i + 1; j < view.rows.size() &&
+                                   view.rows[j].entry == index;
+                 j++) {
+                height += view.rows[j].height;
+            }
+            if (view.open && row.top + height > view.scroll + rc.bottom) {
+                ScrollHistory(std::min(row.top, row.top + height -
+                                                    static_cast<int>(rc.bottom)));
+            }
+        }
+    }
+}
+
+// Closes the window and goes to the files: where they are now.
+void ShowHistoryFiles(size_t index) {
+    HistoryWindow& view = *g_history;
+    const history::Entry& entry = view.entries[index];
+    for (size_t i = 0; i < entry.items.size(); i++) {
+        const history::Item& item = entry.items[i];
+        bool back = entry.kind == history::Kind::Deleted ||
+                    !FileExists(item.to);
+        const std::wstring& path = back ? item.from : item.to;
+        if (view.showFolder.empty()) {
+            view.showFolder = FolderOf(path);
+        }
+        if (SamePath(FolderOf(path), view.showFolder) && FileExists(path)) {
+            view.showNames.push_back(FileNameOf(path));
+        }
+    }
+    view.done = true;
+}
+
+void PressHistoryRow(int index, int part) {
+    HistoryWindow& view = *g_history;
+    if (index < 0 || index >= static_cast<int>(view.rows.size())) {
+        return;
+    }
+    HistoryRow row = view.rows[index];
+    const history::Entry& entry = view.entries[row.entry];
+    if (row.kind == HistoryRow::Entry) {
+        if (part == 1) {
+            UndoFromHistory(entry.id, AllItems(entry));
+        } else {
+            ToggleHistoryEntry(row.entry);
+        }
+    } else if (row.kind == HistoryRow::File) {
+        if (view.states[row.item] == HistoryState::CanUndo) {
+            view.chosen[row.item] = !view.chosen[row.item];
+            InvalidateRect(view.list, nullptr, FALSE);
+        }
+    } else if (row.kind == HistoryRow::Actions) {
+        if (part == 2) {
+            ShowHistoryFiles(row.entry);
+        } else if (part == 1 && ChosenInHistory()) {
+            std::vector<size_t> items;
+            for (size_t i = 0; i < view.chosen.size(); i++) {
+                if (view.chosen[i]) {
+                    items.push_back(i);
+                }
+            }
+            UndoFromHistory(entry.id, items);
+        }
+    }
+}
+
+void SelectHistoryRow(int step) {
+    HistoryWindow& view = *g_history;
+    int count = static_cast<int>(view.rows.size());
+    int row = view.selected;
+    do {
+        row += step;
+    } while (row >= 0 && row < count &&
+             (view.rows[row].kind == HistoryRow::Day ||
+              view.rows[row].kind == HistoryRow::More));
+    if (row < 0 || row >= count) {
+        return;
+    }
+    view.selected = row;
+    RECT rc;
+    GetClientRect(view.list, &rc);
+    int top = row == 1 ? 0 : view.rows[row].top;
+    int bottom = view.rows[row].top + view.rows[row].height;
+    if (top < view.scroll) {
+        ScrollHistory(top);
+    } else if (bottom > view.scroll + rc.bottom) {
+        ScrollHistory(bottom - rc.bottom);
+    }
+    InvalidateRect(view.list, nullptr, FALSE);
+}
+
+LRESULT CALLBACK HistoryListProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                 LPARAM lParam) {
+    if (!g_history) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    HistoryWindow& view = *g_history;
+    auto hitTest = [&](int* part) {
+        POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        *part = 0;
+        int y = pt.y + view.scroll;
+        for (size_t i = 0; i < view.rows.size() && PtInRect(&rc, pt); i++) {
+            const HistoryRow& row = view.rows[i];
+            if (y < row.top || y >= row.top + row.height) {
+                continue;
+            }
+            for (int button : {1, 2}) {
+                RECT where = HistoryButton(row, button, rc.right);
+                if (HistoryButtonShown(row) && PtInRect(&where, pt)) {
+                    *part = button;
+                    break;
+                }
+            }
+            return row.kind == HistoryRow::Day || row.kind == HistoryRow::More
+                       ? -1
+                       : static_cast<int>(i);
+        }
+        return -1;
+    };
+    auto setHot = [&](int row, int part) {
+        if (row != view.hot || part != view.hotPart) {
+            view.hot = row;
+            view.hotPart = part;
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+    };
+    int part = 0;
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            PaintBuffered(hWnd, PaintHistoryList);
+            return 0;
+        case WM_GETDLGCODE:
+            return DLGC_WANTARROWS;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_MOUSEMOVE: {
+            int row = hitTest(&part);
+            setHot(row, part);
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hWnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            setHot(-1, 0);
+            return 0;
+        case WM_LBUTTONDOWN: {
+            SetFocus(hWnd);
+            int row = hitTest(&part);
+            if (row >= 0) {
+                view.selected = row;
+                PressHistoryRow(row, part);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_DOWN || wParam == VK_UP) {
+                SelectHistoryRow(wParam == VK_DOWN ? 1 : -1);
+            } else if (wParam == VK_SPACE) {
+                PressHistoryRow(view.selected, 0);
+            }
+            return 0;
+        case WM_MOUSEWHEEL:
+            ScrollHistory(view.scroll -
+                          GET_WHEEL_DELTA_WPARAM(wParam) * S(96) / WHEEL_DELTA);
+            return 0;
+        case WM_VSCROLL: {
+            SCROLLINFO info = {sizeof(info)};
+            info.fMask = SIF_ALL;
+            GetScrollInfo(hWnd, SB_VERT, &info);
+            int page = static_cast<int>(info.nPage);
+            int position = info.nPos;
+            switch (LOWORD(wParam)) {
+                case SB_LINEUP: position -= S(58); break;
+                case SB_LINEDOWN: position += S(58); break;
+                case SB_PAGEUP: position -= page; break;
+                case SB_PAGEDOWN: position += page; break;
+                case SB_THUMBTRACK: position = info.nTrackPos; break;
+                case SB_TOP: position = 0; break;
+                case SB_BOTTOM: position = info.nMax; break;
+            }
+            ScrollHistory(position);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void ChooseHistoryKind(int kind) {
+    HistoryWindow& view = *g_history;
+    view.kind = kind;
+    for (int i = 0; i < kHistoryKindCount; i++) {
+        if (i == kind) {
+            SetPropW(view.kinds[i], L"primary", reinterpret_cast<HANDLE>(1));
+        } else {
+            RemovePropW(view.kinds[i], L"primary");
+        }
+        InvalidateRect(view.kinds[i], nullptr, FALSE);
+    }
+    view.scroll = 0;
+    view.selected = -1;
+    BuildHistoryRows();
+}
+
+LRESULT CALLBACK HistoryProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                             LPARAM lParam) {
+    if (!g_history) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    HistoryWindow& view = *g_history;
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            PaintTextBox(dc, view.findRect);
+            SetBkMode(dc, TRANSPARENT);
+            RECT foot = view.footRect;
+            bool said = !view.said.empty();
+            DrawGlyph(dc, said ? kGlyphCheck : kGlyphHistory, g.iconFont,
+                      {foot.left, foot.top, foot.left + S(24), foot.bottom},
+                      said ? g.colors.accent : g.colors.subtle);
+            foot.left += S(34);
+            UINT line = DT_LEFT | DT_SINGLELINE | DT_VCENTER |
+                        DT_END_ELLIPSIS | DT_NOPREFIX;
+            HGDIOBJ old = SelectObject(dc, said ? view.boldFont : g.textFont);
+            if (said) {
+                int middle = (foot.top + foot.bottom) / 2;
+                RECT top = {foot.left, middle - S(22), foot.right, middle};
+                SetTextColor(dc, g.colors.text);
+                DrawTextW(dc, view.said.c_str(), -1, &top, line);
+                foot.top = middle;
+                foot.bottom = middle + S(22);
+                SelectObject(dc, g.textFont);
+            }
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc,
+                      said ? view.saidMore.c_str()
+                           : L"Kept for 30 days, only on this PC",
+                      -1, &foot, line);
+            SelectObject(dc, old);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_CTLCOLOREDIT:
+            SetTextColor(reinterpret_cast<HDC>(wParam), g.colors.text);
+            SetBkColor(reinterpret_cast<HDC>(wParam), g.colors.editBackground);
+            return reinterpret_cast<LRESULT>(g.editBrush);
+        case WM_MOUSEWHEEL:
+            return SendMessageW(view.list, uMsg, wParam, lParam);
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == ID_HISTORY_FIND && HIWORD(wParam) == EN_CHANGE) {
+                WCHAR words[200] = L"";
+                GetWindowTextW(view.find, words, ARRAYSIZE(words));
+                StrTrimW(words, L" ");
+                view.words = LowerText(words);
+                ListHistoryFiles();
+                view.scroll = 0;
+                view.selected = -1;
+                BuildHistoryRows();
+                return 0;
+            }
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            if (id == IDOK) {  // Enter
+                if (GetFocus() == view.list) {
+                    int row = view.selected;
+                    bool actions = row >= 0 &&
+                                   row < static_cast<int>(view.rows.size()) &&
+                                   view.rows[row].kind == HistoryRow::Actions;
+                    PressHistoryRow(row, actions ? 1 : 0);
+                }
+            } else if (id >= ID_HISTORY_KIND &&
+                       id < ID_HISTORY_KIND + kHistoryKindCount) {
+                ChooseHistoryKind(id - ID_HISTORY_KIND);
+            } else if (id == ID_HISTORY_REDO) {
+                RedoHistory(hWnd);
+                LoadHistoryWindow();
+                SetFocus(view.list);
+            } else if (id == ID_HISTORY_CLEAR) {
+                if (AskInHistory(L"Clear the history?",
+                                 L"The list becomes empty and can't be used to "
+                                 L"undo things anymore. Your files stay as they "
+                                 L"are.",
+                                 {{kGlyphDelete, L"Clear"},
+                                  {kGlyphClose, L"Cancel"}},
+                                 hWnd) == 0) {
+                    std::vector<history::Entry> none;
+                    SaveHistory(none);
+                    g_historyRedo = {};
+                    LoadHistoryWindow();
+                }
+            } else if (id == ID_HISTORY_CLOSE) {
+                view.done = true;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            view.done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void ShowHistory() {
+    if (g_history || g_inboxSort.busy) {
+        return;
+    }
+    HistoryWindow view;
+    g_history = &view;
+    g_historyRedo = {};
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfWeight = FW_SEMIBOLD;
+    view.boldFont = CreateFontIndirectW(&font);
+    RECT owner;
+    GetWindowRect(g.main, &owner);
+    int margin = S(18);
+    int width = S(820);
+    int listHeight = std::clamp(static_cast<int>(owner.bottom - owner.top) -
+                                    S(190),
+                                S(300), S(620));
+    int listTop = margin + S(34) + S(14);
+    int footTop = listTop + listHeight + S(12);
+    int height = footTop + S(44) + S(12);
+    view.window = CreateSortWindow(kHistoryClass, L"History", g.main, width,
+                                   height, &view);
+    if (view.window) {
+        view.find = CreateTextBox(view.window, ID_HISTORY_FIND,
+                                  L"Find a file or folder");
+        int right = width - margin;
+        auto button = [&](int id, WCHAR glyph, PCWSTR text) {
+            HWND made = CreateButton(view.window, id, glyph, text, nullptr);
+            SetPropW(made, L"filled", reinterpret_cast<HANDLE>(1));
+            MakeTabStop(made);
+            return made;
+        };
+        for (int i = 0; i < kHistoryKindCount; i++) {
+            view.kinds[i] = button(ID_HISTORY_KIND + i, kHistoryKinds[i].glyph,
+                                   kHistoryKinds[i].name);
+        }
+        for (int i = kHistoryKindCount; i-- > 0;) {
+            int its = LabelButtonWidth(view.kinds[i]);
+            right -= its;
+            SetWindowPos(view.kinds[i], nullptr, right, margin, its, S(34),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            right -= S(6);
+        }
+        view.findRect = {margin, margin, right - S(4), margin + S(34)};
+        PlaceTextBox(view.find, view.findRect);
+        view.list = CreateWindowExW(
+            0, kHistoryListClass, L"History",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL, 0, listTop, width,
+            listHeight, view.window, nullptr, g.instance, nullptr);
+        SetWindowTheme(view.list, g.dark ? L"DarkMode_Explorer" : L"Explorer",
+                       nullptr);
+        view.redo = button(ID_HISTORY_REDO, kGlyphRedo, L"Redo");
+        view.clear = button(ID_HISTORY_CLEAR, kGlyphDelete, L"Clear history");
+        RemovePropW(view.clear, L"filled");
+        view.close = button(ID_HISTORY_CLOSE, kGlyphClose, L"Close");
+        right = width - margin;
+        for (HWND made : {view.close, view.clear, view.redo}) {
+            int its = std::max(LabelButtonWidth(made), S(90));
+            right -= its;
+            SetWindowPos(made, nullptr, right, footTop + S(5), its, S(34),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            right -= S(8);
+        }
+        view.footRect = {margin, footTop, right - S(8), footTop + S(44)};
+        ChooseHistoryKind(0);
+        LoadHistoryWindow();
+        RunSortDialog(view.window, g.main, view.list, view.done);
+    }
+    DeleteObject(view.boldFont);
+    g_history = nullptr;
+    if (!view.showFolder.empty()) {
+        // In the pane that has this folder already, if there's one
+        Pane* pane = ActivePane();
+        Pane* other = OtherPane();
+        auto shows = [&](Pane* its) {
+            return SamePath(SaveFolderPath(GetPaneFolder(its).Get()),
+                            view.showFolder);
+        };
+        ShowFilesInPane(!shows(pane) && shows(other) ? other : pane,
+                        view.showFolder, view.showNames);
+    } else {
+        FocusView(ActivePane());
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -29275,6 +31228,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             }
             break;
 
+        case kFileRenamed:
+            OnFileRenamed(wParam, lParam);
+            return 0;
+
         case kPaneDrop:
             FinishPaneDrop();
             return 0;
@@ -29378,6 +31335,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             return 0;
 
         case WM_DESTROY:
+            SHChangeNotifyDeregister(g_nameEdit.notify);
             RevokeDragDrop(g.basketButton);
             for (Pane* pane : g.panes) {
                 if (pane) {
@@ -32398,7 +34356,9 @@ void DeleteViewerPhoto() {
                                      FOF_WANTNUKEWARNING |
                                      kFofxAddUndoRecord | kFofxRecycleOnDelete);
         operation->DeleteItem(item.Get(), nullptr);
+        ComPtr<HistorySink> sink = WatchOperation(operation.Get());
         operation->PerformOperations();
+        AddHistory(history::Kind::Deleted, sink);
     }
     if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
         return;
@@ -33998,6 +35958,18 @@ bool HandleAppKeys(const MSG& msg) {
         Refresh(pane);
         return true;
     }
+    if (ctrl && !alt && !shift && key == 'H') {
+        if (!(msg.lParam & 0x40000000)) {  // Not again while it's held down
+            ShowHistory();
+        }
+        return true;
+    }
+    if (!alt && !shift && !inTextBox && pane &&
+        PaneFromWindow(msg.hwnd) == pane && msg.hwnd != pane->crumbs &&
+        ((key == VK_DELETE && !ctrl && DeleteSelection(pane)) ||
+         (key == 'V' && ctrl && PasteFiles(pane)))) {
+        return true;
+    }
     if (ctrl && !alt && !shift && key == 'U') {
         SwapPanes();
         return true;
@@ -34281,6 +36253,8 @@ bool RegisterClasses() {
     for (auto [name, proc, style] :
          {std::tuple{+kInboxSortClass, &InboxSortProc, UINT{0}},
           {+kSortFoldersClass, &SortFoldersProc, UINT{0}},
+          {+kHistoryClass, &HistoryProc, UINT{0}},
+          {+kHistoryListClass, &HistoryListProc, UINT{0}},
           {+kSortNoteClass, &SortNoteProc, UINT{CS_DROPSHADOW}},
           {+kSortPopupClass, &SortPopupProc, UINT{CS_DROPSHADOW}}}) {
         WNDCLASSEXW sorting = {sizeof(sorting)};
@@ -34520,6 +36494,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     UpdateTitle();
     FocusView(ActivePane());
     SetTimer(g.main, kStatusTimer, 200, nullptr);
+    WatchRenames();
     CleanUpAfterUpdate();
     if (g.autoCheckUpdates) {
         StartStartupUpdateCheck();
@@ -34532,6 +36507,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
             DispatchMessageW(&msg);
         }
         TrackActivePaneFromFocus();
+        WatchNameEdit();
     }
 
     for (Pane* pane : g.panes) {

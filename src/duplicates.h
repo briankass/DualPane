@@ -385,10 +385,12 @@ inline bool HasRecycleBin(const std::wstring& path) {
     return GetDriveTypeW(root) == DRIVE_FIXED;
 }
 
-// Moves files to the Recycle Bin, or deletes them for good.
+// Moves files to the Recycle Bin, or deletes them for good. `sink` hears what
+// happens to each.
 inline HRESULT DeleteFiles(HWND owner,
                            const std::vector<std::wstring>& paths,
-                           bool recycle) {
+                           bool recycle,
+                           IFileOperationProgressSink* sink = nullptr) {
     if (paths.empty()) {
         return S_OK;
     }
@@ -416,6 +418,10 @@ inline HRESULT DeleteFiles(HWND owner,
             queued += SUCCEEDED(operation->DeleteItem(item, nullptr));
             item->Release();
         }
+    }
+    DWORD cookie = 0;
+    if (sink) {
+        operation->Advise(sink, &cookie);
     }
     if (queued) {
         hr = operation->PerformOperations();

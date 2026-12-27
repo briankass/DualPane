@@ -27,7 +27,7 @@ isn't code-signed. Click **More info**, then **Run anyway**.
 | Sync | Copies what's new or different from the active pane's folder to the other pane's folder (see below) | F9 |
 | Basket | Files collected from several folders, to copy or move together (see [Basket](#basket)) | Ctrl+B adds |
 | Quick Share | Files received from your phone | |
-| ⋯ | Check for updates, tools, About DualPane | |
+| ⋯ | History (see [History](#history)), check for updates, tools, About DualPane | Ctrl+H opens History |
 
 In a narrow window, the buttons show just their icons.
 
@@ -173,10 +173,40 @@ one that has been deleted or renamed since shows **Not found**.
 If two files from different folders have the same name, the second one gets a
 number, like `Report (2).pdf`.
 
+### History
+
+**⋯ > History**, or Ctrl+H, lists what you did in DualPane, the newest first, and
+undoes any of it, not only the last thing: files you moved, copied, renamed or
+deleted, syncs, and photos and phone files that were sorted.
+
+* **Undo** on a line undoes all of it. Click the line to see its files, clear the
+  check marks of those that should stay as they are, and click **Undo these**.
+  **Show in pane** goes to the files.
+* Undoing a copy moves the copy to the Recycle Bin; the original isn't touched.
+  A deleted file comes back out of the Recycle Bin, for as long as it's in there.
+* If only some files can go back, DualPane says which can't and why, and asks
+  first. A copy you've changed since stays where it is. If there's another file
+  with the same name now, the one that comes back gets a number, like
+  `Report (2).pdf`. Nothing is overwritten.
+* **Redo** does again what you just undid.
+* **⋯ > Undo "..."** undoes the newest one without opening the list. Ctrl+Z in a
+  pane is still Windows' own undo.
+* Type in the search box to find a file or folder; a line you open then lists
+  only the files that match. Or pick **Moved**, **Copied**,
+  **Renamed** or **Deleted**.
+
+The list is kept for 30 days, only on this PC, in `DualPaneHistory.txt` next to
+DualPane's settings. **Clear history** empties it; your files stay as they are.
+
+It doesn't have what you do in File Explorer or other programs, files deleted for
+good with Shift+Delete, files that were replaced by a copy or move, what you
+choose in the classic right-click menu, what you drag with the right mouse
+button or out of DualPane, or changes to a file itself, such as trimming a video.
+
 ### When names clash
 
 When you drag files into a pane from the other one or from File Explorer, or
-copy or move them with F7/F8 or the right-click menu, and a file with the same
+copy, move or paste them, and a file with the same
 name is already there, DualPane asks first, in a slim bar near the bottom of its
 window. **Keep both** adds a number to the new copy's name, like
 `Report (2).pdf`. You can also choose **Replace**, **Skip**, **Compare** (see
