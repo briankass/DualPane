@@ -488,9 +488,8 @@ Balanced or Smaller files). DualPane remembers them.
   Image Extensions".
 * **Sound and video** (and WebP pictures) are converted by
   [FFmpeg](https://ffmpeg.org/), which comes with DualPane as `ffmpeg.exe`.
-  If it isn't next to `DualPane.exe` (the self-updater only replaces
-  DualPane.exe), DualPane offers to download it from the latest release, and
-  checks it the same way as updates. A copy of FFmpeg installed elsewhere
+  If it isn't there, DualPane offers to download it from the latest release.
+  [Updates](#updates) keeps it current. A copy of FFmpeg installed elsewhere
   (for example with `winget install ffmpeg`) is used too.
 * **Word, Excel and PowerPoint files** are converted by the Office apps
   installed on the PC, out of sight, with macros turned off. These choices
