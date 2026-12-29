@@ -337,6 +337,7 @@ class Player {
             about.Usage = D3D11_USAGE_STAGING;
             about.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             if (FAILED(device_->CreateTexture2D(&about, nullptr, &readable_))) {
+                Drop(target_);
                 return false;
             }
         }

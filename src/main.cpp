@@ -2269,16 +2269,50 @@ ComPtr<HistorySink> WatchOperation(IFileOperation* operation) {
     return sink;
 }
 
+// While one exists, something is being saved in the background: DualPane waits
+// for that before it ends.
+struct SavingWork {
+    static inline std::atomic<int> count{0};
+    SavingWork() { count++; }
+    ~SavingWork() { count--; }
+    SavingWork(const SavingWork&) = delete;
+    SavingWork& operator=(const SavingWork&) = delete;
+
+    static void Wait(DWORD longest) {
+        ULONGLONG start = GetTickCount64();
+        while (count > 0 && GetTickCount64() - start < longest) {
+            Sleep(10);
+        }
+    }
+};
+
 std::wstring HistoryPath() {
     return ParentPath(g.iniPath) + L"\\DualPaneHistory.txt";
 }
 
-std::vector<history::Entry> LoadHistory() {
+// `ok` tells an empty history from one that can't be read right now, which must
+// not be saved over.
+std::vector<history::Entry> LoadHistory(bool* ok = nullptr) {
     std::string data;
-    HANDLE file = CreateFileW(HistoryPath().c_str(), GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, 0, nullptr);
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 6; i++) {
+        file = CreateFileW(
+            HistoryPath().c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, 0, nullptr);
+        if (file != INVALID_HANDLE_VALUE ||
+            GetLastError() != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+        Sleep(50);  // Something looks at it for a moment
+    }
+    if (ok) {
+        *ok = true;
+    }
     if (file == INVALID_HANDLE_VALUE) {
+        if (ok) {
+            *ok = GetLastError() == ERROR_FILE_NOT_FOUND;
+        }
         return {};
     }
     LARGE_INTEGER size = {};
@@ -2288,6 +2322,9 @@ std::vector<history::Entry> LoadHistory() {
         if (!ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read,
                       nullptr)) {
             read = 0;
+            if (ok) {
+                *ok = false;
+            }
         }
         data.resize(read);
     }
@@ -2313,7 +2350,7 @@ bool SaveHistory(std::vector<history::Entry>& entries) {
     DWORD written = 0;
     bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()),
                         &written, nullptr) &&
-              written == data.size();
+              written == data.size() && FlushFileBuffers(file);
     CloseHandle(file);
     ok = ok && MoveFileExW(partial.c_str(), path.c_str(),
                            MOVEFILE_REPLACE_EXISTING);
@@ -2328,7 +2365,11 @@ void AddHistoryItems(history::Kind kind, std::vector<history::Item> items,
     if (items.empty()) {
         return;
     }
-    std::vector<history::Entry> entries = LoadHistory();
+    bool ok = false;
+    std::vector<history::Entry> entries = LoadHistory(&ok);
+    if (!ok) {
+        return;
+    }
     history::Entry entry;
     entry.id = entries.empty() ? 1 : entries.back().id + 1;
     entry.time = NowFileTime();
@@ -8021,7 +8062,12 @@ void RunUpdateDownload(UpdateDownload& download,
         download.error = L"The download was incomplete. Try again.";
         return;
     }
-    if (!release.exeSha256.empty() && Sha256Hex(data) != release.exeSha256) {
+    if (release.exeSha256.empty()) {
+        download.error = L"GitHub doesn't list a checksum for the new version, "
+                         L"so DualPane can't check it and didn't use it.";
+        return;
+    }
+    if (Sha256Hex(data) != release.exeSha256) {
         download.error = L"The downloaded file doesn't match the checksum "
                          L"GitHub lists for it, so DualPane didn't use it.";
         return;
@@ -8262,7 +8308,6 @@ constexpr WCHAR kGlyphOpenWith = 0xE7AC;
 constexpr WCHAR kGlyphPath = 0xE71B;
 constexpr WCHAR kGlyphFolder = 0xE8B7;
 constexpr WCHAR kGlyphWrench = 0xE90F;
-constexpr WCHAR kGlyphApps = 0xE71D;
 constexpr WCHAR kGlyphSettings = 0xE713;
 constexpr WCHAR kGlyphMore = 0xE712;
 constexpr WCHAR kGlyphAdmin = 0xE7EF;
@@ -16086,6 +16131,7 @@ std::wstring ConvertPicture(const ConvertJob& job, const std::wstring& output) {
         temporary = std::wstring(name) + L".png";
         if (WritePicture(factory.Get(), bitmap.Get(), temporary, L"png", 0,
                          error) != PictureResult::Done) {
+            DeleteFileW(temporary.c_str());
             return error;
         }
         input = temporary;
@@ -16115,7 +16161,7 @@ std::wstring ConvertPicture(const ConvertJob& job, const std::wstring& output) {
     return error;
 }
 
-void ConvertThread() {
+void ConvertThread(std::shared_ptr<SavingWork>) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     RetryMessageFilter filter;
     IMessageFilter* oldFilter = nullptr;
@@ -16125,11 +16171,12 @@ void ConvertThread() {
         ConvertJob job;
         {
             std::lock_guard<std::mutex> lock(g_convert.mutex);
-            if (g_convert.jobs.empty() || g_convert.cancel) {
-                g_convert.jobs.clear();
+            if (g_convert.jobs.empty()) {
                 g_convert.running = false;
                 break;
             }
+            // Cancelling empties the list, so these were added after that.
+            g_convert.cancel = false;
             job = std::move(g_convert.jobs.front());
             g_convert.jobs.pop_front();
             g_convert.current = job.input.substr(job.input.find_last_of(L'\\') + 1);
@@ -16677,7 +16724,7 @@ void QueueConversions(std::vector<ConvertJob> jobs) {
         }
         if (!g_convert.running) {
             g_convert.running = true;
-            std::thread(ConvertThread).detach();
+            std::thread(ConvertThread, std::make_shared<SavingWork>()).detach();
         }
     }
     ShowConvertPanel();
@@ -23248,13 +23295,16 @@ bool UndoHistory(uint64_t id, const std::vector<size_t>& chosen, HWND owner) {
         return false;  // Windows said why
     }
     KeepFromSorting(redo.now);
-    entries = LoadHistory();
+    bool loaded = false;
+    entries = LoadHistory(&loaded);
     for (history::Entry& other : entries) {
         if (other.id == id) {
             other.items = entry.items;
         }
     }
-    SaveHistory(entries);
+    if (loaded) {
+        SaveHistory(entries);
+    }
 
     size_t done = redo.items.size();
     std::wstring files = done == 1 ? L"1 file" : std::to_wstring(done) + L" files";
@@ -23322,13 +23372,16 @@ bool RedoHistory(HWND owner) {
             done++;
         }
     }
-    entries = LoadHistory();
+    bool loaded = false;
+    entries = LoadHistory(&loaded);
     for (history::Entry& other : entries) {
         if (other.id == redo.entry) {
             other.items = entry.items;
         }
     }
-    SaveHistory(entries);
+    if (loaded) {
+        SaveHistory(entries);
+    }
     if (done == 0) {
         MessageBeep(MB_ICONWARNING);
     }
@@ -25081,7 +25134,7 @@ LRESULT CALLBACK UpdatesProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 break;
             }
             int id = LOWORD(wParam);
-            if (id >= ID_UPDATES_PART && id < ID_UPDATES_PART + kPartCount) {
+            if (id >= ID_UPDATES_PART && id < ID_UPDATES_PART + int{kPartCount}) {
                 int part = id - ID_UPDATES_PART;
                 if (view.downloading == part) {
                     view.download->cancel = true;  // The thread tidies up
@@ -37594,6 +37647,36 @@ void ForgetViewerPhoto(const std::wstring& path) {
     g_viewer->versions[path]++;
 }
 
+std::mutex g_rotating;  // One at a time
+
+// When the viewer closes: saves turns that were waiting for an earlier one.
+void FinishViewerTurns() {
+    std::map<std::wstring, int> left;
+    for (const auto& [path, turn] : g_viewer->turns) {
+        if (int quarters = ((turn.wanted % 4) + 4) % 4) {
+            left[path] = quarters;
+        }
+    }
+    if (left.empty()) {
+        return;
+    }
+    std::thread([left, saving = std::make_shared<SavingWork>()] {
+        HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        for (auto [path, quarters] : left) {
+            bool right = quarters != 3;
+            for (int i = right ? quarters : 1; i > 0; i--) {
+                std::lock_guard lock(g_rotating);
+                if (!RotatePhotoFile(path, right)) {
+                    break;
+                }
+            }
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+    }).detach();
+}
+
 void SaveViewerTurn(const std::wstring& path) {
     ViewerTurn& turn = g_viewer->turns[path];
     turn.wanted = ((turn.wanted % 4) + 4) % 4;
@@ -37608,7 +37691,9 @@ void SaveViewerTurn(const std::wstring& path) {
         WatchPreviewFile(g_viewer->pane, path);
     }
     // A thread of its own, to finish even if the viewer is closed.
-    std::thread([path, right, window = g_viewer->window] {
+    std::thread([path, right, window = g_viewer->window,
+                 saving = std::make_shared<SavingWork>()] {
+        std::lock_guard lock(g_rotating);
         HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         auto result = std::make_unique<ViewerLoaded>();
         result->path = path;
@@ -39074,6 +39159,7 @@ LRESULT CALLBACK ViewerWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPara
             std::wstring path = ViewerPath();
             int expected = v.current;
             Pane* pane = v.pane;
+            FinishViewerTurns();
             g_viewer.reset();
             if (IsWindow(pane->hwnd)) {
                 SelectAfterViewer(pane, path, expected);
@@ -39921,10 +40007,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     for (Pane* pane : g.panes) {
         delete pane;
     }
+    SavingWork::Wait(10000);
     LeaveArchiveTemp();
     OleUninitialize();
     if (g.restartAfterExit) {
         RestartUpdatedApp();
     }
-    return 0;
+    // Not `return`: threads may still use what that would take apart.
+    ExitProcess(0);
 }
