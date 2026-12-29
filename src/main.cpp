@@ -45,6 +45,7 @@
 #include "file_check.h"
 #include "file_locks.h"
 #include "folder_sizes.h"
+#include "archive_engine.h"
 #include "history.h"
 #include "inbox_sort.h"
 #include "photo_dates.h"
@@ -121,6 +122,7 @@ constexpr WCHAR kGlyphStarFilled = 0xE735;
 constexpr WCHAR kGlyphHistory = 0xE81C;
 constexpr WCHAR kGlyphPair = 0xE71B;
 constexpr WCHAR kGlyphTerminal = 0xE756;
+constexpr WCHAR kGlyphExtract = 0xE896;
 
 // Menu commands for the Sort and View menus.
 enum : UINT {
@@ -325,11 +327,38 @@ class BrowserEvents;
 class NameFilter;
 
 // One folder in a pane's clickable path bar.
+// An archive that a pane shows; see "Archives".
+struct ArchiveView {
+    std::wstring file;   // What it's read from
+    std::wstring shown;  // Where it is for the user. For an archive in another
+                         // one, that's not the same: "C:\a.zip\b.zip"
+    std::shared_ptr<archive::Reader> reader;
+    std::shared_ptr<const archive::Tree> tree;
+    std::wstring password;  // Only kept while it's open
+    std::string mark;       // Windows' mark for downloads, for what's extracted
+    bool locked = false;
+    std::shared_ptr<ArchiveView> outer;  // The one it's in
+
+    int folder = 0;  // The open one, in the tree
+    std::vector<int> back;
+    std::vector<int> forward;
+    std::vector<int> rows;  // What the list shows
+    std::wstring filter;
+    bool everywhere = false;  // Filters what's in the folders below too
+    int sortColumn = 0;
+    bool descending = false;
+    std::map<int, std::wstring> unpacked;  // Files that were looked at
+    std::shared_ptr<std::atomic<bool>> previewCancel;
+};
+
 struct Crumb {
     Pidl pidl;
     std::wstring name;
     RECT textRect = {};
     RECT chevronRect = {};
+    // In an archive, instead of the pidl.
+    std::shared_ptr<ArchiveView> archive;
+    int node = 0;
 };
 
 struct Pane {
@@ -378,6 +407,18 @@ struct Pane {
     };
     std::vector<ShownSearch> shownSearches;  // To know them after Back
 
+    // Archive, over the folder
+    std::shared_ptr<ArchiveView> archive;
+    HWND archiveList = nullptr;
+    HWND archiveTo = nullptr;    // Extract to the other pane
+    HWND archiveHere = nullptr;  // Extract here
+    int archiveListWidth = 0;
+    int archivePreviewNode = -1;
+    std::wstring archiveToOpen;  // As soon as possible; see OpenArchiveLater
+    std::wstring archiveInner;
+    bool archiveHereToo = false;
+    bool archiveWaits = false;   // For the folder it's in
+
     // Preview column
     bool showPreview = false;
     RECT previewRect = {};
@@ -406,6 +447,7 @@ struct Pane {
     std::vector<std::wstring> pendingSelect;
     std::wstring pendingSelectFolder;
     ULONGLONG pendingSelectUntil = 0;
+    bool pendingKeepFocus = false;  // Selecting them leaves the focus alone
     bool pendingMove = false;
     bool sortNewestFirst = false;  // Sort the Recent view once it opens
 
@@ -446,6 +488,33 @@ Pane* OtherPane() {
 }
 
 void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl);
+void AddArchiveCrumbs(Pane* pane);
+void ArchiveBack(Pane* pane);
+void ArchiveForward(Pane* pane);
+void ArchiveUp(Pane* pane);
+void CloseArchive(Pane* pane);
+void CopyArchivePaths(Pane* pane);
+void CopyFromArchive(Pane* pane);
+void ExtractToOtherPane(Pane* pane);
+void FilterArchive(Pane* pane, bool everywhere);
+void GoToArchiveFolder(Pane* pane, std::shared_ptr<ArchiveView> view, int node);
+void OpenArchiveLater(Pane* pane, const std::wstring& path,
+                      const std::wstring& inner, bool here);
+void RefreshArchive(Pane* pane);
+void ShowArchive(Pane* pane, std::shared_ptr<ArchiveView> view, int node,
+                 int select = -1);
+void TellArchiveIsReadOnly();
+void UpdateArchivePreview(Pane* pane);
+void UpdateArchiveStatus(Pane* pane);
+bool IsArchiveFile(const std::wstring& path);
+std::vector<int> SelectedInArchive(Pane* pane);
+std::wstring ArchiveInPath(const std::wstring& path, std::wstring& inner);
+std::wstring ArchivePlace(const ArchiveView& view, int node);
+std::wstring OtherPaneFolder(Pane* pane, bool tell = true);
+std::wstring SelectedArchive(Pane* pane);
+void ExtractArchives(const std::vector<std::wstring>& paths,
+                     const std::wstring& folder);
+std::wstring FileNameOf(const std::wstring& path);
 void OnPaneNavigationPending(Pane* pane);
 void BeginPathEdit(Pane* pane);
 void EndPathEdit(Pane* pane);
@@ -519,6 +588,7 @@ std::wstring TerminalFolder(Pane* pane);
 constexpr UINT kStartupUpdateChecked = WM_APP + 12;
 constexpr UINT kPaneDrop = WM_APP + 15;
 constexpr UINT kPreviewReady = WM_APP + 2;
+constexpr UINT kOpenArchive = WM_APP + 80;
 void LayoutMain();
 void SaveSettings();
 
@@ -547,8 +617,20 @@ class BrowserEvents : public IExplorerBrowserEvents {
         return refs;
     }
 
-    IFACEMETHODIMP OnNavigationPending(PCIDLIST_ABSOLUTE) override {
+    IFACEMETHODIMP OnNavigationPending(PCIDLIST_ABSOLUTE pidl) override {
         if (pane_) {
+            // Windows would show a ZIP file in its own way.
+            PWSTR name = nullptr;
+            if (SUCCEEDED(SHGetNameFromIDList(
+                    pidl, SIGDN_DESKTOPABSOLUTEPARSING, &name))) {
+                std::wstring inner;
+                std::wstring file = ArchiveInPath(name, inner);
+                CoTaskMemFree(name);
+                if (!file.empty()) {
+                    OpenArchiveLater(pane_, file, inner, false);
+                    return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                }
+            }
             OnPaneNavigationPending(pane_);
         }
         return S_OK;
@@ -1276,7 +1358,8 @@ int LabelButtonWidth(HWND button) {
 ////////////////////////////////////////////////////////////////////////////////
 // Pane actions
 
-Pidl GetPaneFolder(Pane* pane) {
+// What Windows' folder view shows, also if an archive is open over it.
+Pidl BrowserFolder(Pane* pane) {
     Pidl pidl;
     ComPtr<IFolderView> folderView;
     ComPtr<IShellItem> folder;
@@ -1288,9 +1371,17 @@ Pidl GetPaneFolder(Pane* pane) {
     return pidl;
 }
 
+// The folder a pane shows. None while it shows an archive.
+Pidl GetPaneFolder(Pane* pane) {
+    return pane->archive ? Pidl() : BrowserFolder(pane);
+}
+
 // The single selected folder in a pane, if exactly one folder is selected.
 Pidl GetSelectedFolder(Pane* pane) {
     Pidl pidl;
+    if (pane->archive) {
+        return pidl;
+    }
     ComPtr<IFolderView2> folderView;
     ComPtr<IShellItemArray> selection;
     ComPtr<IShellItem> item;
@@ -1309,6 +1400,10 @@ Pidl GetSelectedFolder(Pane* pane) {
 }
 
 void FocusView(Pane* pane) {
+    if (pane->archive) {
+        SetFocus(pane->archiveList);
+        return;
+    }
     ComPtr<IShellView> view;
     HWND viewWindow = nullptr;
     if (pane->browser &&
@@ -1321,6 +1416,9 @@ void FocusView(Pane* pane) {
 void UpdateTitle() {
     Pidl folder = GetPaneFolder(ActivePane());
     std::wstring name = PidlName(folder.Get(), SIGDN_NORMALDISPLAY);
+    if (const auto& view = ActivePane()->archive) {
+        name = FileNameOf(ArchivePlace(*view, view->folder));
+    }
     std::wstring title =
         name.empty() ? std::wstring(kAppName) : name + L" - " + kAppName;
     SetWindowTextW(g.main, title.c_str());
@@ -1339,11 +1437,12 @@ void SetActivePane(int index) {
 
 void Navigate(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     if (pane->browser && pidl) {
+        CloseArchive(pane);
         pane->browser->BrowseToIDList(pidl, SBSP_ABSOLUTE);
     }
 }
 
-// Opens a typed path: folders (including zip files) open in the pane, other
+// Opens a typed path: folders and archives open in the pane, other
 // files open in their default app.
 bool OpenPath(Pane* pane, PCWSTR text) {
     WCHAR expanded[4096];
@@ -1353,6 +1452,12 @@ bool OpenPath(Pane* pane, PCWSTR text) {
     StrTrimW(expanded, L" \t\"");
     if (!*expanded) {
         return false;
+    }
+    std::wstring inner;
+    std::wstring file = ArchiveInPath(expanded, inner);
+    if (!file.empty()) {
+        OpenArchiveLater(pane, file, inner, false);
+        return true;
     }
 
     Pidl pidl;
@@ -1377,6 +1482,12 @@ bool OpenPath(Pane* pane, PCWSTR text) {
 }
 
 void ResetPathText(Pane* pane) {
+    if (pane->archive) {
+        SetWindowTextW(
+            pane->path,
+            ArchivePlace(*pane->archive, pane->archive->folder).c_str());
+        return;
+    }
     Pidl folder = GetPaneFolder(pane);
     SetWindowTextW(pane->path,
                    PidlName(folder.Get(), SIGDN_DESKTOPABSOLUTEEDITING).c_str());
@@ -1416,8 +1527,15 @@ void NoteSearchResults(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
 void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     NoteSearchResults(pane, pidl);
 
-    SetWindowTextW(pane->path,
-                   PidlName(pidl, SIGDN_DESKTOPABSOLUTEEDITING).c_str());
+    if (pane->archiveWaits) {
+        PostMessageW(pane->hwnd, kOpenArchive, 0, 0);
+    }
+    if (pane->archive) {
+        ResetPathText(pane);
+    } else {
+        SetWindowTextW(pane->path,
+                       PidlName(pidl, SIGDN_DESKTOPABSOLUTEEDITING).c_str());
+    }
     RebuildCrumbs(pane, pidl);
     UpdateSearchCue(pane, pidl);
     pane->freeSpaceCheckedAt = 0;
@@ -1434,18 +1552,34 @@ void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
 }
 
 void GoBack(Pane* pane) {
+    if (pane->archive) {
+        ArchiveBack(pane);
+        return;
+    }
     pane->browser->BrowseToIDList(nullptr, SBSP_NAVIGATEBACK);
 }
 
 void GoForward(Pane* pane) {
+    if (pane->archive) {
+        ArchiveForward(pane);
+        return;
+    }
     pane->browser->BrowseToIDList(nullptr, SBSP_NAVIGATEFORWARD);
 }
 
 void GoUp(Pane* pane) {
+    if (pane->archive) {
+        ArchiveUp(pane);
+        return;
+    }
     pane->browser->BrowseToIDList(nullptr, SBSP_PARENT);
 }
 
 void Refresh(Pane* pane) {
+    if (pane->archive) {
+        RefreshArchive(pane);
+        return;
+    }
     ComPtr<IShellView> view;
     if (SUCCEEDED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put())))) {
         view->Refresh();
@@ -1453,15 +1587,32 @@ void Refresh(Pane* pane) {
 }
 
 void SwapPanes() {
-    Pidl left = GetPaneFolder(g.panes[0]);
-    Pidl right = GetPaneFolder(g.panes[1]);
+    Pidl left = BrowserFolder(g.panes[0]);
+    Pidl right = BrowserFolder(g.panes[1]);
+    std::shared_ptr<ArchiveView> archives[] = {g.panes[0]->archive,
+                                               g.panes[1]->archive};
     Navigate(g.panes[0], right.Get());
     Navigate(g.panes[1], left.Get());
+    for (int i = 0; i < 2; i++) {
+        if (archives[i]) {
+            ShowArchive(g.panes[1 - i], archives[i], archives[i]->folder);
+        }
+    }
 }
 
 // Shows the selected folder (or, with nothing selected, the current folder) in
 // the other pane.
 void ShowInOtherPane() {
+    if (ActivePane()->archive) {
+        // The same archive, but each pane can be somewhere else in it.
+        auto view = std::make_shared<ArchiveView>(*ActivePane()->archive);
+        view->previewCancel.reset();
+        std::vector<int> nodes = SelectedInArchive(ActivePane());
+        bool folder = nodes.size() == 1 && (*view->tree)[nodes[0]].folder;
+        CloseArchive(OtherPane());
+        ShowArchive(OtherPane(), view, folder ? nodes[0] : view->folder);
+        return;
+    }
     Pidl folder = GetSelectedFolder(ActivePane());
     if (!folder) {
         folder = GetPaneFolder(ActivePane());
@@ -2219,12 +2370,14 @@ std::wstring LowerText(std::wstring text);
 
 // Copies or moves items into a folder, with the usual Windows progress and
 // undo handling, and DualPane's own question when names clash. `result` gets
-// the names they have there.
+// the names they have there. `extractedFrom` is the archive the files were just
+// unpacked from, if that's where they're from.
 void TransferItems(IShellItemArray* selection,
                    PCIDLIST_ABSOLUTE destinationFolder,
                    const std::wstring& sourceName,
                    bool move,
-                   std::vector<std::wstring>* result = nullptr) {
+                   std::vector<std::wstring>* result = nullptr,
+                   const std::wstring* extractedFrom = nullptr) {
     DWORD count = 0;
     if (!selection || FAILED(selection->GetCount(&count)) || count == 0) {
         MessageBeep(MB_ICONINFORMATION);
@@ -2307,6 +2460,7 @@ void TransferItems(IShellItemArray* selection,
             }
         }
     }
+    size_t staging = extractedFrom ? ParentPath(sources[0]).size() : 0;
     if (move && sameFolderCount == static_cast<int>(count)) {
         MessageBeep(MB_ICONINFORMATION);  // Everything is already there.
         return;
@@ -2316,7 +2470,9 @@ void TransferItems(IShellItemArray* selection,
     if (conflictCount > 0) {
         if (!g.keepBothOnConflict) {
             std::wstring summary =
-                std::wstring(move ? L"Moving " : L"Copying ") +
+                std::wstring(extractedFrom ? L"Extracting "
+                             : move        ? L"Moving "
+                                           : L"Copying ") +
                 std::to_wstring(count) + (count == 1 ? L" item" : L" items") +
                 L" from " + sourceName;
             std::wstring destinationName =
@@ -2374,7 +2530,7 @@ void TransferItems(IShellItemArray* selection,
         pause = std::make_unique<PreviewPause>();
         std::vector<std::wstring> moving = sources;
         std::erase(moving, L"");
-        if (!FreeForMove(moving, inUse)) {
+        if (!extractedFrom && !FreeForMove(moving, inUse)) {
             return;
         }
     }
@@ -2386,6 +2542,11 @@ void TransferItems(IShellItemArray* selection,
     }
     operation->SetOwnerWindow(g.main);
     DWORD flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | kFofxAddUndoRecord;
+    if (extractedFrom) {
+        // Ctrl+Z would move them back to where they were unpacked. DualPane's
+        // own history can undo it.
+        flags = FOF_NOCONFIRMMKDIR;
+    }
     for (DWORD i = 0; i < count; i++) {
         if (conflicts[i] && choices[i] == ConflictChoice::Replace) {
             flags |= FOF_NOCONFIRMATION;
@@ -2459,6 +2620,14 @@ void TransferItems(IShellItemArray* selection,
     }
     ComPtr<HistorySink> sink = WatchOperation(operation.Get());
     operation->PerformOperations();
+    if (extractedFrom) {
+        for (history::Event& event : sink->events) {
+            event.item.from = *extractedFrom + event.item.from.substr(
+                std::min(staging, event.item.from.size()));
+        }
+        AddHistory(history::Kind::Extracted, sink);
+        return;
+    }
     AddHistory(move ? history::Kind::Moved : history::Kind::Copied, sink);
     if (!move) {
         return;
@@ -2478,6 +2647,14 @@ void TransferItems(IShellItemArray* selection,
 
 // Copies or moves the active pane's selection into the other pane's folder.
 void TransferSelection(bool move) {
+    if (ActivePane()->archive) {
+        ExtractToOtherPane(ActivePane());
+        return;
+    }
+    if (OtherPane()->archive) {
+        TellArchiveIsReadOnly();
+        return;
+    }
     ComPtr<IFolderView2> folderView;
     ComPtr<IShellItemArray> selection;
     if (SUCCEEDED(ActivePane()->browser->GetCurrentView(
@@ -2583,7 +2760,7 @@ void SaveSettings() {
     }
 
     for (int i = 0; i < 2; i++) {
-        Pidl folder = GetPaneFolder(g.panes[i]);
+        Pidl folder = BrowserFolder(g.panes[i]);
         std::wstring path = PidlName(folder.Get(), SIGDN_DESKTOPABSOLUTEPARSING);
         if (!path.empty()) {
             WriteIniString(i == 0 ? L"LeftFolder" : L"RightFolder", path);
@@ -2715,6 +2892,20 @@ void RebuildCrumbs(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     pane->crumbList.clear();
     pane->hotPart = kPartNone;
     Pidl current = ClonePidl(pidl);
+    Pidl file;
+    if (pane->archive) {
+        // The folder the archive is in, and then the folders in the archive.
+        const ArchiveView* view = pane->archive.get();
+        while (view->outer) {
+            view = view->outer.get();
+        }
+        if (SUCCEEDED(SHParseDisplayName(view->file.c_str(), nullptr,
+                                         file.Put(), 0, nullptr))) {
+            current = ClonePidl(file.Get());
+            ILRemoveLastID(reinterpret_cast<PUIDLIST_RELATIVE>(
+                const_cast<PIDLIST_ABSOLUTE>(current.Get())));
+        }
+    }
     // Walk up from the folder to the desktop; the desktop itself isn't shown.
     while (current && current.Get()->mkid.cb != 0) {
         Crumb crumb;
@@ -2726,7 +2917,10 @@ void RebuildCrumbs(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
             break;
         }
     }
-    pane->folderIcon = IconIndexForPidl(pidl);
+    if (pane->archive) {
+        AddArchiveCrumbs(pane);
+    }
+    pane->folderIcon = IconIndexForPidl(pane->archive ? file.Get() : pidl);
     LayoutCrumbs(pane);
     InvalidateRect(pane->crumbs, nullptr, FALSE);
 }
@@ -2837,7 +3031,11 @@ struct MenuFolder {
     Pidl pidl;
     std::wstring name;
     int icon = -1;
+    std::shared_ptr<ArchiveView> archive;  // In an archive, instead of the pidl
+    int node = 0;
 };
+std::vector<MenuFolder> ArchiveSubfolders(
+    const std::shared_ptr<ArchiveView>& view, int node);
 
 // One item of a path bar menu. These menus are drawn by DualPane itself (see
 // MeasureFolderMenuItem and DrawFolderMenuItem) so they follow its light or
@@ -3092,7 +3290,13 @@ RECT ClientToScreenRect(HWND hWnd, RECT rc) {
 
 void OnCrumbClick(Pane* pane, int part) {
     if (part >= 0 && part % 2 == 0) {
-        Navigate(pane, pane->crumbList[part / 2].pidl.Get());
+        Crumb& crumb = pane->crumbList[part / 2];
+        if (crumb.archive) {
+            GoToArchiveFolder(pane, std::shared_ptr(crumb.archive), crumb.node);
+        } else {
+            Pidl pidl = ClonePidl(crumb.pidl.Get());
+            Navigate(pane, pidl.Get());
+        }
         FocusView(pane);
         return;
     }
@@ -3107,9 +3311,15 @@ void OnCrumbClick(Pane* pane, int part) {
             MenuFolder entry;
             entry.pidl = ClonePidl(pane->crumbList[i].pidl.Get());
             entry.name = pane->crumbList[i].name;
-            entry.icon = IconIndexForPidl(entry.pidl.Get());
+            entry.archive = pane->crumbList[i].archive;
+            entry.node = pane->crumbList[i].node;
+            entry.icon = entry.archive ? pane->folderIcon
+                                       : IconIndexForPidl(entry.pidl.Get());
             folders.push_back(std::move(entry));
         }
+    } else if (part >= 0 && pane->crumbList[part / 2].archive) {
+        const Crumb& crumb = pane->crumbList[part / 2];
+        folders = ArchiveSubfolders(crumb.archive, crumb.node);
     } else {
         PCIDLIST_ABSOLUTE parent = nullptr;
         if (part == kPartRootChevron) {
@@ -3168,7 +3378,12 @@ void OnCrumbClick(Pane* pane, int part) {
     InvalidateRect(pane->crumbs, nullptr, FALSE);
 
     if (choice >= 0) {
-        Navigate(pane, folders[choice].pidl.Get());
+        if (folders[choice].archive) {
+            GoToArchiveFolder(pane, folders[choice].archive,
+                              folders[choice].node);
+        } else {
+            Navigate(pane, folders[choice].pidl.Get());
+        }
         FocusView(pane);
     }
 }
@@ -3352,7 +3567,10 @@ void SetSearchTextSilently(Pane* pane, PCWSTR text) {
 
 void UpdateSearchCue(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     std::wstring cue;
-    if (pane->inSearchResults) {
+    if (pane->archive) {
+        cue = L"Filter in " + FileNameOf(ArchivePlace(*pane->archive,
+                                                      pane->archive->folder));
+    } else if (pane->inSearchResults) {
         cue = L"Search again";
     } else {
         cue = std::wstring(pane->filter ? L"Filter in " : L"Search in ") +
@@ -3363,6 +3581,10 @@ void UpdateSearchCue(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
 }
 
 void ApplyFilter(Pane* pane) {
+    if (pane->archive) {
+        FilterArchive(pane, false);
+        return;
+    }
     if (!pane->filter) {
         return;  // Filtering isn't available; Enter still searches.
     }
@@ -3431,6 +3653,11 @@ Pidl SearchOrigin(Pane* pane) {
 // show in the pane like a folder.
 void SearchSubfolders(Pane* pane) {
     std::wstring query = Trimmed(GetWindowString(pane->search));
+    if (pane->archive) {
+        KillTimer(pane->hwnd, kFilterTimer);
+        FilterArchive(pane, true);
+        return;
+    }
     if (query.empty()) {
         return;
     }
@@ -3447,6 +3674,12 @@ void SearchSubfolders(Pane* pane) {
 // Esc in the search box: clear it, and leave search results.
 void ClearSearch(Pane* pane) {
     KillTimer(pane->hwnd, kFilterTimer);
+    if (pane->archive) {
+        SetSearchTextSilently(pane, L"");
+        FilterArchive(pane, false);
+        FocusView(pane);
+        return;
+    }
     if (GetWindowTextLengthW(pane->search) > 0) {
         SetSearchTextSilently(pane, L"");
         if (pane->filter && pane->filterActive) {
@@ -3478,6 +3711,10 @@ std::wstring FormatBytes(ULONGLONG bytes) {
 }
 
 void UpdateStatus(Pane* pane) {
+    if (pane->archive) {
+        UpdateArchiveStatus(pane);
+        return;
+    }
     ComPtr<IFolderView2> folderView;
     if (!pane->browser ||
         FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put())))) {
@@ -4642,6 +4879,15 @@ LRESULT CALLBACK ListHeadingProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 DeleteObject(border);
                 InflateRect(&rc, -S(6), 0);
                 SetBkMode(draw->hdc, TRANSPARENT);
+                if (item.fmt & (HDF_SORTUP | HDF_SORTDOWN)) {
+                    RECT arrow = {rc.right - S(12), rc.top, rc.right, rc.bottom};
+                    if ((item.fmt & HDF_JUSTIFYMASK) == HDF_RIGHT) {
+                        arrow = {rc.left, rc.top, rc.left + S(12), rc.bottom};
+                    }
+                    DrawGlyph(draw->hdc,
+                              item.fmt & HDF_SORTUP ? 0xE70E : 0xE70D,
+                              g.smallIconFont, arrow, g.colors.text);
+                }
                 SetTextColor(draw->hdc, g.colors.text);
                 DrawTextW(draw->hdc, text, -1, &rc,
                           ((item.fmt & HDF_JUSTIFYMASK) == HDF_RIGHT
@@ -5856,6 +6102,7 @@ void ClearPreview(Pane* pane) {
         pane->previewBitmap = nullptr;
     }
     pane->previewItem = Pidl();
+    pane->archivePreviewNode = -1;
     pane->previewSelectedCount = -1;
     pane->previewLoading = false;
     pane->previewName.clear();
@@ -6108,6 +6355,10 @@ void WatchPreviewFile(Pane* pane, const std::wstring& path) {
 
 void UpdatePreview(Pane* pane) {
     if (!pane->showPreview || g.previewPaused || !pane->browser) {
+        return;
+    }
+    if (pane->archive) {
+        UpdateArchivePreview(pane);
         return;
     }
     if (!pane->previewWatch.empty()) {
@@ -7113,6 +7364,7 @@ struct MessageDialog {
     int width = 480;
     std::function<void(HWND)> start;  // Called once the dialog is showing
     std::wstring* text = nullptr;     // Asks for this, if set
+    bool password = false;            // Shows dots instead
 
     HWND window = nullptr;
     HWND textBox = nullptr;
@@ -7274,9 +7526,11 @@ int ShowMessageDialog(MessageDialog& dialog) {
 
     if (dialog.text) {
         constexpr int kTextBox = 100;
-        dialog.textBox = CreateTextBox(dialog.window, kTextBox, nullptr, 0);
+        dialog.textBox = CreateTextBox(dialog.window, kTextBox, nullptr,
+                                       dialog.password ? ES_PASSWORD : 0);
         PlaceTextBox(dialog.textBox, dialog.textRect);
-        SendMessageW(dialog.textBox, EM_SETLIMITTEXT, 100, 0);
+        SendMessageW(dialog.textBox, EM_SETLIMITTEXT,
+                     dialog.password ? 500 : 100, 0);
         SetWindowTextW(dialog.textBox, dialog.text->c_str());
         SendMessageW(dialog.textBox, EM_SETSEL, 0, -1);
     }
@@ -7346,7 +7600,7 @@ int ShowMessageDialog(MessageDialog& dialog) {
     }
 
     if (dialog.textBox) {
-        WCHAR text[128];
+        WCHAR text[512];
         GetWindowTextW(dialog.textBox, text, ARRAYSIZE(text));
         *dialog.text = text;
     }
@@ -7843,7 +8097,10 @@ void ShowAbout() {
                     L"Version " +
                         AppVersion() +
                         L". The source code and downloads are on GitHub: "
-                        L"github.com/briankass/DualPane",
+                        L"github.com/briankass/DualPane\n\n"
+                        L"Archives are opened with parts of 7-Zip by Igor "
+                        L"Pavlov, which is licensed under the GNU LGPL and "
+                        L"the unRAR license restriction: www.7-zip.org",
                     {{kGlyphGlobe, L"Open on GitHub"}, {kGlyphClose, L"Close"}},
                     1) == 0) {
         OpenUrl(kRepositoryPage);
@@ -7984,6 +8241,9 @@ enum : UINT {
     IDC_BUTTON_LABELS,
     IDC_VIEW_PHOTO = 0x70F0,
     IDC_PICTURE_TEXT = 0x70F1,
+    IDC_ARCHIVE_TO = 0x70F2,
+    IDC_ARCHIVE_HERE = 0x70F3,
+    IDC_ARCHIVE_COPY = 0x70F4,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -7997,6 +8257,7 @@ constexpr WCHAR kGlyphOpen = 0xE8E5;
 constexpr WCHAR kGlyphOpenPane = 0xE8A0;
 constexpr WCHAR kGlyphOpenWith = 0xE7AC;
 constexpr WCHAR kGlyphPath = 0xE71B;
+constexpr WCHAR kGlyphFolder = 0xE8B7;
 constexpr WCHAR kGlyphWrench = 0xE90F;
 constexpr WCHAR kGlyphApps = 0xE71D;
 constexpr WCHAR kGlyphSettings = 0xE713;
@@ -8836,6 +9097,10 @@ void CopyItemPaths(IShellItemArray* items) {
 
 // Ctrl+Shift+C, as in File Explorer.
 void CopySelectedPaths(Pane* pane) {
+    if (pane && pane->archive) {
+        CopyArchivePaths(pane);
+        return;
+    }
     ComPtr<IFolderView2> folderView;
     ComPtr<IShellItemArray> items;
     if (pane && pane->browser &&
@@ -9680,8 +9945,13 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     HMENU menu = CreateCompactPopup();
     AddTopRow(menu);
 
+    bool archives = !filePaths.empty() && filePaths.size() == count &&
+                    std::all_of(filePaths.begin(), filePaths.end(),
+                                IsArchiveFile);
+    bool singleArchive = archives && count == 1;
+
     // Open, with the default app's icon when there is one.
-    if (singleFolder || defaultId) {
+    if (singleFolder || singleArchive || defaultId) {
         CompactMenuItem* open =
             AddCompactCommand(menu, IDC_OPEN, L"Open", kGlyphOpen, L"Enter");
         if (singleFolder) {
@@ -9697,8 +9967,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
                                             extension.c_str(), nullptr, exe,
                                             &size))) {
                 for (const OpenWithApp& app : g_compact.apps) {
-                    if (_wcsicmp(HandlerPath(app.handler.Get()).c_str(), exe) ==
-                        0) {
+                    if (!archives &&
+                        _wcsicmp(HandlerPath(app.handler.Get()).c_str(), exe) ==
+                            0) {
                         open->icon = OpenWithAppIcon(app.handler.Get());
                         break;
                     }
@@ -9735,6 +10006,18 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         } else {
             DestroyMenu(openWith);
         }
+    }
+    if (archives) {
+        std::wstring folder = OtherPaneFolder(pane, false);
+        AddCompactSeparator(menu);
+        if (!folder.empty()) {
+            std::wstring place = FileNameOf(folder);
+            AddCompactCommand(
+                menu, IDC_ARCHIVE_TO,
+                L"Extract to " + (place.empty() ? folder : ShortName(place, 24)),
+                kGlyphExtract);
+        }
+        AddCompactCommand(menu, IDC_ARCHIVE_HERE, L"Extract here", kGlyphFolder);
     }
     // Windows' own commands, each in the section it fits.
     auto addVerbs = [&](std::initializer_list<PCWSTR> verbs) {
@@ -9904,11 +10187,17 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
                                  pt);
         }
     } else if (command == IDC_OPEN) {
-        if (singleFolder && firstPidl) {
+        if (singleArchive) {
+            OpenArchiveLater(pane, filePaths[0], L"", true);
+        } else if (singleFolder && firstPidl) {
             Navigate(pane, firstPidl.Get());
         } else if (defaultId) {
             InvokeClassicCommand(contextMenu.Get(), owner, defaultId, pt);
         }
+    } else if (command == IDC_ARCHIVE_TO) {
+        ExtractArchives(filePaths, OtherPaneFolder(pane));
+    } else if (command == IDC_ARCHIVE_HERE) {
+        ExtractArchives(filePaths, ParentPath(filePaths[0]));
     } else if (command == IDC_OPEN_OTHER_PANE && firstPidl) {
         Navigate(g.panes[1 - pane->index], firstPidl.Get());
     } else if (command == IDC_VIEW_PHOTO) {
@@ -9983,6 +10272,15 @@ LRESULT CALLBACK ViewMenuSubclassProc(HWND hWnd,
             return 0;
         }
     }
+    if (uMsg == WM_LBUTTONDBLCLK && !(wParam & (MK_CONTROL | MK_SHIFT))) {
+        // An archive opens in the pane, whichever app Windows has for it.
+        auto* pane = reinterpret_cast<Pane*>(refData);
+        std::wstring file = SelectedArchive(pane);
+        if (!file.empty()) {
+            OpenArchiveLater(pane, file, L"", true);
+            return 0;
+        }
+    }
     if (uMsg == WM_NCDESTROY) {
         RemovePropW(hWnd, L"DualPaneDropTarget");
         RemoveWindowSubclass(hWnd, ViewMenuSubclassProc, 1);
@@ -9994,6 +10292,12 @@ LRESULT CALLBACK ViewMenuSubclassProc(HWND hWnd,
 // names that clash in its own way, so DualPane stands in front of it: files
 // from one of the panes, or from File Explorer, are copied or moved like the
 // buttons do it, and everything else is passed on.
+
+// What's dragged out of an archive. It's only unpacked once it's dropped.
+struct ArchiveDrag {
+    std::wstring folder;  // Where it was dropped, if that's in a pane
+};
+ArchiveDrag* g_archiveDrag = nullptr;
 
 struct PaneDrop {
     std::vector<std::wstring> paths;
@@ -10326,6 +10630,23 @@ class PaneDropTarget final : public IDropTarget {
                         DWORD* effect) override {
         auto drop = std::make_unique<PaneDrop>();
         std::wstring why;
+        if (g_archiveDrag) {
+            // From an archive in the other pane, which it's extracted from.
+            DROPDESCRIPTION description = {};
+            bool described = ReadDropDescription(data, description);
+            Pane* pane = g.panes[pane_];
+            g_archiveDrag->folder =
+                PaneDropFolder(pane, view_, {pt.x, pt.y},
+                               described ? description.szInsert : L"", why);
+            if (g_archiveDrag->folder.empty()) {
+                g_archiveDrag->folder =
+                    SaveFolderPath(GetPaneFolder(pane).Get());
+            }
+            g_dropReport = L"extracted by DualPane";
+            inner_->DragLeave();
+            *effect = DROPEFFECT_NONE;
+            return S_OK;
+        }
         if (rightButton_) {
             why = L"right mouse button";
         } else if (g_paneDrop) {
@@ -10856,6 +11177,7 @@ void ApplyPendingSelection(Pane* pane) {
     }
     auto clear = [pane]() {
         pane->pendingSelect.clear();
+        pane->pendingKeepFocus = false;
         pane->pendingMove = false;
     };
     if (GetTickCount64() > pane->pendingSelectUntil) {
@@ -10875,6 +11197,8 @@ void ApplyPendingSelection(Pane* pane) {
     }
     int wanted = 0;
     bool first = true;
+    HWND focus = pane->pendingKeepFocus && pane != ActivePane() ? GetFocus()
+                                                                : nullptr;
     for (const std::wstring& name : pane->pendingSelect) {
         std::wstring path = pane->pendingSelectFolder;
         if (path.empty() || path.back() != L'\\') {
@@ -10892,10 +11216,16 @@ void ApplyPendingSelection(Pane* pane) {
         }
         UINT flags = SVSI_SELECT;
         if (first) {
-            flags |= SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED;
+            flags |= SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE;
+            if (!focus) {
+                flags |= SVSI_FOCUSED;  // Would make this the active pane
+            }
             first = false;
         }
         view->SelectItem(ILFindLastID(item.Get()), flags);
+    }
+    if (focus && GetFocus() != focus) {
+        SetFocus(focus);
     }
     if (wanted == 0) {
         clear();
@@ -11390,6 +11720,9 @@ std::vector<std::wstring> PathsOfItems(IShellItemArray* items) {
 }
 
 std::vector<std::wstring> SelectedPaths(Pane* pane) {
+    if (pane->archive) {
+        return {};  // Those aren't files on disk
+    }
     ComPtr<IFolderView2> folderView;
     ComPtr<IShellItemArray> items;
     if (pane->browser &&
@@ -11406,6 +11739,10 @@ std::vector<std::wstring> SelectedPaths(Pane* pane) {
 void TransferBasket(bool move) {
     HideBasketPanel();
     Pane* pane = ActivePane();
+    if (pane->archive) {
+        TellArchiveIsReadOnly();
+        return;
+    }
     Pidl folder = GetPaneFolder(pane);
     std::wstring folderPath = SaveFolderPath(folder.Get());
     auto isThere = [&](const std::wstring& path) {
@@ -12505,6 +12842,25 @@ void UpdateSuggestions(Pane* pane) {
     if (query.empty()) {
         // Nothing typed yet: recent files and folders.
         PlaceSuggestions(pane, RecentSuggestions(pane));
+        return;
+    }
+
+    if (pane->archive) {
+        // Just what Enter does.
+        SuggestRow row;
+        row.kind = SuggestRow::SearchHere;
+        row.text = L"Search \u201C" + query + L"\u201D in " +
+                   FileNameOf(ArchivePlace(*pane->archive,
+                                           pane->archive->folder)) +
+                   L" and its subfolders";
+        row.top = S(6);
+        row.height = std::max(S(36), g.textHeight + S(16));
+        int height = row.height + S(12);
+        g_suggest.pane = pane;
+        g_suggest.selected = -1;
+        g_suggest.rows.clear();
+        g_suggest.rows.push_back(std::move(row));
+        PlaceSuggestions(pane, height);
         return;
     }
 
@@ -13641,7 +13997,7 @@ bool ShowBatchRename(Pane* pane) {
     ComPtr<IShellView> view;
     ComPtr<IShellItemArray> items;
     DWORD count = 0;
-    if (!pane || !pane->browser ||
+    if (!pane || !pane->browser || pane->archive ||
         FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
         FAILED(view->GetItemObject(SVGIO_SELECTION | SVGIO_FLAG_VIEWORDER,
                                    IID_PPV_ARGS(items.Put()))) ||
@@ -16576,7 +16932,7 @@ std::vector<std::wstring> SelectedFiles(Pane* pane) {
     ComPtr<IFolderView2> folderView;
     ComPtr<IShellItemArray> items;
     DWORD count = 0;
-    if (!pane || !pane->browser ||
+    if (!pane || !pane->browser || pane->archive ||
         FAILED(pane->browser->GetCurrentView(
             IID_PPV_ARGS(folderView.Put()))) ||
         FAILED(folderView->GetSelection(FALSE, items.Put())) || !items ||
@@ -18632,7 +18988,6 @@ bool HandleDuplicatesCommand(UINT command,
 // what's in them, without measuring again.
 
 constexpr UINT kSizesShow = 0x7700;
-constexpr WCHAR kGlyphFolder = 0xE8B7;
 constexpr WCHAR kSizesClass[] = L"DualPaneSizes";
 
 enum : int {
@@ -22639,6 +22994,7 @@ std::wstring HistoryTitle(const history::Entry& entry) {
         case history::Kind::Renamed: return L"Renamed " + what;
         case history::Kind::Deleted: return L"Deleted " + what;
         case history::Kind::Synced: return L"Synced " + what;
+        case history::Kind::Extracted: return L"Extracted " + what;
         case history::Kind::SortedPhotos: return L"Sorted " + what + L" by date";
         default: return L"Sorted " + what + L" from your phone";
     }
@@ -22964,7 +23320,7 @@ void UndoLastInHistory() {
 bool DeleteSelection(Pane* pane) {
     ComPtr<IFolderView2> folderView;
     int count = 0;
-    if (!pane || !pane->browser ||
+    if (!pane || !pane->browser || pane->archive ||
         FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put()))) ||
         FAILED(folderView->ItemCount(SVGIO_SELECTION, &count)) || count == 0) {
         return false;
@@ -23550,6 +23906,7 @@ void PaintHistoryList(HDC dc, const RECT& rc) {
                 case history::Kind::Renamed: glyph = kGlyphRename; break;
                 case history::Kind::Deleted: glyph = kGlyphDelete; break;
                 case history::Kind::Synced: glyph = kGlyphSync; break;
+                case history::Kind::Extracted: glyph = kGlyphExtract; break;
                 case history::Kind::SortedPhotos: glyph = kGlyphCalendar; break;
                 default: break;
             }
@@ -29469,6 +29826,8 @@ bool HandleTrimCommand(UINT command,
 
 constexpr int kHeaderHeight = 44;
 
+void LayoutArchive(Pane* pane, RECT rc);
+
 void LayoutPane(Pane* pane) {
     RECT rc;
     GetClientRect(pane->hwnd, &rc);
@@ -29589,6 +29948,7 @@ void LayoutPane(Pane* pane) {
         RECT view = {inner.left, inner.top + barHeight, viewRight,
                      pane->statusRect.top};
         pane->browser->SetRect(nullptr, view);
+        LayoutArchive(pane, view);
     }
     LayoutPreviewContents(pane);
     InvalidateRect(pane->hwnd, nullptr, FALSE);
@@ -30161,6 +30521,7 @@ void SetClearGlass(bool clear) {
         if (pane) {
             KeepSolid(pane->previewHost);
             KeepSolid(pane->previewText);
+            KeepSolid(pane->archiveList);
             UpdateViewBorder(pane);
         }
     }
@@ -30764,6 +31125,8 @@ bool HandleGlassCommand(UINT command) {
     return true;
 }
 
+void StyleArchiveList(Pane* pane);
+
 void ApplyTheme() {
     UpdateColors();
 
@@ -30784,11 +31147,1843 @@ void ApplyTheme() {
             }
             SetWindowTheme(pane->search, g.dark ? L"DarkMode_CFD" : nullptr,
                            nullptr);
+            StyleArchiveList(pane);
         }
     }
     ShadeGlass();
     RedrawWindow(g.main, nullptr, nullptr,
                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Archives: a pane shows a ZIP, 7z, RAR or other archive like a folder. The
+// list lies over the folder the archive is in, so that leaving the archive
+// leads back there. 7-Zip's code reads the archives; see archive_engine.cpp.
+
+constexpr UINT kArchiveActivate = WM_APP + 81;  // wParam: the node
+constexpr UINT kArchiveUnpacked = WM_APP + 82;  // wParam: generation, lParam:
+                                                // std::wstring* with the path
+constexpr UINT_PTR kArchiveTimer = 81;
+constexpr UINT ID_ARCHIVE_TO = 1181;
+constexpr UINT ID_ARCHIVE_HERE = 1182;
+
+DWORD g_archiveClipboard = 0;  // Which clipboard contents are from an archive
+
+std::wstring LongPath(const std::wstring& path) {
+    return path.size() < 240 || path.compare(0, 2, L"\\\\") == 0
+               ? path
+               : L"\\\\?\\" + path;
+}
+
+// Deletes a folder DualPane made itself, with everything in it.
+void RemoveTree(const std::wstring& folder) {
+    WIN32_FIND_DATAW found = {};
+    HANDLE find = FindFirstFileW((LongPath(folder) + L"\\*").c_str(), &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring name = found.cFileName;
+            if (name == L"." || name == L"..") {
+                continue;
+            }
+            std::wstring path = folder + L"\\" + name;
+            bool isFolder = found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+            if (isFolder &&
+                !(found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                RemoveTree(path);
+                continue;
+            }
+            if (found.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
+                SetFileAttributesW(LongPath(path).c_str(),
+                                   FILE_ATTRIBUTE_NORMAL);
+            }
+            if (isFolder) {
+                RemoveDirectoryW(LongPath(path).c_str());
+            } else {
+                DeleteFileW(LongPath(path).c_str());
+            }
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    RemoveDirectoryW(LongPath(folder).c_str());
+}
+
+// Unpacked files that are only looked at go here, until DualPane is closed.
+std::wstring ArchiveTempRoot() {
+    WCHAR folder[MAX_PATH + 1] = {};
+    WCHAR full[MAX_PATH + 1] = {};
+    GetTempPathW(ARRAYSIZE(folder), folder);
+    if (!GetLongPathNameW(folder, full, ARRAYSIZE(full))) {
+        wcscpy_s(full, folder);
+    }
+    return std::wstring(full) + L"DualPane\\archives-";
+}
+
+std::wstring ArchiveTempFolder() {
+    static const std::wstring folder =
+        ArchiveTempRoot() + std::to_wstring(GetCurrentProcessId());
+    SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+    return folder;
+}
+
+std::wstring NewArchiveTempFolder() {
+    static int number = 0;
+    std::wstring folder =
+        ArchiveTempFolder() + L"\\" + std::to_wstring(++number);
+    CreateDirectoryW(folder.c_str(), nullptr);
+    return folder;
+}
+
+// Removes what an earlier DualPane left, for example because a program still
+// had a file open.
+void CleanArchiveTemp() {
+    std::thread([] {
+        std::wstring root = ArchiveTempRoot();
+        WIN32_FIND_DATAW found = {};
+        HANDLE find = FindFirstFileW((root + L"*").c_str(), &found);
+        if (find == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        std::wstring parent = root.substr(0, root.find_last_of(L'\\') + 1);
+        do {
+            DWORD id = wcstoul(wcsrchr(found.cFileName, L'-') + 1, nullptr, 10);
+            HANDLE process =
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+            DWORD exitCode = 0;
+            bool running = process &&
+                           GetExitCodeProcess(process, &exitCode) &&
+                           exitCode == STILL_ACTIVE;
+            if (process) {
+                CloseHandle(process);
+            }
+            if (!running && id) {
+                RemoveTree(parent + found.cFileName);
+            }
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }).detach();
+}
+
+void LeaveArchiveTemp() {
+    // Files copied from an archive can still be pasted.
+    if (!g_archiveClipboard ||
+        g_archiveClipboard != GetClipboardSequenceNumber()) {
+        std::wstring folder =
+            ArchiveTempRoot() + std::to_wstring(GetCurrentProcessId());
+        if (GetFileAttributesW(folder.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            RemoveTree(folder);
+        }
+    }
+}
+
+// Windows' mark for files from the internet. Files from a marked archive get
+// it too, so that Windows warns about programs in it.
+std::string DownloadMark(const std::wstring& path) {
+    std::string mark(4096, '\0');
+    HANDLE file = CreateFileW((path + L":Zone.Identifier").c_str(),
+                              GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return "";
+    }
+    DWORD read = 0;
+    if (!ReadFile(file, mark.data(), static_cast<DWORD>(mark.size()), &read,
+                  nullptr)) {
+        read = 0;
+    }
+    CloseHandle(file);
+    mark.resize(read);
+    return mark;
+}
+
+// "C:\a.zip\photos" -> "C:\a.zip", with "photos" in `inner`. Empty if the path
+// doesn't lead to an archive. Only looks at the disk if a name fits.
+std::wstring ArchiveInPath(const std::wstring& path, std::wstring& inner) {
+    if (path.size() < 4 || (path[1] != L':' && path[1] != L'\\')) {
+        return L"";
+    }
+    for (size_t end = 3; end <= path.size(); end++) {
+        end = path.find(L'\\', end);
+        if (end == std::wstring::npos) {
+            end = path.size();
+        }
+        std::wstring file = path.substr(0, end);
+        if (!archive::IsArchiveName(FileNameOf(file))) {
+            continue;
+        }
+        DWORD attributes = GetFileAttributesW(file.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            inner = end < path.size() ? path.substr(end + 1) : L"";
+            return file;
+        }
+    }
+    return L"";
+}
+
+bool IsArchiveFile(const std::wstring& path) {
+    std::wstring inner;
+    return !path.empty() && ArchiveInPath(path, inner) == path;
+}
+
+// The archive that's selected, if it's the only thing.
+std::wstring SelectedArchive(Pane* pane) {
+    std::vector<std::wstring> paths = SelectedPaths(pane);
+    return paths.size() == 1 && IsArchiveFile(paths[0]) ? paths[0] : L"";
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Archives: reading and unpacking, with the questions that come up
+
+std::wstring ArchiveProblemText(archive::Status status) {
+    using archive::Status;
+    switch (status) {
+        case Status::NotFound: return L"It isn't there anymore.";
+        case Status::InUse: return L"Another program is using it.";
+        case Status::NoAccess: return L"Windows doesn't let you read it.";
+        case Status::NotArchive:
+            return L"It's damaged, or it isn't really an archive.";
+        case Status::Damaged: return L"It's damaged.";
+        case Status::MissingPart:
+            return L"A part of it is missing. An archive that's split into "
+                   L"several files needs all of them in the same folder.";
+        case Status::Unsupported:
+            return L"It was made in a way DualPane can't unpack.";
+        case Status::DiskFull: return L"There isn't enough space on the drive.";
+        case Status::CantWrite:
+            return L"Windows doesn't let you write to that folder.";
+        default: return L"Something went wrong while reading it.";
+    }
+}
+
+bool AskArchivePassword(const std::wstring& name, bool wrong,
+                        std::wstring& password) {
+    std::wstring text;
+    MessageDialog dialog;
+    dialog.heading = wrong ? L"That password isn't right"
+                           : L"This archive needs a password";
+    dialog.body = L"Type the password for \"" + ShortName(name, 60) + L"\".";
+    dialog.text = &text;
+    dialog.password = true;
+    dialog.buttons = {{kGlyphCheck, L"OK"}, {kGlyphClose, L"Cancel"}};
+    if (ShowMessageDialog(dialog) != 0) {
+        return false;
+    }
+    password = text;
+    return true;
+}
+
+archive::Progress ArchiveProgress(FileTask& task) {
+    return [&task](uint64_t done, uint64_t total) {
+        if (total) {
+            task.total = total;
+        }
+        task.read = done;
+        task.Add(0);
+        return !task.cancel;
+    };
+}
+
+// Reads the list of what's in an archive. `shown` is where it seems to be, if
+// that isn't `file` because it's in another archive. Null if that didn't work
+// or was cancelled, which the user knows then.
+std::shared_ptr<ArchiveView> LoadArchive(const std::wstring& file,
+                                         const std::wstring& shown,
+                                         std::wstring password = L"") {
+    struct Loaded {
+        archive::Status status = archive::Status::Failed;
+        std::unique_ptr<archive::Reader> reader;
+        std::shared_ptr<archive::Tree> tree;
+    };
+    std::wstring name = FileNameOf(shown);
+    std::wstring scratch = ArchiveTempFolder();
+    for (;;) {
+        auto loaded = std::make_shared<Loaded>();
+        if (!RunFileTask(
+                L"Opening \"" + ShortName(name, 60) + L"\"", FileSizeOf(file),
+                [loaded, file, password, scratch](FileTask& task) {
+                    loaded->status =
+                        archive::Open(file, password, scratch,
+                                      ArchiveProgress(task), loaded->reader);
+                    if (loaded->reader) {
+                        loaded->tree = std::make_shared<archive::Tree>(
+                            loaded->reader->Entries());
+                    }
+                },
+                L"Reading what's in it...")) {
+            return nullptr;
+        }
+        if (loaded->status == archive::Status::Ok) {
+            auto view = std::make_shared<ArchiveView>();
+            view->file = file;
+            view->shown = shown;
+            view->password = password;
+            view->mark = DownloadMark(file);
+            view->tree = std::move(loaded->tree);
+            view->reader = std::move(loaded->reader);
+            for (const archive::Entry& entry : view->reader->Entries()) {
+                view->locked |= entry.encrypted;
+            }
+            return view;
+        }
+        if (loaded->status == archive::Status::NeedPassword ||
+            loaded->status == archive::Status::WrongPassword) {
+            if (!AskArchivePassword(
+                    name, loaded->status == archive::Status::WrongPassword,
+                    password)) {
+                return nullptr;
+            }
+            continue;
+        }
+        if (loaded->status != archive::Status::Cancelled) {
+            bool other = file == shown &&
+                         (loaded->status == archive::Status::NotArchive ||
+                          loaded->status == archive::Status::Unsupported);
+            std::vector<DialogButton> buttons = {{kGlyphClose, L"Close"}};
+            if (other) {
+                buttons.insert(buttons.begin(),
+                               {kGlyphOpenWith, L"Open with another app"});
+            }
+            if (ShowMessage(L"Can't open \"" + ShortName(name, 60) + L"\"",
+                            ArchiveProblemText(loaded->status), buttons,
+                            other ? 1 : 0) == 0 &&
+                other) {
+                OPENASINFO info = {};
+                info.pcszFile = file.c_str();
+                info.oaifInFlags = OAIF_EXEC;
+                SHOpenWithDialog(g.main, &info);
+            }
+        }
+        return nullptr;
+    }
+}
+
+const archive::Entry* EntryOf(const ArchiveView& view, int node) {
+    int entry = (*view.tree)[node].entry;
+    return entry >= 0 ? &view.reader->Entries()[entry] : nullptr;
+}
+
+// Unpacks these, with what's in them, into `folder`, which is DualPane's own
+// and is removed if it doesn't work out. False then, and the user knows why.
+bool Unpack(ArchiveView& view, const std::vector<int>& nodes,
+            const std::wstring& folder, const std::wstring& remove,
+            archive::Extracted& extracted, int& links) {
+    const archive::Tree& tree = *view.tree;
+    std::vector<archive::Want> wanted;
+    uint64_t total = 0;
+    size_t files = 0;
+    bool locked = false;
+    links = 0;
+    SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+    for (int top : nodes) {
+        size_t start = tree[top].path.size() - tree[top].name.size();
+        std::vector<int> all;
+        tree.Collect(top, all);
+        for (int node : all) {
+            const archive::Entry* entry = EntryOf(view, node);
+            if (!entry) {
+                continue;  // A folder that isn't listed is made for its files
+            }
+            if (entry->link) {
+                links++;
+                continue;
+            }
+            wanted.push_back(
+                {entry->index, folder + L"\\" + tree[node].path.substr(start)});
+            if (!entry->folder) {
+                files++;
+                total += entry->size;
+                locked |= entry->encrypted;
+            }
+        }
+    }
+    std::wstring name = FileNameOf(view.shown);
+    ULARGE_INTEGER space = {};
+    if (GetDiskFreeSpaceExW(folder.c_str(), &space, nullptr, nullptr) &&
+        space.QuadPart < total) {
+        RemoveTree(remove);
+        ShowMessage(L"Not enough space",
+                    L"This takes " + FormatBytes(total) + L", and only " +
+                        FormatBytes(space.QuadPart) +
+                        L" are free on that drive.",
+                    {{kGlyphClose, L"Close"}});
+        return false;
+    }
+    if (view.previewCancel) {
+        *view.previewCancel = true;  // Only one can read it at a time
+    }
+    for (bool wrong = false;;) {
+        if (locked && (view.password.empty() || wrong) &&
+            !AskArchivePassword(name, wrong, view.password)) {
+            RemoveTree(remove);
+            return false;
+        }
+        struct Work {
+            archive::Extracted result;
+            // Who gets here second when it's cancelled removes the folder.
+            std::atomic<int> left{0};
+        };
+        auto work = std::make_shared<Work>();
+        bool finished = RunFileTask(
+            L"Extracting from \"" + ShortName(name, 50) + L"\"", total,
+            [work, wanted, remove, reader = view.reader,
+             password = view.password, mark = view.mark](FileTask& task) {
+                work->result = reader->Extract(wanted, password, mark,
+                                               ArchiveProgress(task));
+                if (work->left.exchange(1) == 2) {
+                    RemoveTree(remove);
+                }
+            },
+            CountText(static_cast<int>(files), L"file", L"files") + L", " +
+                FormatBytes(total) + L"...");
+        if (!finished) {
+            if (work->left.exchange(2) == 1) {
+                RemoveTree(remove);
+            }
+            return false;
+        }
+        extracted = std::move(work->result);
+        if (extracted.status == archive::Status::NeedPassword ||
+            extracted.status == archive::Status::WrongPassword) {
+            locked = true;
+            wrong = extracted.status == archive::Status::WrongPassword;
+            if (!wrong) {
+                view.password.clear();
+            }
+            DWORD attributes = GetFileAttributesW(remove.c_str());
+            RemoveTree(remove);
+            CreateDirectoryW(remove.c_str(), nullptr);
+            if (attributes != INVALID_FILE_ATTRIBUTES) {
+                SetFileAttributesW(remove.c_str(), attributes);
+            }
+            SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+            continue;
+        }
+        break;
+    }
+    if (extracted.status != archive::Status::Ok) {
+        RemoveTree(remove);
+        if (extracted.status != archive::Status::Cancelled) {
+            ShowMessage(L"Can't extract from \"" + ShortName(name, 50) + L"\"",
+                        ArchiveProblemText(extracted.status),
+                        {{kGlyphClose, L"Close"}});
+        }
+        return false;
+    }
+    return true;
+}
+
+// Says what couldn't be unpacked, if there was anything.
+void TellArchiveProblems(const archive::Extracted& extracted, int links) {
+    if (extracted.problems.empty() && links == 0) {
+        return;
+    }
+    std::wstring body;
+    size_t shown = 0;
+    for (const archive::Problem& problem : extracted.problems) {
+        if (shown++ == 6) {
+            break;
+        }
+        body += L"\"" + ShortName(FileNameOf(problem.path), 40) + L"\": " +
+                ArchiveProblemText(problem.why) + L"\n";
+    }
+    if (extracted.problems.size() > 6) {
+        body += L"And " + std::to_wstring(extracted.problems.size() - 6) +
+                L" more.\n";
+    }
+    if (links) {
+        body += (body.empty() ? L"" : L"\n") +
+                CountText(links, L"link was", L"links were") +
+                L" left out. Links in an archive can lead to files outside of "
+                L"it, so DualPane doesn't make them.";
+    }
+    if (!body.empty() && body.back() == L'\n') {
+        body.pop_back();
+    }
+    ShowMessage(extracted.problems.empty()
+                    ? L"Links were left out"
+                    : CountText(static_cast<int>(extracted.problems.size()),
+                                L"file", L"files") +
+                          L" couldn't be extracted",
+                body, {{kGlyphClose, L"Close"}});
+}
+
+// Unpacks into a hidden folder next to where the files go, and moves them from
+// there like files from a pane: with the same question about names that are
+// taken, and an entry in the history. Nothing half done is left if it's
+// cancelled. Without nodes it's the whole archive, in a folder of its own if
+// there's more than one thing in it. `names` gets the names they have.
+bool ExtractTo(ArchiveView& view, std::vector<int> nodes,
+               const std::wstring& destination,
+               std::vector<std::wstring>& names) {
+    std::wstring name = FileNameOf(view.shown);
+    Pidl folder;
+    if (destination.empty() ||
+        FAILED(SHParseDisplayName(destination.c_str(), nullptr, folder.Put(), 0,
+                                  nullptr))) {
+        MessageBeep(MB_ICONWARNING);
+        return false;
+    }
+    const std::vector<int>& top = (*view.tree)[0].children;
+    bool wrap = nodes.empty() && top.size() > 1;
+    if (nodes.empty()) {
+        nodes = top;
+    }
+    if (nodes.empty()) {
+        ShowMessage(L"\"" + ShortName(name, 60) + L"\" is empty",
+                    L"There's nothing to extract.", {{kGlyphClose, L"Close"}});
+        return false;
+    }
+    std::wstring staging = destination;
+    if (staging.back() != L'\\') {
+        staging += L'\\';
+    }
+    WCHAR unique[32];
+    swprintf(unique, ARRAYSIZE(unique), L"~DualPane-%08lX",
+             static_cast<unsigned long>(GetTickCount64() ^
+                                        (GetCurrentProcessId() << 16)));
+    staging += unique;
+    if (!CreateDirectoryW(staging.c_str(), nullptr)) {
+        ShowMessage(L"Can't extract to \"" +
+                        PidlName(folder.Get(), SIGDN_NORMALDISPLAY) + L"\"",
+                    ArchiveProblemText(archive::Status::CantWrite),
+                    {{kGlyphClose, L"Close"}});
+        return false;
+    }
+    SetFileAttributesW(staging.c_str(), FILE_ATTRIBUTE_HIDDEN);
+
+    archive::Extracted extracted;
+    int links = 0;
+    std::wstring target =
+        wrap ? staging + L"\\" + archive::ArchiveStem(name) : staging;
+    if (!Unpack(view, nodes, target, staging, extracted, links)) {
+        return false;
+    }
+    std::vector<std::wstring> paths;
+    WIN32_FIND_DATAW found = {};
+    HANDLE find = FindFirstFileW((staging + L"\\*").c_str(), &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(found.cFileName, L".") != 0 &&
+                wcscmp(found.cFileName, L"..") != 0) {
+                paths.push_back(staging + L"\\" + found.cFileName);
+            }
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    bool any = extracted.files > 0 || extracted.problems.empty();
+    if (any && !paths.empty()) {
+        ComPtr<IShellItemArray> items = ItemsFromPaths(paths);
+        TransferItems(items.Get(), folder.Get(), L"\"" + name + L"\"", true,
+                      &names, &view.shown);
+    }
+    RemoveTree(staging);  // With what was skipped
+    // Folder views that show hidden files don't always notice.
+    SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                   staging.c_str(), nullptr);
+    TellArchiveProblems(extracted, links);
+    return any;
+}
+
+// Selects files that were just put into a folder, where a pane shows it.
+void SelectInPanes(const std::wstring& folder,
+                   const std::vector<std::wstring>& names) {
+    for (Pane* pane : g.panes) {
+        std::wstring shown =
+            SaveFolderPath(pane->archive ? BrowserFolder(pane).Get()
+                                         : GetPaneFolder(pane).Get());
+        if (!names.empty() && _wcsicmp(shown.c_str(), folder.c_str()) == 0) {
+            pane->pendingSelect = names;
+            pane->pendingSelectFolder = shown;
+            pane->pendingSelectUntil = GetTickCount64() + 10000;
+            pane->pendingKeepFocus = true;
+        }
+    }
+}
+
+// The folder on disk the other pane shows, to extract to. Says so if there's
+// none.
+std::wstring OtherPaneFolder(Pane* pane, bool tell) {
+    Pane* other = g.panes[1 - pane->index];
+    std::wstring folder =
+        other->inSearchResults ? L"" : SaveFolderPath(GetPaneFolder(other).Get());
+    if (folder.empty() && tell) {
+        ShowMessage(L"The other pane doesn't show a folder",
+                    other->archive
+                        ? L"DualPane can't put files into an archive. Open the "
+                          L"folder you want them in on the other side first."
+                        : L"Open the folder you want the files in on the other "
+                          L"side first.",
+                    {{kGlyphClose, L"Close"}});
+    }
+    return folder;
+}
+
+// Extracts whole archives, one after another.
+void ExtractArchives(const std::vector<std::wstring>& paths,
+                     const std::wstring& folder) {
+    std::vector<std::wstring> names;
+    for (const std::wstring& path : paths) {
+        size_t before = names.size();
+        std::vector<std::wstring> made;
+        std::shared_ptr<ArchiveView> view = LoadArchive(path, path);
+        if ((!view || !ExtractTo(*view, {}, folder, made)) &&
+            path != paths.back() &&
+            ShowMessage(L"Go on with the others?",
+                        L"\"" + ShortName(FileNameOf(path), 60) +
+                            L"\" wasn't extracted.",
+                        {{kGlyphCheck, L"Go on"}, {kGlyphClose, L"Stop"}}) !=
+                0) {
+            break;
+        }
+        names.insert(names.begin() + before, made.begin(), made.end());
+    }
+    SelectInPanes(folder, names);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Archives: the list in the pane
+
+void ShowBrowser(Pane* pane, bool show) {
+    HWND browser = FindWindowExW(pane->hwnd, nullptr, L"ExplorerBrowserControl",
+                                 nullptr);
+    if (browser) {
+        ShowWindow(browser, show ? SW_SHOWNA : SW_HIDE);
+    }
+}
+
+std::vector<int> SelectedInArchive(Pane* pane) {
+    std::vector<int> nodes;
+    if (pane->archive) {
+        for (int row = -1; (row = ListView_GetNextItem(pane->archiveList, row,
+                                                       LVNI_SELECTED)) >= 0;) {
+            if (row < static_cast<int>(pane->archive->rows.size())) {
+                nodes.push_back(pane->archive->rows[row]);
+            }
+        }
+    }
+    return nodes;
+}
+
+// The kind of a file and its icon, by its extension.
+const std::pair<int, std::wstring>& KindOfName(const std::wstring& name,
+                                               bool folder) {
+    static std::map<std::wstring, std::pair<int, std::wstring>> known;
+    size_t dot = name.rfind(L'.');
+    std::wstring key = folder ? L"\\"
+                       : dot == std::wstring::npos ? L""
+                                                   : LowerText(name.substr(dot));
+    auto found = known.find(key);
+    if (found == known.end()) {
+        SHFILEINFOW info = {};
+        SHGetFileInfoW(folder ? L"folder" : (L"file" + key).c_str(),
+                       folder ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL,
+                       &info, sizeof(info),
+                       SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX |
+                           SHGFI_SMALLICON | SHGFI_TYPENAME);
+        found = known.emplace(key, std::make_pair(info.iIcon, info.szTypeName))
+                    .first;
+    }
+    return found->second;
+}
+
+std::wstring ArchiveCell(const ArchiveView& view, int node, int column) {
+    const archive::Tree::Node& item = (*view.tree)[node];
+    const archive::Entry* entry = EntryOf(view, node);
+    switch (column) {
+        case 0:
+            if (view.everywhere) {
+                const std::wstring& folder = (*view.tree)[view.folder].path;
+                return item.path.substr(folder.empty() ? 0 : folder.size() + 1);
+            }
+            return item.name;
+        case 1: {
+            if (!item.modified) {
+                return L"";
+            }
+            FILETIME time = {static_cast<DWORD>(item.modified),
+                             static_cast<DWORD>(item.modified >> 32)};
+            WCHAR text[100] = L"";
+            DWORD flags = FDTF_SHORTDATE | FDTF_SHORTTIME;
+            SHFormatDateTimeW(&time, &flags, text, ARRAYSIZE(text));
+            std::wstring plain;
+            for (WCHAR c : std::wstring(text)) {
+                if (c != 0x200E && c != 0x200F) {  // Marks for the direction
+                    plain += c;
+                }
+            }
+            return plain;
+        }
+        case 2:
+            return entry && entry->link ? L"Link"
+                                        : KindOfName(item.name, item.folder).second;
+        default:
+            if (item.folder || (entry && !entry->sizeKnown)) {
+                return L"";
+            }
+            WCHAR text[64] = L"";
+            StrFormatKBSizeW(static_cast<LONGLONG>(item.size), text,
+                             ARRAYSIZE(text));
+            return text;
+    }
+}
+
+void SelectArchiveNode(Pane* pane, int node) {
+    const std::vector<int>& rows = pane->archive->rows;
+    auto found = std::find(rows.begin(), rows.end(), node);
+    ListView_SetItemState(pane->archiveList, -1, 0,
+                          LVIS_SELECTED | LVIS_FOCUSED);
+    int row = found == rows.end() ? 0 : static_cast<int>(found - rows.begin());
+    if (!rows.empty()) {
+        ListView_SetItemState(
+            pane->archiveList, row,
+            found == rows.end() ? LVIS_FOCUSED : LVIS_FOCUSED | LVIS_SELECTED,
+            LVIS_FOCUSED | LVIS_SELECTED);
+        ListView_EnsureVisible(pane->archiveList, row, FALSE);
+    }
+}
+
+// Works out which rows the list shows, in which order.
+void FillArchiveList(Pane* pane) {
+    ArchiveView& view = *pane->archive;
+    const archive::Tree& tree = *view.tree;
+    std::vector<int> from = tree[view.folder].children;
+    if (view.everywhere) {
+        from.clear();
+        tree.Collect(view.folder, from);
+        std::erase(from, view.folder);
+    }
+    view.rows.clear();
+    for (int node : from) {
+        if (view.filter.empty() ||
+            StrStrIW(tree[node].name.c_str(), view.filter.c_str())) {
+            view.rows.push_back(node);
+        }
+    }
+    auto less = [&](int a, int b) {
+        const archive::Tree::Node& x = tree[a];
+        const archive::Tree::Node& y = tree[b];
+        if (x.folder != y.folder) {
+            return x.folder;
+        }
+        int order = 0;
+        if (view.sortColumn == 1) {
+            order = x.modified < y.modified ? -1 : x.modified > y.modified;
+        } else if (view.sortColumn == 2 && !x.folder) {
+            order = StrCmpLogicalW(KindOfName(x.name, false).second.c_str(),
+                                   KindOfName(y.name, false).second.c_str());
+        } else if (view.sortColumn == 3 && !x.folder) {
+            order = x.size < y.size ? -1 : x.size > y.size;
+        }
+        if (order == 0) {
+            order = StrCmpLogicalW(x.name.c_str(), y.name.c_str());
+        }
+        return view.descending ? order > 0 : order < 0;
+    };
+    std::sort(view.rows.begin(), view.rows.end(), less);
+    ListView_SetItemState(pane->archiveList, -1, 0,
+                          LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetItemCountEx(pane->archiveList, view.rows.size(), 0);
+    for (int i = 0; i < 4; i++) {
+        HWND header = ListView_GetHeader(pane->archiveList);
+        HDITEMW item = {};
+        item.mask = HDI_FORMAT;
+        Header_GetItem(header, i, &item);
+        item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (i == view.sortColumn) {
+            item.fmt |= view.descending ? HDF_SORTDOWN : HDF_SORTUP;
+        }
+        Header_SetItem(header, i, &item);
+    }
+    InvalidateRect(pane->archiveList, nullptr, TRUE);
+}
+
+// The buttons say what they'd extract, and where to.
+// Rows as high as in the folder view take pictures as high as that.
+struct ArchiveIcons {
+    HIMAGELIST list = nullptr;
+    int height = 0;
+    std::map<int, int> known;  // By their number in Windows' list
+} g_archiveIcons;
+
+int ArchiveIcon(int system) {
+    ArchiveIcons& icons = g_archiveIcons;
+    auto found = icons.known.find(system);
+    if (found != icons.known.end()) {
+        return found->second;
+    }
+    int width = g.iconSize + S(10);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -icons.height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* pixels = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &pixels,
+                                      nullptr, 0);
+    HICON icon = ImageList_GetIcon(g.smallImages, system, ILD_TRANSPARENT);
+    int index = -1;
+    if (bitmap && icon) {
+        HDC dc = CreateCompatibleDC(nullptr);
+        HGDIOBJ old = SelectObject(dc, bitmap);
+        DrawIconEx(dc, S(6), (icons.height - g.iconSize) / 2, icon, g.iconSize,
+                   g.iconSize, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        index = ImageList_Add(icons.list, bitmap, nullptr);
+    }
+    if (icon) {
+        DestroyIcon(icon);
+    }
+    if (bitmap) {
+        DeleteObject(bitmap);
+    }
+    return icons.known[system] = index;
+}
+
+void UpdateArchiveButtons(Pane* pane) {
+    if (!pane->archive) {
+        return;
+    }
+    int selected = ListView_GetSelectedCount(pane->archiveList);
+    std::wstring folder = OtherPaneFolder(pane, false);
+    std::wstring what = selected ? L"Extract " + std::to_wstring(selected)
+                                 : std::wstring(L"Extract all");
+    std::wstring place = FileNameOf(folder);
+    std::wstring to = what + L" to " +
+                      (folder.empty()  ? std::wstring(L"other pane")
+                       : place.empty() ? folder
+                                       : ShortName(place, 24));
+    std::wstring here = selected ? what + L" here" : L"Extract here";
+    bool changed = false;
+    for (auto& [button, label] : {std::make_pair(pane->archiveTo, to),
+                                  std::make_pair(pane->archiveHere, here)}) {
+        if (GetWindowString(button) != label) {
+            SetWindowTextW(button, label.c_str());
+            changed = true;
+        }
+    }
+    if ((IsWindowEnabled(pane->archiveTo) != FALSE) == folder.empty()) {
+        EnableWindow(pane->archiveTo, !folder.empty());
+        changed = true;
+    }
+    if (changed) {
+        LayoutPane(pane);
+    }
+}
+
+void PrepareArchiveIcons(Pane* pane);
+
+void LayoutArchive(Pane* pane, RECT rc) {
+    if (!pane->archive) {
+        return;
+    }
+    PrepareArchiveIcons(pane);
+    int bar = S(44);
+    int x = rc.left + S(8);
+    for (HWND button : {pane->archiveTo, pane->archiveHere}) {
+        int width = LabelButtonWidth(button);
+        // The second one is in the right-click menu too.
+        bool fits = button == pane->archiveTo || x + width <= rc.right - S(4);
+        SetWindowPos(button, nullptr, x, rc.top + (bar - S(32)) / 2,
+                     std::min(width, std::max(S(40), static_cast<int>(rc.right) -
+                                                         x - S(8))),
+                     S(32), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS |
+                         (fits ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        x += width + S(6);
+    }
+    rc.top += bar;
+    SetWindowPos(pane->archiveList, nullptr, rc.left, rc.top,
+                 rc.right - rc.left, std::max(0L, rc.bottom - rc.top),
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    int width = rc.right - rc.left;
+    if (width != pane->archiveListWidth) {
+        // The name gets what the others leave.
+        pane->archiveListWidth = width;
+        int others = 0;
+        const int widths[] = {0, S(130), S(110), S(80)};
+        for (int i = 1; i < 4; i++) {
+            ListView_SetColumnWidth(pane->archiveList, i, widths[i]);
+            others += widths[i];
+        }
+        ListView_SetColumnWidth(
+            pane->archiveList, 0,
+            std::max(S(160), width - others -
+                                 GetSystemMetricsForDpi(SM_CXVSCROLL, g.dpi) -
+                                 S(4)));
+    }
+}
+
+void StyleArchiveList(Pane* pane) {
+    if (!pane->archiveList) {
+        return;
+    }
+    if (!g.dark) {
+        RemoveWindowSubclass(pane->archiveList, ListHeadingProc, 1);
+        SetWindowTheme(ListView_GetHeader(pane->archiveList), nullptr, nullptr);
+    }
+    StyleList(pane->archiveList);
+    // Like the folder view, not like the lists in dialogs.
+    COLORREF back = g.dark ? RGB(25, 25, 25) : RGB(255, 255, 255);
+    ListView_SetBkColor(pane->archiveList, back);
+    ListView_SetTextBkColor(pane->archiveList, back);
+    KeepSolid(pane->archiveList);
+}
+
+// Also after moving to a screen with another scale.
+void PrepareArchiveIcons(Pane* pane) {
+    ArchiveIcons& icons = g_archiveIcons;
+    if (icons.height != S(28)) {
+        for (Pane* other : g.panes) {
+            if (other && other->archiveList) {
+                ListView_SetImageList(other->archiveList, nullptr, LVSIL_SMALL);
+            }
+        }
+        if (icons.list) {
+            ImageList_Destroy(icons.list);
+        }
+        icons.height = S(28);
+        icons.known.clear();
+        icons.list = ImageList_Create(g.iconSize + S(10), icons.height,
+                                      ILC_COLOR32, 16, 16);
+    }
+    if (ListView_GetImageList(pane->archiveList, LVSIL_SMALL) != icons.list) {
+        ListView_SetImageList(pane->archiveList, icons.list, LVSIL_SMALL);
+        SendMessageW(pane->archiveList, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(g.textFont), FALSE);
+        pane->archiveListWidth = 0;
+    }
+}
+
+void CreateArchiveControls(Pane* pane) {
+    if (pane->archiveList) {
+        return;
+    }
+    pane->archiveList = CreateWindowExW(
+        0, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_CLIPSIBLINGS | LVS_REPORT | LVS_OWNERDATA |
+            LVS_SHAREIMAGELISTS | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0, pane->hwnd, nullptr, g.instance, nullptr);
+    ListView_SetExtendedListViewStyle(
+        pane->archiveList,
+        LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP);
+    PCWSTR names[] = {L"Name", L"Date modified", L"Type", L"Size"};
+    for (int i = 0; i < 4; i++) {
+        LVCOLUMNW column = {};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        column.fmt = i == 3 ? LVCFMT_RIGHT : LVCFMT_LEFT;
+        column.pszText = const_cast<PWSTR>(names[i]);
+        column.cx = S(100);
+        ListView_InsertColumn(pane->archiveList, i, &column);
+    }
+    StyleArchiveList(pane);
+    pane->archiveTo =
+        CreateButton(pane->hwnd, ID_ARCHIVE_TO, kGlyphExtract, L"Extract all",
+                     L"Unpack it into the other pane's folder (F7)");
+    SetPropW(pane->archiveTo, L"primary", reinterpret_cast<HANDLE>(1));
+    pane->archiveHere =
+        CreateButton(pane->hwnd, ID_ARCHIVE_HERE, kGlyphFolder, L"Extract here",
+                     L"Unpack it into the folder the archive is in");
+}
+
+// The archive on disk, for one inside another.
+const ArchiveView& OutermostArchive(const ArchiveView& view) {
+    const ArchiveView* outer = &view;
+    while (outer->outer) {
+        outer = outer->outer.get();
+    }
+    return *outer;
+}
+
+// Where the pane is, as text: "C:\photos.zip\2024".
+std::wstring ArchivePlace(const ArchiveView& view, int node) {
+    const std::wstring& inner = (*view.tree)[node].path;
+    return inner.empty() ? view.shown : view.shown + L"\\" + inner;
+}
+
+// What's around the list: path bar, search box, buttons, title.
+void UpdateAroundArchive(Pane* pane) {
+    Pidl folder = GetPaneFolder(pane);
+    ResetPathText(pane);
+    RebuildCrumbs(pane, folder.Get());
+    UpdateSearchCue(pane, folder.Get());
+    pane->freeSpaceCheckedAt = 0;
+    pane->lastSelectedCount = -1;
+    UpdateStatus(pane);
+    UpdateFavoriteButton(pane);
+    UpdatePairButton();
+    for (HWND button : {pane->sort, pane->view}) {
+        EnableWindow(button, !pane->archive);
+    }
+    if (pane == ActivePane()) {
+        UpdateTitle();
+    }
+}
+
+void ShowArchiveFolder(Pane* pane, int node, int select = -1) {
+    ArchiveView& view = *pane->archive;
+    KillTimer(pane->hwnd, kFilterTimer);
+    SetSearchTextSilently(pane, L"");
+    view.folder = node;
+    view.filter.clear();
+    view.everywhere = false;
+    FillArchiveList(pane);
+    SelectArchiveNode(pane, select);
+    UpdateAroundArchive(pane);
+}
+
+void ShowArchive(Pane* pane, std::shared_ptr<ArchiveView> view, int node,
+                 int select) {
+    if (!pane->archive) {
+        // The filter in the folder below ends here too.
+        bool filtered = pane->filterActive;
+        OnPaneNavigationPending(pane);
+        if (filtered) {
+            Refresh(pane);
+        }
+    }
+    HWND focus = GetFocus();
+    bool focused = pane->hwnd == focus || IsChild(pane->hwnd, focus);
+    ClearPreview(pane);
+    CreateArchiveControls(pane);
+    pane->archive = std::move(view);
+    ShowBrowser(pane, false);
+    ShowArchiveFolder(pane, node, select);
+    UpdateArchiveButtons(pane);
+    LayoutPane(pane);
+    if (focused) {
+        SetFocus(pane->archiveList);
+    }
+}
+
+// Back to the folder the archive is in.
+void CloseArchive(Pane* pane) {
+    if (!pane->archive) {
+        return;
+    }
+    HWND focus = GetFocus();
+    bool focused = focus == pane->archiveList || focus == pane->archiveTo ||
+                   focus == pane->archiveHere;
+    for (ArchiveView* view = pane->archive.get(); view;
+         view = view->outer.get()) {
+        if (view->previewCancel) {
+            *view->previewCancel = true;
+        }
+    }
+    ClearPreview(pane);
+    KillTimer(pane->hwnd, kFilterTimer);
+    SetSearchTextSilently(pane, L"");
+    pane->archive.reset();
+    for (HWND window : {pane->archiveList, pane->archiveTo, pane->archiveHere}) {
+        ShowWindow(window, SW_HIDE);
+    }
+    ListView_SetItemCount(pane->archiveList, 0);
+    ShowBrowser(pane, true);
+    LayoutPane(pane);
+    UpdateAroundArchive(pane);
+    if (focused) {
+        FocusView(pane);
+    }
+}
+
+// Out of the archive: to the one it's in, or the folder.
+void LeaveArchive(Pane* pane) {
+    if (std::shared_ptr<ArchiveView> outer = pane->archive->outer) {
+        int nested = outer->tree->Find(
+            pane->archive->shown.substr(outer->shown.size() + 1));
+        ShowArchive(pane, outer, outer->folder, nested);
+    } else {
+        CloseArchive(pane);
+    }
+}
+
+void GoToArchiveFolder(Pane* pane, std::shared_ptr<ArchiveView> view, int node) {
+    if (pane->archive != view) {
+        ShowArchive(pane, view, view->folder);
+    }
+    if (node != view->folder) {
+        view->back.push_back(view->folder);
+        view->forward.clear();
+        ShowArchiveFolder(pane, node);
+    }
+}
+
+void ArchiveBack(Pane* pane) {
+    ArchiveView& view = *pane->archive;
+    if (view.back.empty()) {
+        LeaveArchive(pane);
+        return;
+    }
+    int from = view.folder;
+    int to = view.back.back();
+    view.back.pop_back();
+    view.forward.push_back(from);
+    ShowArchiveFolder(pane, to, from);
+}
+
+void ArchiveForward(Pane* pane) {
+    ArchiveView& view = *pane->archive;
+    if (!view.forward.empty()) {
+        int to = view.forward.back();
+        view.forward.pop_back();
+        view.back.push_back(view.folder);
+        ShowArchiveFolder(pane, to);
+    }
+}
+
+void ArchiveUp(Pane* pane) {
+    ArchiveView& view = *pane->archive;
+    if (view.folder == 0) {
+        LeaveArchive(pane);
+        return;
+    }
+    int from = view.folder;
+    view.back.push_back(from);
+    view.forward.clear();
+    ShowArchiveFolder(pane, (*view.tree)[from].parent, from);
+}
+
+// Reads it again, in case it was changed.
+void RefreshArchive(Pane* pane) {
+    std::shared_ptr<ArchiveView> old = pane->archive;
+    if (std::shared_ptr<ArchiveView> view =
+            LoadArchive(old->file, old->shown, old->password)) {
+        view->outer = old->outer;
+        view->mark = old->mark;
+        view->sortColumn = old->sortColumn;
+        view->descending = old->descending;
+        int node = view->tree->Find((*old->tree)[old->folder].path);
+        bool there = node >= 0 && (*view->tree)[node].folder;
+        ShowArchive(pane, view, there ? node : 0);
+    }
+}
+
+// Opens an archive on disk in the pane, at a folder or file in it.
+void OpenArchive(Pane* pane, std::wstring path, const std::wstring& inner) {
+    std::wstring first =
+        ParentPath(path) + L"\\" + archive::FirstPieceName(FileNameOf(path));
+    if (path != first && FileExists(first)) {
+        path = first;
+    }
+    std::shared_ptr<ArchiveView> view = LoadArchive(path, path);
+    if (!view) {
+        return;
+    }
+    // As deep as it's there.
+    int node = 0;
+    int select = -1;
+    for (std::wstring at = inner; !at.empty(); at = archive::FolderOf(at)) {
+        int found = view->tree->Find(at);
+        if (found >= 0) {
+            bool folder = (*view->tree)[found].folder;
+            node = folder ? found : (*view->tree)[found].parent;
+            select = folder ? -1 : found;
+            break;
+        }
+    }
+    if (pane->archive) {
+        CloseArchive(pane);
+    }
+    ShowArchive(pane, view, node, select);
+}
+
+// Opens it once what's going on now is over. `here`: over what the pane shows,
+// also if that's another folder, like search results.
+void OpenArchiveLater(Pane* pane, const std::wstring& path,
+                      const std::wstring& inner, bool here) {
+    pane->archiveToOpen = path;
+    pane->archiveInner = inner;
+    pane->archiveHereToo = here;
+    PostMessageW(pane->hwnd, kOpenArchive, 0, 0);
+}
+
+void OpenWaitingArchive(Pane* pane) {
+    if (pane->archiveToOpen.empty()) {
+        return;
+    }
+    if (!IsWindowEnabled(g.main)) {
+        SetTimer(pane->hwnd, kArchiveTimer, 150, nullptr);  // A question is open
+        return;
+    }
+    if (!pane->archiveHereToo) {
+        std::wstring parent = ParentPath(pane->archiveToOpen);
+        std::wstring open =
+            PidlName(BrowserFolder(pane).Get(), SIGDN_FILESYSPATH);
+        Pidl folder;
+        if (_wcsicmp(parent.c_str(), open.c_str()) != 0 &&
+            SUCCEEDED(SHParseDisplayName(parent.c_str(), nullptr, folder.Put(),
+                                         0, nullptr))) {
+            // First the folder it's in, then OnPaneNavigated comes back here.
+            pane->archiveHereToo = true;
+            pane->archiveWaits = true;
+            CloseArchive(pane);
+            if (SUCCEEDED(pane->browser->BrowseToIDList(folder.Get(),
+                                                        SBSP_ABSOLUTE))) {
+                return;
+            }
+        }
+    }
+    pane->archiveWaits = false;
+    std::wstring path = std::move(pane->archiveToOpen);
+    pane->archiveToOpen.clear();
+    OpenArchive(pane, path, pane->archiveInner);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Archives: what can be done with what's in them
+
+void TellArchiveIsReadOnly() {
+    ShowMessage(L"DualPane can't change an archive",
+                L"You can open and extract what's in it. To change something, "
+                L"extract it first.",
+                {{kGlyphClose, L"Close"}});
+}
+
+// Extracts what's selected, or everything.
+void ExtractFromPane(Pane* pane, std::vector<int> nodes,
+                     const std::wstring& folder) {
+    std::shared_ptr<ArchiveView> view = pane->archive;
+    std::vector<std::wstring> names;
+    if (view && !folder.empty() &&
+        ExtractTo(*view, std::move(nodes), folder, names)) {
+        SelectInPanes(folder, names);
+    }
+}
+
+void ExtractToOtherPane(Pane* pane) {
+    ExtractFromPane(pane, SelectedInArchive(pane), OtherPaneFolder(pane));
+}
+
+void ExtractHere(Pane* pane) {
+    if (!pane->archive) {
+        return;
+    }
+    std::wstring folder = ParentPath(OutermostArchive(*pane->archive).file);
+    std::shared_ptr<ArchiveView> view = pane->archive;
+    std::vector<std::wstring> names;
+    if (!ExtractTo(*view, SelectedInArchive(pane), folder, names) ||
+        names.empty()) {
+        return;
+    }
+    // Shows where it went.
+    std::wstring open = PidlName(BrowserFolder(pane).Get(), SIGDN_FILESYSPATH);
+    CloseArchive(pane);
+    if (_wcsicmp(open.c_str(), folder.c_str()) != 0) {
+        Pidl pidl;
+        SHParseDisplayName(folder.c_str(), nullptr, pidl.Put(), 0, nullptr);
+        Navigate(pane, pidl.Get());
+    }
+    SelectInPanes(folder, names);
+    pane->pendingSelect = names;
+    pane->pendingSelectFolder = folder;
+    pane->pendingSelectUntil = GetTickCount64() + 10000;
+    FocusView(pane);
+}
+
+// Unpacks one file to look at it, and returns where it is. Changes to it would
+// be lost, so it's read-only.
+std::wstring UnpackToLook(ArchiveView& view, int node) {
+    auto known = view.unpacked.find(node);
+    if (known != view.unpacked.end() && FileExists(known->second)) {
+        return known->second;
+    }
+    std::wstring folder = NewArchiveTempFolder();
+    archive::Extracted extracted;
+    int links = 0;
+    if (!Unpack(view, {node}, folder, folder, extracted, links)) {
+        return L"";
+    }
+    std::wstring path = folder + L"\\" + (*view.tree)[node].name;
+    if (!FileExists(path)) {
+        TellArchiveProblems(extracted, links);
+        return L"";
+    }
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY);
+    view.unpacked[node] = path;
+    return path;
+}
+
+void OpenInArchive(Pane* pane, int node) {
+    std::shared_ptr<ArchiveView> view = pane->archive;
+    if (!view || node < 0 || node >= static_cast<int>(view->tree->size())) {
+        return;
+    }
+    const archive::Tree::Node& item = (*view->tree)[node];
+    if (item.folder) {
+        if (view->everywhere) {
+            SetSearchTextSilently(pane, L"");
+        }
+        GoToArchiveFolder(pane, view, node);
+        return;
+    }
+    if (archive::IsArchiveName(item.name)) {
+        std::wstring file = UnpackToLook(*view, node);
+        if (file.empty()) {
+            return;
+        }
+        std::shared_ptr<ArchiveView> inner =
+            LoadArchive(file, ArchivePlace(*view, node));
+        if (inner) {
+            inner->outer = view;
+            inner->mark = view->mark;
+            ShowArchive(pane, inner, 0);
+        }
+        return;
+    }
+    size_t dot = item.name.rfind(L'.');
+    if (dot != std::wstring::npos &&
+        AssocIsDangerous(item.name.substr(dot).c_str())) {
+        int choice = ShowMessage(
+            L"Run \"" + ShortName(item.name, 50) + L"\"?",
+            L"It can change things on your PC, so only run it if you trust "
+            L"where the archive comes from. It also may need other files from "
+            L"the archive: then extract everything first.",
+            {{kGlyphOpen, L"Run"}, {kGlyphClose, L"Cancel"}}, 1);
+        if (choice != 0) {
+            return;
+        }
+    }
+    std::wstring file = UnpackToLook(*view, node);
+    if (file.empty()) {
+        return;
+    }
+    std::wstring folder = ParentPath(file);
+    SHELLEXECUTEINFOW sei = {sizeof(sei)};
+    sei.hwnd = g.main;
+    sei.lpFile = file.c_str();
+    sei.lpDirectory = folder.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    ShellExecuteExW(&sei);
+}
+
+// A list of files as programs exchange it.
+HGLOBAL FileListMemory(const std::vector<std::wstring>& paths) {
+    size_t length = 1;
+    for (const std::wstring& path : paths) {
+        length += path.size() + 1;
+    }
+    HGLOBAL memory = GlobalAlloc(
+        GHND, sizeof(DROPFILES) + length * sizeof(WCHAR));
+    if (auto* drop = static_cast<DROPFILES*>(memory ? GlobalLock(memory)
+                                                    : nullptr)) {
+        drop->pFiles = sizeof(DROPFILES);
+        drop->fWide = TRUE;
+        auto* at = reinterpret_cast<WCHAR*>(drop + 1);
+        for (const std::wstring& path : paths) {
+            memcpy(at, path.c_str(), (path.size() + 1) * sizeof(WCHAR));
+            at += path.size() + 1;
+        }
+        GlobalUnlock(memory);
+    }
+    return memory;
+}
+
+// Ctrl+C: unpacks what's selected, to paste it anywhere.
+void CopyFromArchive(Pane* pane) {
+    std::shared_ptr<ArchiveView> view = pane->archive;
+    std::vector<int> nodes = SelectedInArchive(pane);
+    if (nodes.empty()) {
+        MessageBeep(MB_ICONINFORMATION);
+        return;
+    }
+    std::wstring folder = NewArchiveTempFolder();
+    archive::Extracted extracted;
+    int links = 0;
+    if (!Unpack(*view, nodes, folder, folder, extracted, links)) {
+        return;
+    }
+    std::vector<std::wstring> paths;
+    for (int node : nodes) {
+        std::wstring path = folder + L"\\" + (*view->tree)[node].name;
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            paths.push_back(path);
+        }
+    }
+    HGLOBAL memory = paths.empty() ? nullptr : FileListMemory(paths);
+    if (memory && OpenClipboard(g.main)) {
+        EmptyClipboard();
+        if (SetClipboardData(CF_HDROP, memory)) {
+            memory = nullptr;
+        }
+        if (HGLOBAL effect = GlobalAlloc(GHND, sizeof(DWORD))) {
+            if (auto* value = static_cast<DWORD*>(GlobalLock(effect))) {
+                *value = DROPEFFECT_COPY;
+                GlobalUnlock(effect);
+            }
+            SetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"),
+                             effect);
+        }
+        CloseClipboard();
+        g_archiveClipboard = GetClipboardSequenceNumber();
+    }
+    if (memory) {
+        GlobalFree(memory);
+    }
+    TellArchiveProblems(extracted, links);
+}
+
+void CopyArchivePaths(Pane* pane) {
+    std::wstring text;
+    std::vector<int> nodes = SelectedInArchive(pane);
+    if (nodes.empty()) {
+        nodes.push_back(pane->archive->folder);
+    }
+    for (int node : nodes) {
+        text += (text.empty() ? L"\"" : L"\r\n\"") +
+                ArchivePlace(*pane->archive, node) + L"\"";
+    }
+    SetClipboardText(text);
+}
+
+// Unpacks what's dragged once the mouse button is released over another
+// program. The panes take it from the archive themselves.
+class ArchiveDropSource final : public IDropSource {
+   public:
+    explicit ArchiveDropSource(std::function<bool()> unpack)
+        : unpack_(std::move(unpack)) {}
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IDropSource) {
+            *ppv = static_cast<IDropSource*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG refs = --refs_;
+        if (refs == 0) {
+            delete this;
+        }
+        return refs;
+    }
+
+    IFACEMETHODIMP QueryContinueDrag(BOOL escape, DWORD keys) override {
+        if (escape || (keys & MK_RBUTTON)) {
+            return DRAGDROP_S_CANCEL;
+        }
+        if (keys & MK_LBUTTON) {
+            return S_OK;
+        }
+        POINT pt;
+        GetCursorPos(&pt);
+        HWND window = WindowFromPoint(pt);
+        if (effect_ == DROPEFFECT_NONE) {
+            return DRAGDROP_S_CANCEL;
+        }
+        if (window == g.main || GetAncestor(window, GA_ROOT) == g.main) {
+            return PaneFromWindow(window) ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
+        }
+        return unpack_() ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
+    }
+    IFACEMETHODIMP GiveFeedback(DWORD effect) override {
+        effect_ = effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        return DRAGDROP_S_USEDEFAULTCURSORS;
+    }
+
+   private:
+    ULONG refs_ = 1;
+    DWORD effect_ = DROPEFFECT_NONE;
+    std::function<bool()> unpack_;
+};
+
+void DragFromArchive(Pane* pane) {
+    std::shared_ptr<ArchiveView> view = pane->archive;
+    std::vector<int> nodes = SelectedInArchive(pane);
+    if (nodes.empty()) {
+        return;
+    }
+    std::wstring folder = NewArchiveTempFolder();
+    std::vector<std::wstring> paths;
+    for (int node : nodes) {
+        paths.push_back(folder + L"\\" + (*view->tree)[node].name);
+    }
+    ComPtr<IDataObject> data;
+    if (FAILED(SHCreateDataObject(nullptr, 0, nullptr, nullptr,
+                                  IID_PPV_ARGS(data.Put())))) {
+        return;
+    }
+    FORMATETC format = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM medium = {};
+    medium.tymed = TYMED_HGLOBAL;
+    medium.hGlobal = FileListMemory(paths);
+    if (!medium.hGlobal || FAILED(data->SetData(&format, &medium, TRUE))) {
+        return;
+    }
+    archive::Extracted extracted;
+    int links = 0;
+    ComPtr<IDropSource> source;
+    *source.Put() = new ArchiveDropSource([&] {
+        return Unpack(*view, nodes, folder, folder, extracted, links);
+    });
+    ArchiveDrag drag;
+    g_archiveDrag = &drag;
+    DWORD effect = DROPEFFECT_NONE;
+    SHDoDragDrop(pane->archiveList, data.Get(), source.Get(), DROPEFFECT_COPY,
+                 &effect);
+    g_archiveDrag = nullptr;
+    if (!drag.folder.empty()) {
+        ExtractFromPane(pane, nodes, drag.folder);
+    }
+    TellArchiveProblems(extracted, links);
+}
+
+void ShowArchiveMenu(Pane* pane, POINT pt) {
+    std::vector<int> nodes = SelectedInArchive(pane);
+    RECT rc;
+    GetWindowRect(pane->archiveList, &rc);
+    if (pt.x == -1 && pt.y == -1) {
+        GetCursorPos(&pt);
+        if (!PtInRect(&rc, pt)) {
+            pt = {rc.left + S(40), rc.top + S(40)};
+        }
+    } else if (WindowFromPoint(pt) == ListView_GetHeader(pane->archiveList)) {
+        return;
+    }
+    SetActivePane(pane->index);
+    UpdateArchiveButtons(pane);
+    g_compact = CompactMenu();
+    HMENU menu = CreateCompactPopup();
+    if (nodes.size() == 1) {
+        AddCompactCommand(menu, IDC_OPEN, L"Open", kGlyphOpen, L"Enter");
+        AddCompactSeparator(menu);
+    }
+    if (IsWindowEnabled(pane->archiveTo)) {
+        AddCompactCommand(menu, IDC_ARCHIVE_TO,
+                          GetWindowString(pane->archiveTo), kGlyphExtract,
+                          L"F7");
+    }
+    AddCompactCommand(menu, IDC_ARCHIVE_HERE,
+                      GetWindowString(pane->archiveHere), kGlyphFolder);
+    AddCompactSeparator(menu);
+    if (!nodes.empty()) {
+        AddCompactCommand(menu, IDC_ARCHIVE_COPY, L"Copy", kGlyphCopy,
+                          L"Ctrl+C");
+    }
+    AddCompactCommand(menu, IDC_COPY_PATH,
+                      nodes.empty() ? L"Copy folder path" : L"Copy as path",
+                      kGlyphPath, L"Ctrl+Shift+C");
+    UINT command = TrackCompactMenu(menu, pt);
+    if (!pane->archive) {
+        return;
+    }
+    if (command == IDC_OPEN) {
+        OpenInArchive(pane, nodes[0]);
+    } else if (command == IDC_ARCHIVE_TO) {
+        ExtractToOtherPane(pane);
+    } else if (command == IDC_ARCHIVE_HERE) {
+        ExtractHere(pane);
+    } else if (command == IDC_ARCHIVE_COPY) {
+        CopyFromArchive(pane);
+    } else if (command == IDC_COPY_PATH) {
+        CopyArchivePaths(pane);
+    }
+}
+
+// What the list tells the pane. Returns false if it's nothing special.
+bool OnArchiveNotify(Pane* pane, NMHDR* header, LRESULT& result) {
+    if (!pane->archive || header->hwndFrom != pane->archiveList) {
+        return false;
+    }
+    ArchiveView& view = *pane->archive;
+    int rows = static_cast<int>(view.rows.size());
+    result = 0;
+    switch (header->code) {
+        case LVN_GETDISPINFOW: {
+            LVITEMW& item = reinterpret_cast<NMLVDISPINFOW*>(header)->item;
+            if (item.iItem < 0 || item.iItem >= rows) {
+                return true;
+            }
+            int node = view.rows[item.iItem];
+            if (item.mask & LVIF_TEXT) {
+                wcsncpy_s(item.pszText, item.cchTextMax,
+                          ArchiveCell(view, node, item.iSubItem).c_str(),
+                          _TRUNCATE);
+            }
+            if (item.mask & LVIF_IMAGE) {
+                const archive::Tree::Node& shown = (*view.tree)[node];
+                item.iImage =
+                    ArchiveIcon(KindOfName(shown.name, shown.folder).first);
+            }
+            return true;
+        }
+        case LVN_COLUMNCLICK: {
+            int column = reinterpret_cast<NMLISTVIEW*>(header)->iSubItem;
+            view.descending = column == view.sortColumn && !view.descending;
+            view.sortColumn = column;
+            FillArchiveList(pane);
+            return true;
+        }
+        case LVN_ITEMACTIVATE: {
+            int row = reinterpret_cast<NMITEMACTIVATE*>(header)->iItem;
+            if (row < 0) {
+                row = ListView_GetNextItem(pane->archiveList, -1, LVNI_FOCUSED);
+            }
+            if (row >= 0 && row < rows) {
+                PostMessageW(pane->hwnd, kArchiveActivate, view.rows[row], 0);
+            }
+            return true;
+        }
+        case LVN_ODFINDITEMW: {
+            // Typing the start of a name
+            auto* find = reinterpret_cast<NMLVFINDITEMW*>(header);
+            result = -1;
+            if (find->lvfi.flags & LVFI_STRING) {
+                size_t length = wcslen(find->lvfi.psz);
+                for (int i = 0; i < rows; i++) {
+                    int row = (find->iStart + i) % rows;
+                    if (_wcsnicmp(ArchiveCell(view, view.rows[row], 0).c_str(),
+                                  find->lvfi.psz, length) == 0) {
+                        result = row;
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
+        case LVN_BEGINDRAG:
+            DragFromArchive(pane);
+            return true;
+        case NM_SETFOCUS:
+            SetActivePane(pane->index);
+            return true;
+    }
+    return false;
+}
+
+// Keys in the list. The rest works like in a folder.
+bool HandleArchiveKeys(Pane* pane, WPARAM key, bool ctrl, bool alt, bool shift) {
+    if (alt) {
+        return false;
+    }
+    if (key == VK_ESCAPE && !ctrl && !shift) {
+        if (!pane->archive->filter.empty()) {
+            ClearSearch(pane);
+        } else {
+            LeaveArchive(pane);
+        }
+        return true;
+    }
+    if (ctrl && !shift && key == 'C') {
+        CopyFromArchive(pane);
+        return true;
+    }
+    if (ctrl && shift && key == 'C') {
+        CopyArchivePaths(pane);
+        return true;
+    }
+    if (ctrl && !shift && key == 'A') {
+        ListView_SetItemState(pane->archiveList, -1, LVIS_SELECTED,
+                              LVIS_SELECTED);
+        return true;
+    }
+    if (key == VK_DELETE || (key == VK_F2 && !ctrl) ||
+        (ctrl && !shift && (key == 'V' || key == 'X'))) {
+        TellArchiveIsReadOnly();
+        return true;
+    }
+    return false;
+}
+
+// Applies what's in the search box. With `everywhere`, also to what's in the
+// folders below.
+void FilterArchive(Pane* pane, bool everywhere) {
+    ArchiveView& view = *pane->archive;
+    std::wstring text = Trimmed(GetWindowString(pane->search));
+    everywhere = everywhere && !text.empty();
+    if (text == view.filter && everywhere == view.everywhere) {
+        return;
+    }
+    view.filter = text;
+    view.everywhere = everywhere;
+    FillArchiveList(pane);
+    UpdateStatus(pane);
+}
+
+void UpdateArchiveStatus(Pane* pane) {
+    UpdateArchiveButtons(pane);
+    const ArchiveView& view = *pane->archive;
+    const archive::Tree& tree = *view.tree;
+    const std::wstring separator = L"   \u00B7   ";
+    std::wstring text = CountText(static_cast<int>(view.rows.size()), L"item",
+                                  L"items");
+    if (!view.filter.empty()) {
+        text += view.everywhere ? L" found in here" : L" match the filter";
+    }
+    std::vector<int> nodes = SelectedInArchive(pane);
+    uint64_t size = 0;
+    for (int node : nodes) {
+        size += tree[node].size;
+    }
+    if (!nodes.empty()) {
+        text += separator + std::to_wstring(nodes.size()) + L" selected (" +
+                FormatBytes(size) + L")";
+    } else {
+        text += separator + FormatBytes(tree[view.folder].size) + L" unpacked";
+    }
+    if (view.locked) {
+        text += separator + L"password protected";
+    }
+    if (text != pane->statusText) {
+        pane->statusText = text;
+        InvalidateRect(pane->hwnd, &pane->statusRect, FALSE);
+    }
+}
+
+// The preview needs the file on disk, so small ones are unpacked for it in the
+// background.
+void UpdateArchivePreview(Pane* pane) {
+    std::shared_ptr<ArchiveView> view = pane->archive;
+    std::vector<int> nodes = SelectedInArchive(pane);
+    int count = static_cast<int>(nodes.size());
+    int node = count == 1 ? nodes[0] : -1;
+    if (count == pane->previewSelectedCount && node == pane->archivePreviewNode) {
+        return;
+    }
+    if (view->previewCancel) {
+        *view->previewCancel = true;
+        view->previewCancel.reset();
+    }
+    ClearPreview(pane);
+    pane->previewSelectedCount = count;
+    pane->archivePreviewNode = node;
+    if (count != 1) {
+        pane->previewMessage =
+            count ? CountText(count, L"item", L"items") + L" selected"
+                  : std::wstring(L"Select a file to see a preview.");
+        return;
+    }
+    const archive::Tree::Node& item = (*view->tree)[node];
+    const archive::Entry* entry = EntryOf(*view, node);
+    if (item.folder) {
+        pane->previewMessage =
+            item.name + L"\n" +
+            CountLarge(item.files, L"file", L"files") + L", " +
+            FormatBytes(item.size);
+        return;
+    }
+    auto show = [pane](const std::wstring& path) {
+        Pidl pidl;
+        if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, pidl.Put(), 0,
+                                         nullptr))) {
+            LoadPreview(pane, pidl.Get());
+        }
+    };
+    auto known = view->unpacked.find(node);
+    if (known != view->unpacked.end() && FileExists(known->second)) {
+        show(known->second);
+        return;
+    }
+    constexpr uint64_t kLargest = 64ull << 20;
+    // To get one file out of these, everything before it has to be read too.
+    constexpr uint64_t kLargestSolid = 256ull << 20;
+    if (!entry || entry->link) {
+        pane->previewMessage = item.name + L"\nA link";
+    } else if (entry->encrypted && view->password.empty()) {
+        pane->previewMessage =
+            item.name + L"\nProtected with a password. Open it to see it.";
+    } else if (entry->size > kLargest ||
+               (view->reader->Solid() &&
+                (*view->tree)[0].size > kLargestSolid)) {
+        pane->previewMessage =
+            item.name + L"\n" + FormatBytes(entry->size) +
+            L"\nToo large for a preview from the archive. Open it to see it.";
+    } else {
+        pane->previewMessage = L"Loading preview...";
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        view->previewCancel = cancel;
+        std::wstring path = NewArchiveTempFolder() + L"\\" + item.name;
+        std::thread([cancel, path, reader = view->reader,
+                     password = view->password, mark = view->mark,
+                     index = entry->index, window = pane->hwnd,
+                     generation = pane->previewGeneration] {
+            archive::Extracted extracted = reader->Extract(
+                {{index, path}}, password, mark,
+                [cancel](uint64_t, uint64_t) { return !*cancel; });
+            bool ok = extracted.status == archive::Status::Ok &&
+                      extracted.files == 1;
+            if (ok) {
+                SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY);
+            }
+            auto* result = new std::wstring(ok ? path : L"");
+            if (*cancel || !PostMessageW(window, kArchiveUnpacked, generation,
+                                         reinterpret_cast<LPARAM>(result))) {
+                delete result;
+            }
+        }).detach();
+    }
+}
+
+void OnArchiveUnpacked(Pane* pane, WPARAM generation, LPARAM lParam) {
+    std::unique_ptr<std::wstring> path(reinterpret_cast<std::wstring*>(lParam));
+    if (generation != pane->previewGeneration || !pane->archive ||
+        !pane->showPreview) {
+        return;
+    }
+    if (path->empty()) {
+        pane->previewMessage = L"There's no preview: the file is damaged.";
+        InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+        return;
+    }
+    pane->archive->unpacked[pane->archivePreviewNode] = *path;
+    Pidl pidl;
+    if (SUCCEEDED(SHParseDisplayName(path->c_str(), nullptr, pidl.Put(), 0,
+                                     nullptr))) {
+        pane->previewMessage.clear();
+        LoadPreview(pane, pidl.Get());
+        InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+    }
+}
+
+// The parts of the path bar for the archive, after those of its folder.
+void AddArchiveCrumbs(Pane* pane) {
+    std::vector<std::shared_ptr<ArchiveView>> chain;
+    for (std::shared_ptr<ArchiveView> view = pane->archive; view;
+         view = view->outer) {
+        chain.insert(chain.begin(), view);
+    }
+    for (const std::shared_ptr<ArchiveView>& view : chain) {
+        std::vector<int> nodes;
+        for (int node = view == pane->archive ? view->folder : 0; node > 0;
+             node = (*view->tree)[node].parent) {
+            nodes.insert(nodes.begin(), node);
+        }
+        nodes.insert(nodes.begin(), 0);
+        for (int node : nodes) {
+            Crumb crumb;
+            crumb.name = node ? (*view->tree)[node].name : FileNameOf(view->shown);
+            crumb.archive = view;
+            crumb.node = node;
+            pane->crumbList.push_back(std::move(crumb));
+        }
+    }
+}
+
+// The folders in a folder of an archive, for the path bar's menu.
+std::vector<MenuFolder> ArchiveSubfolders(
+    const std::shared_ptr<ArchiveView>& view, int node) {
+    std::vector<MenuFolder> folders;
+    for (int child : (*view->tree)[node].children) {
+        const archive::Tree::Node& item = (*view->tree)[child];
+        if (item.folder) {
+            MenuFolder entry;
+            entry.name = item.name;
+            entry.icon = KindOfName(item.name, true).first;
+            entry.archive = view;
+            entry.node = child;
+            folders.push_back(std::move(entry));
+        }
+    }
+    std::sort(folders.begin(), folders.end(),
+              [](const MenuFolder& a, const MenuFolder& b) {
+                  return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+              });
+    return folders;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -30949,6 +33144,36 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             OnPreviewReady(pane, lParam);
             return 0;
 
+        case kOpenArchive:
+            OpenWaitingArchive(pane);
+            return 0;
+
+        case kArchiveActivate:
+            OpenInArchive(pane, static_cast<int>(wParam));
+            return 0;
+
+        case kArchiveUnpacked:
+            OnArchiveUnpacked(pane, wParam, lParam);
+            return 0;
+
+        case WM_NOTIFY: {
+            LRESULT result = 0;
+            if (OnArchiveNotify(pane, reinterpret_cast<NMHDR*>(lParam),
+                                result)) {
+                return result;
+            }
+            break;
+        }
+
+        case WM_CONTEXTMENU:
+            if (pane->archive &&
+                reinterpret_cast<HWND>(wParam) == pane->archiveList) {
+                ShowArchiveMenu(pane,
+                                {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+                return 0;
+            }
+            break;
+
         case WM_CTLCOLORSTATIC:
             if (reinterpret_cast<HWND>(lParam) == pane->previewText) {
                 HDC dc = reinterpret_cast<HDC>(wParam);
@@ -31010,6 +33235,16 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                     ShowViewMenu(pane->view);
                     FocusView(pane);
                     return 0;
+                case ID_ARCHIVE_TO:
+                    SetActivePane(pane->index);
+                    ExtractToOtherPane(pane);
+                    FocusView(pane);
+                    return 0;
+                case ID_ARCHIVE_HERE:
+                    SetActivePane(pane->index);
+                    ExtractHere(pane);
+                    FocusView(pane);
+                    return 0;
                 case ID_PREVIEW:
                     SetActivePane(pane->index);
                     TogglePreview(pane);
@@ -31042,6 +33277,11 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             if (wParam == kFilterTimer) {
                 KillTimer(hWnd, kFilterTimer);
                 ApplyFilter(pane);
+                return 0;
+            }
+            if (wParam == kArchiveTimer) {
+                KillTimer(hWnd, kArchiveTimer);
+                OpenWaitingArchive(pane);
                 return 0;
             }
             break;
@@ -31232,7 +33472,7 @@ bool SameKey(const PROPERTYKEY& a, const PROPERTYKEY& b) {
 
 bool GetActiveFolderView(ComPtr<IFolderView2>& folderView) {
     Pane* pane = ActivePane();
-    return pane->browser &&
+    return pane->browser && !pane->archive &&
            SUCCEEDED(pane->browser->GetCurrentView(
                IID_PPV_ARGS(folderView.Put()))) &&
            folderView;
@@ -31402,8 +33642,12 @@ void ToggleNavigationPane() {
         pane->browser->SetOptions(
             static_cast<EXPLORER_BROWSER_OPTIONS>(PaneBrowserOptions()));
         // Reopen the folder so the change shows right away.
-        Pidl folder = GetPaneFolder(pane);
+        Pidl folder = BrowserFolder(pane);
+        std::shared_ptr<ArchiveView> open = pane->archive;
         Navigate(pane, folder.Get());
+        if (open) {
+            ShowArchive(pane, open, open->folder);
+        }
     }
 }
 
@@ -31429,7 +33673,9 @@ void ToggleShellSetting(UINT command) {
                         reinterpret_cast<LPARAM>(L"ShellState"),
                         SMTO_ABORTIFHUNG, 200, &result);
     for (Pane* pane : g.panes) {
-        Refresh(pane);
+        if (!pane->archive) {
+            Refresh(pane);
+        }
     }
 }
 
@@ -36303,7 +38549,7 @@ LRESULT CALLBACK ViewerWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPara
 bool ShowViewer(Pane* pane) {
     ComPtr<IFolderView2> folderView;
     int count = 0;
-    if (g_viewer || !pane || !pane->browser ||
+    if (g_viewer || !pane || !pane->browser || pane->archive ||
         FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put()))) ||
         FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count))) {
         return false;
@@ -36424,6 +38670,16 @@ bool HandleViewerKeys(const MSG& msg) {
     return ShowViewer(pane);
 }
 
+bool InFolderView(HWND window) {
+    while (window && !IsWindowClass(window, L"SHELLDLL_DefView")) {
+        window = GetAncestor(window, GA_PARENT);
+        if (window == g.main) {
+            return false;
+        }
+    }
+    return window != nullptr;
+}
+
 // App-wide shortcuts. Returns true if the key was handled.
 bool HandleAppKeys(const MSG& msg) {
     if (g_viewer && msg.hwnd == g_viewer->window) {
@@ -36493,6 +38749,19 @@ bool HandleAppKeys(const MSG& msg) {
         }
         if (key == VK_DELETE && !ctrl && !alt && !shift &&
             ForgetSelectedSuggestion(pathPane)) {
+            return true;
+        }
+    }
+    if (pathPane && pathPane->archive && !inTextBox &&
+        msg.hwnd != pathPane->crumbs &&
+        HandleArchiveKeys(pathPane, key, ctrl, alt, shift)) {
+        return true;
+    }
+    if (key == VK_RETURN && !ctrl && !alt && !shift && !inTextBox && pathPane &&
+        !pathPane->archive && pathPane->browser && InFolderView(msg.hwnd)) {
+        std::wstring file = SelectedArchive(pathPane);
+        if (!file.empty()) {
+            OpenArchiveLater(pathPane, file, L"", true);
             return true;
         }
     }
@@ -36649,7 +38918,7 @@ bool TranslateForView(MSG* msg) {
         return false;
     }
     Pane* pane = PaneFromWindow(msg->hwnd);
-    if (!pane || !pane->browser || msg->hwnd == pane->path ||
+    if (!pane || !pane->browser || pane->archive || msg->hwnd == pane->path ||
         msg->hwnd == pane->search || msg->hwnd == pane->crumbs) {
         return false;
     }
@@ -37080,6 +39349,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     SetTimer(g.main, kStatusTimer, 200, nullptr);
     WatchRenames();
     CleanUpAfterUpdate();
+    CleanArchiveTemp();
     if (g.autoCheckUpdates) {
         StartStartupUpdateCheck();
     }
@@ -37090,6 +39360,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN) {
+            // Clicking an empty folder doesn't always give it the focus.
+            Pane* clicked = IsWindow(msg.hwnd) && InFolderView(msg.hwnd)
+                                ? PaneFromWindow(msg.hwnd)
+                                : nullptr;
+            Pane* focused = PaneFromWindow(GetFocus());
+            if (clicked && focused && clicked != focused) {
+                FocusView(clicked);
+            }
+        }
         TrackActivePaneFromFocus();
         WatchNameEdit();
     }
@@ -37097,6 +39377,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     for (Pane* pane : g.panes) {
         delete pane;
     }
+    LeaveArchiveTemp();
     OleUninitialize();
     if (g.restartAfterExit) {
         RestartUpdatedApp();

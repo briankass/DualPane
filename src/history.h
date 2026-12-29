@@ -20,6 +20,7 @@ enum class Kind {
     Synced,
     SortedPhotos,
     SortedInbox,
+    Extracted,
     Count
 };
 
@@ -53,7 +54,8 @@ constexpr uint64_t kKeepFor = 30 * kDay;
 
 // Whether undoing it removes what was made, rather than moving things back.
 inline bool MadeCopies(Kind kind) {
-    return kind == Kind::Copied || kind == Kind::Synced;
+    return kind == Kind::Copied || kind == Kind::Synced ||
+           kind == Kind::Extracted;
 }
 
 inline std::wstring Lower(std::wstring text) {

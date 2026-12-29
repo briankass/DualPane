@@ -98,6 +98,7 @@ jobs:
           mkdir -p dist/DualPane
           cp build/DualPane.exe README.md dist/DualPane/
           cp build/ffmpeg.exe build/FFmpeg-LICENSE.txt build/FFmpeg-NOTICE.txt dist/DualPane/
+          cp build/7zip/7-Zip-LICENSE.txt dist/DualPane/
           cd dist
           zip -r DualPane.zip DualPane
 

@@ -176,8 +176,8 @@ number, like `Report (2).pdf`.
 ### History
 
 **⋯ > History**, or Ctrl+H, lists what you did in DualPane, the newest first, and
-undoes any of it, not only the last thing: files you moved, copied, renamed or
-deleted, syncs, and photos and phone files that were sorted.
+undoes any of it, not only the last thing: files you moved, copied, renamed,
+deleted or extracted, syncs, and photos and phone files that were sorted.
 
 * **Undo** on a line undoes all of it. Click the line to see its files, clear the
   check marks of those that should stay as they are, and click **Undo these**.
@@ -279,7 +279,8 @@ DualPane draws one that looks and works the same way:
   the other pane.
 * **Open:** Open, Open with, and for folders Open in other pane and [Open in
   Terminal](#terminal).
-* **What fits the file:** **Rotate left** and **Rotate right** next to each
+* **What fits the file:** **Extract to ...** and **Extract here** for
+  [archives](#archives-zip-7z-and-rar), **Rotate left** and **Rotate right** next to each
   other (photos; the menu stays open, so you can turn a photo twice), [Trim or
   edit video](#trimming-and-editing-videos), [Join
   videos](#joining-videos), [Resize picture](#resizing-pictures), [Convert
@@ -458,6 +459,44 @@ Ctrl+Shift+T. A window shows the picture with the text in it beside it.
 It uses the text reader that's part of Windows. The pictures stay on this PC. It
 reads the languages you've added in Windows, and works best with print, signs
 and screenshots. Handwriting and blurry or dark photos are harder.
+
+## Archives (ZIP, 7z and RAR)
+
+Double-click a ZIP, 7z or RAR file, or select it and press Enter, and it opens
+right in the pane, like a folder. TAR, GZ, BZ2, XZ, ZST and CAB files, archives
+in several parts (`.part1.rar`, `.7z.001`) and archives inside archives work
+too. The path bar goes on into the archive, and Back and Up take you out again;
+so does Esc.
+
+* **Extract all to ...** unpacks it into the other pane's folder (F7).
+  **Extract here** unpacks it next to the archive. With files or folders
+  selected, only those are extracted. An archive with several things at the top
+  gets a folder of its own, so they don't end up between your other files.
+* Or drag files out of the archive, to the other pane or to another program, or
+  copy (Ctrl+C) and paste them.
+* You can also extract without opening it: right-click one or more archives and
+  choose **Extract to ...** or **Extract here**.
+* If a name is already taken, DualPane [asks what to do](#when-names-clash), as
+  it does when copying. Extracting is in the [history](#history), so you can
+  undo it.
+* Double-click a file to look at it. That opens a temporary, read-only copy, so
+  to change a file, extract it first. The [preview](#preview) works too.
+* Typing in the search box filters what's in the open folder; Enter also looks
+  in the folders below it.
+* If an archive has a password, DualPane asks for it and remembers it only until
+  you leave the archive.
+
+DualPane can't change archives or make new ones; NanaZip and the other programs
+you have are still in the right-click menu and under **Open with**.
+
+A file name in an archive can't make DualPane write outside of the folder you
+extract to. Links in an archive can lead somewhere else, so those are left out,
+and DualPane says so. Files from a downloaded archive are marked as downloaded
+too, so Windows still warns you about programs.
+
+Opening archives uses parts of [7-Zip](https://www.7-zip.org) by Igor Pavlov,
+which are licensed under the GNU LGPL and the unRAR license restriction (see
+`7-Zip-LICENSE.txt` in the ZIP file).
 
 ## Converting files
 
@@ -787,15 +826,17 @@ You can also start it with folders: `DualPane.exe "C:\Left folder" "D:\Right fol
 
 ## Building
 
-DualPane is one C++ file with no dependencies beyond Windows itself. (The
-release workflow also downloads FFmpeg's Windows build to ship alongside it.)
+DualPane is written in C++. The only thing it needs beyond Windows itself is
+7-Zip's source code, to open archives: the build gets a fixed version of it from
+GitHub the first time and builds it into the program. (The release workflow also
+downloads FFmpeg's Windows build to ship alongside it.)
 
 On Linux, or on Windows with [MSYS2](https://www.msys2.org/), install the
 MinGW-w64 toolchain and run `./build.sh`. The result is
 `build/DualPane.exe`.
 
 The programs in `tests` check finding and closing programs, finding
-duplicates and adding up folder sizes. They need a real Windows PC, so the Test workflow on GitHub runs
+duplicates, adding up folder sizes and opening archives. They need a real Windows PC, so the Test workflow on GitHub runs
 them.
 
 To redraw the icon (needs Python with Pillow):

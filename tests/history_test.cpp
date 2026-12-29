@@ -46,6 +46,10 @@ int main() {
     items = ItemsOf({Did(L"C:\\x", L""), Did(L"C:\\y", L"D:\\y")});
     Check(items.size() == 1, "skipped files don't count");
 
+    Check(MadeCopies(Kind::Extracted) && MadeCopies(Kind::Copied) &&
+              !MadeCopies(Kind::Moved),
+          "undoing an extraction removes what it made");
+
     std::vector<Entry> entries(2);
     entries[0].id = 7;
     entries[0].time = 134427995766119032ull;
