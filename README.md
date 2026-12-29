@@ -27,7 +27,7 @@ isn't code-signed. Click **More info**, then **Run anyway**.
 | Sync | Copies what's new or different from the active pane's folder to the other pane's folder (see below) | F9 |
 | Basket | Files collected from several folders, to copy or move together (see [Basket](#basket)) | Ctrl+B adds |
 | Quick Share | Files received from your phone | |
-| ⋯ | History (see [History](#history)), check for updates, tools, About DualPane | Ctrl+H opens History |
+| ⋯ | History (see [History](#history)), updates (see [Updates](#updates)), tools, About DualPane | Ctrl+H opens History |
 
 In a narrow window, the buttons show just their icons.
 
@@ -745,17 +745,27 @@ one.
 
 ## Updates
 
-DualPane checks GitHub for a newer version a few seconds after it starts. If
-there is one, an **Update to 3.x** button appears at the right end of the
-top row; nothing pops up. You can also choose **⋯ > Check for updates**, and
-turn the automatic check off with **⋯ > Check for updates when DualPane
-starts**.
+**⋯ > Updates** checks GitHub and shows two things: DualPane itself, and FFmpeg,
+the program it uses for sound and video. Update either one, or click **Update
+both**. The size of each download is shown, because FFmpeg is a large one (about
+160 MB) and DualPane a small one.
 
-When you update, DualPane downloads the new `DualPane.exe` from this
-repository's latest release and checks it before using it: the SHA-256
-checksum GitHub lists for the file, its size and its version. Then it replaces
-itself and restarts, keeping your folders, favorites and settings. The old copy
-is deleted the next time it starts.
+DualPane also checks a few seconds after it starts. If there's something new, an
+**Update to 3.x** or **Update FFmpeg** button appears in the top row; nothing pops
+up. If you look at an FFmpeg update and leave it, the button doesn't come back
+for that one, but the update stays under **⋯ > Updates**. To turn the check off,
+clear **Check for updates when DualPane starts** in that window.
+
+There's a new build of FFmpeg nearly every day. DualPane only offers one if it's
+a newer version, or if yours is at least a month older. It only replaces the
+FFmpeg that came with it or that it downloaded. A copy you installed another way,
+such as with `winget`, is shown as your own and left alone.
+
+Both come from this repository's latest release and are checked before they're
+used: the SHA-256 checksum GitHub lists for the file and its size, and for
+DualPane also its version. DualPane then replaces itself and restarts, keeping
+your folders, favorites and settings. If a download fails or is cancelled, you
+keep what you had.
 
 If DualPane is in a folder Windows protects, such as Program Files, it can't
 replace itself there; it offers the download page instead.

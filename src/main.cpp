@@ -137,7 +137,6 @@ enum : UINT {
     IDM_KEEP_BOTH_ALWAYS,
     IDM_FAVORITES_BAR,
     IDM_CHECK_UPDATES,
-    IDM_AUTO_UPDATES,
     IDM_GITHUB,
     IDM_ABOUT,
     IDM_CLASSIC_MENU,
@@ -479,8 +478,9 @@ void ShowSortMenu(HWND button);
 void ShowViewMenu(HWND button);
 void ShowSavedFoldersMenu(HWND button, bool pairs);
 void ShowMoreMenu();
-void OfferUpdate();
+void ShowUpdates(bool check);
 void OnStartupUpdateCheck();
+std::wstring FindFfmpeg();
 void HookPaneView(Pane* pane);
 void HookGlass(Pane* pane, HWND viewWindow, IShellView* view);
 void AppendGlassMenu(HMENU menu);
@@ -7379,9 +7379,9 @@ int ShowMessage(const std::wstring& heading,
 
 constexpr WCHAR kLatestReleaseApi[] =
     L"https://api.github.com/repos/briankass/DualPane/releases/latest";
-constexpr WCHAR kReleasesPage[] =
-    L"https://github.com/briankass/DualPane/releases";
 constexpr WCHAR kRepositoryPage[] = L"https://github.com/briankass/DualPane";
+// Added to the name of the FFmpeg that was replaced, if it was still running.
+constexpr WCHAR kOldFfmpeg[] = L".old-dualpane";
 constexpr WCHAR kGlyphDownload = 0xE896;
 constexpr WCHAR kGlyphGlobe = 0xE774;
 constexpr WCHAR kGlyphCheck = 0xE73E;
@@ -7689,59 +7689,30 @@ bool IsNewer(const update::ReleaseInfo& release) {
     return update::VersionLess(Narrow(AppVersion()), release.version);
 }
 
-update::ReleaseInfo g_availableRelease;
-
-void ShowUpdateButton(const update::ReleaseInfo& release) {
-    g_availableRelease = release;
-    std::wstring label = L"Update to " + ShortVersion(Widen(release.version));
-    SetWindowTextW(g.updateButton, label.c_str());
-    ShowWindow(g.updateButton, SW_SHOW);
-    LayoutMain();
-}
-
-std::shared_ptr<UpdateCheck> g_startupCheck;
-
-void StartStartupUpdateCheck() {
-    g_startupCheck = std::make_shared<UpdateCheck>();
-    auto check = g_startupCheck;
-    HWND window = g.main;
-    std::thread([check, window]() {
-        Sleep(3000);  // Let DualPane finish starting first
-        RunUpdateCheck(*check);
-        PostMessageW(window, kStartupUpdateChecked, 0, 0);
-    }).detach();
-}
-
-void OnStartupUpdateCheck() {
-    // Quiet: no messages if it failed; just the button if there's news.
-    if (g_startupCheck && g_startupCheck->ok &&
-        IsNewer(g_startupCheck->release)) {
-        ShowUpdateButton(g_startupCheck->release);
-    }
-    g_startupCheck.reset();
-}
-
 void OpenUrl(PCWSTR url) {
     ShellExecuteW(g.main, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-// Removes what an earlier update left behind. The old copy may still be
+// Removes what earlier updates left behind. The old copies may still be
 // closing for a moment, so this retries in the background.
 void CleanUpAfterUpdate() {
-    std::wstring exe = ExePath();
-    std::wstring old = exe + L".old";
-    std::wstring partial = exe + L".new";
-    if (GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES &&
-        GetFileAttributesW(partial.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    std::vector<std::wstring> left = {ExePath() + L".old", ExePath() + L".new"};
+    std::wstring ffmpeg = FindFfmpeg();
+    if (!ffmpeg.empty()) {
+        left.push_back(ffmpeg + kOldFfmpeg);
+    }
+    std::erase_if(left, [](const std::wstring& path) {
+        return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+    });
+    if (left.empty()) {
         return;
     }
-    std::thread([old, partial]() {
-        for (int i = 0; i < 20; i++) {
-            DeleteFileW(partial.c_str());
-            if (DeleteFileW(old.c_str()) ||
-                GetLastError() == ERROR_FILE_NOT_FOUND) {
-                return;
-            }
+    std::thread([left]() mutable {
+        for (int i = 0; i < 20 && !left.empty(); i++) {
+            std::erase_if(left, [](const std::wstring& path) {
+                return DeleteFileW(path.c_str()) ||
+                       GetLastError() == ERROR_FILE_NOT_FOUND;
+            });
             Sleep(500);
         }
     }).detach();
@@ -7848,58 +7819,12 @@ bool CanWriteFile(const std::wstring& path) {
     return true;
 }
 
-void InstallUpdate(const update::ReleaseInfo& release) {
+// Puts the downloaded DualPane.exe.new in this one's place. Windows lets a
+// running program be renamed.
+bool SwapInUpdate() {
     std::wstring exe = ExePath();
     std::wstring newPath = exe + L".new";
     std::wstring oldPath = exe + L".old";
-    std::wstring folder = exe.substr(0, exe.find_last_of(L'\\'));
-    std::wstring shortVersion = ShortVersion(Widen(release.version));
-
-    if (!CanWriteFile(newPath)) {
-        if (ShowMessage(L"DualPane can't update itself here",
-                        L"Windows doesn't let DualPane change files in " +
-                            folder +
-                            L". Download the new version from GitHub instead, "
-                            L"or move DualPane to a folder of your own, such "
-                            L"as Documents or a USB drive.",
-                        {{kGlyphGlobe, L"Open the download page"},
-                         {kGlyphClose, L"Close"}}) == 0) {
-            OpenUrl(Widen(release.pageUrl).c_str());
-        }
-        return;
-    }
-
-    auto download = std::make_shared<UpdateDownload>();
-    MessageDialog progress;
-    progress.heading = L"Downloading DualPane " + shortVersion;
-    progress.progressBody = L"Downloading from GitHub and checking it...";
-    progress.body = progress.progressBody;
-    progress.buttons = {{kGlyphClose, L"Cancel"}};
-    progress.start = [download, release, newPath](HWND window) {
-        std::thread([download, release, newPath, window]() {
-            RunUpdateDownload(*download, release, newPath, window);
-            if (download->cancel) {
-                DeleteFileW(newPath.c_str());
-            }
-            PostMessageW(window, kDialogFinish, kDialogFinished, 0);
-        }).detach();
-    };
-    int result = ShowMessageDialog(progress);
-    if (result != kDialogFinished) {
-        download->cancel = true;  // The download thread tidies up
-        return;
-    }
-    if (!download->error.empty()) {
-        if (ShowMessage(L"The update didn't work", download->error,
-                        {{kGlyphGlobe, L"Open the download page"},
-                         {kGlyphClose, L"Close"}},
-                        1) == 0) {
-            OpenUrl(Widen(release.pageUrl).c_str());
-        }
-        return;
-    }
-
-    // Swap the programs. Windows lets a running program be renamed.
     DeleteFileW(oldPath.c_str());
     bool swapped = MoveWithRetry(exe, oldPath);
     if (swapped && !MoveWithRetry(newPath, exe)) {
@@ -7908,85 +7833,8 @@ void InstallUpdate(const update::ReleaseInfo& release) {
     }
     if (!swapped) {
         DeleteFileW(newPath.c_str());
-        ShowMessage(L"The update didn't work",
-                    L"DualPane couldn't replace itself, so nothing was "
-                    L"changed. Try again, or download the new version from "
-                    L"GitHub.",
-                    {{kGlyphClose, L"Close"}});
-        return;
     }
-
-    // Restart: close normally (which saves everything), then start the new
-    // version once this one has finished.
-    g.restartAfterExit = true;
-    PostMessageW(g.main, WM_CLOSE, 0, 0);
-}
-
-void OfferUpdate() {
-    if (g_availableRelease.version.empty()) {
-        return;
-    }
-    update::ReleaseInfo release = g_availableRelease;
-    std::wstring shortVersion = ShortVersion(Widen(release.version));
-    if (release.exeUrl.empty()) {
-        if (ShowMessage(L"DualPane " + shortVersion + L" is available",
-                        L"You have version " + ShortVersion(AppVersion()) +
-                            L". This version has to be downloaded from GitHub.",
-                        {{kGlyphGlobe, L"Open the download page"},
-                         {kGlyphClose, L"Not now"}}) == 0) {
-            OpenUrl(Widen(release.pageUrl).c_str());
-        }
-        return;
-    }
-    int choice = ShowMessage(
-        L"DualPane " + shortVersion + L" is available",
-        L"You have version " + ShortVersion(AppVersion()) +
-            L". DualPane will download the new version from GitHub, check it, "
-            L"and restart. Your folders, favorites and settings are kept.",
-        {{kGlyphDownload, L"Update now"},
-         {kGlyphGlobe, L"What's new"},
-         {kGlyphClose, L"Not now"}});
-    if (choice == 0) {
-        InstallUpdate(release);
-    } else if (choice == 1) {
-        OpenUrl(Widen(release.pageUrl).c_str());
-    }
-}
-
-void CheckForUpdatesNow() {
-    auto check = std::make_shared<UpdateCheck>();
-    MessageDialog progress;
-    progress.heading = L"Checking for updates";
-    progress.body = L"Asking GitHub for the newest version of DualPane...";
-    progress.buttons = {{kGlyphClose, L"Cancel"}};
-    progress.start = [check](HWND window) {
-        std::thread([check, window]() {
-            RunUpdateCheck(*check);
-            PostMessageW(window, kDialogFinish, kDialogFinished, 0);
-        }).detach();
-    };
-    if (ShowMessageDialog(progress) != kDialogFinished) {
-        check->cancel = true;
-        return;
-    }
-    if (!check->ok) {
-        if (ShowMessage(L"Couldn't check for updates", check->error,
-                        {{kGlyphGlobe, L"Open the download page"},
-                         {kGlyphClose, L"Close"}},
-                        1) == 0) {
-            OpenUrl(kReleasesPage);
-        }
-        return;
-    }
-    if (!IsNewer(check->release)) {
-        ShowMessage(L"DualPane is up to date",
-                    L"You have version " + ShortVersion(AppVersion()) +
-                        L", the newest one.",
-                    {{kGlyphCheck, L"OK"}});
-        return;
-    }
-    ShowUpdateButton(check->release);
-    OfferUpdate();
+    return swapped;
 }
 
 void ShowAbout() {
@@ -8029,10 +7877,7 @@ void ShowMoreMenu() {
     AppendMenuW(menu, MF_STRING, IDM_SIZES, L"Folder sizes");
     AppendMenuW(menu, MF_STRING, IDM_SORT_PHOTOS, L"Sort photos by date...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for updates");
-    AppendMenuItem(menu, IDM_AUTO_UPDATES,
-                   L"Check for updates when DualPane starts",
-                   g.autoCheckUpdates, false);
+    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Updates");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendGlassMenu(menu);
     AppendMenuItem(menu, IDM_CLASSIC_MENU, L"Use the classic right-click menu",
@@ -8056,11 +7901,7 @@ void ShowMoreMenu() {
 
     switch (command) {
         case IDM_CHECK_UPDATES:
-            CheckForUpdatesNow();
-            break;
-        case IDM_AUTO_UPDATES:
-            g.autoCheckUpdates = !g.autoCheckUpdates;
-            SaveSettings();
+            ShowUpdates(true);
             break;
         case IDM_CLASSIC_MENU:
             g.classicMenu = !g.classicMenu;
@@ -14274,25 +14115,21 @@ std::wstring FindFfmpeg() {
 // Getting FFmpeg: DualPane's releases carry ffmpeg.exe as well as
 // DualPane.exe, so it comes from the same place, checked the same way.
 
-struct FfmpegDownload {
-    std::atomic<bool> cancel{false};
-    std::wstring error;
-};
-
-void RunFfmpegDownload(FfmpegDownload& download,
+// Asks GitHub for the latest release if none is given.
+void RunFfmpegDownload(UpdateDownload& download,
+                       update::ReleaseInfo release,
                        const std::wstring& target,
                        HWND progressWindow) {
-    std::string body;
-    if (!HttpGet(kLatestReleaseApi,
-                 L"Accept: application/vnd.github+json\r\n"
-                 L"X-GitHub-Api-Version: 2022-11-28",
-                 4 * 1024 * 1024, 0, &download.cancel, nullptr, body,
-                 download.error)) {
-        return;
+    if (release.version.empty()) {
+        UpdateCheck check;
+        RunUpdateCheck(check);
+        if (!check.ok) {
+            download.error = check.error;
+            return;
+        }
+        release = check.release;
     }
-    update::ReleaseInfo release;
-    if (!update::ParseLatestRelease(body, release) ||
-        release.ffmpegUrl.empty() || release.ffmpegSha256.empty()) {
+    if (release.ffmpegUrl.empty() || release.ffmpegSha256.empty()) {
         download.error = L"DualPane's latest release on GitHub doesn't "
                          L"include FFmpeg.";
         return;
@@ -14332,11 +14169,46 @@ void RunFfmpegDownload(FfmpegDownload& download,
                         &written, nullptr) &&
               written == data.size() && FlushFileBuffers(file);
     CloseHandle(file);
-    if (!ok || !MoveFileExW(partial.c_str(), target.c_str(),
-                            MOVEFILE_REPLACE_EXISTING)) {
+    if (!ok || download.cancel) {
         DeleteFileW(partial.c_str());
         download.error = L"DualPane couldn't save FFmpeg. Is the drive full?";
+        return;
     }
+    // A running FFmpeg can't be replaced, but it can be renamed.
+    std::wstring old = target + kOldFfmpeg;
+    bool had = GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (had && !MoveWithRetry(target, old)) {
+        DeleteFileW(partial.c_str());
+        download.error = L"DualPane couldn't replace FFmpeg, so the one you "
+                         L"had is still there. Try again in a moment.";
+        return;
+    }
+    if (!MoveWithRetry(partial, target)) {
+        if (had) {
+            MoveWithRetry(old, target);
+        }
+        DeleteFileW(partial.c_str());
+        download.error = L"DualPane couldn't save FFmpeg.";
+        return;
+    }
+    DeleteFileW(old.c_str());
+}
+
+// Where to put FFmpeg if there's none yet: next to DualPane, or in AppData if
+// that folder can't be changed. Empty if neither works.
+std::wstring FfmpegTarget() {
+    std::wstring exe = ExePath();
+    std::wstring target =
+        exe.substr(0, exe.find_last_of(L'\\')) + L"\\ffmpeg.exe";
+    if (CanWriteFile(target + L".download")) {
+        return target;
+    }
+    std::wstring appData = KnownFolderPath(FOLDERID_LocalAppData);
+    if (appData.empty()) {
+        return L"";
+    }
+    CreateDirectoryW((appData + L"\\DualPane").c_str(), nullptr);
+    return appData + L"\\DualPane\\ffmpeg.exe";
 }
 
 // Offers to download FFmpeg. Returns its path, or empty if it wasn't got.
@@ -14356,19 +14228,12 @@ std::wstring GetFfmpeg() {
                      {kGlyphClose, L"Not now"}}) != 0) {
         return L"";
     }
-    std::wstring exe = ExePath();
-    std::wstring target =
-        exe.substr(0, exe.find_last_of(L'\\')) + L"\\ffmpeg.exe";
-    if (!CanWriteFile(target + L".download")) {
-        std::wstring appData = KnownFolderPath(FOLDERID_LocalAppData);
-        if (appData.empty()) {
-            return L"";
-        }
-        CreateDirectoryW((appData + L"\\DualPane").c_str(), nullptr);
-        target = appData + L"\\DualPane\\ffmpeg.exe";
+    std::wstring target = FfmpegTarget();
+    if (target.empty()) {
+        return L"";
     }
 
-    auto download = std::make_shared<FfmpegDownload>();
+    auto download = std::make_shared<UpdateDownload>();
     MessageDialog progress;
     progress.heading = L"Downloading FFmpeg";
     progress.progressBody = L"Downloading from GitHub and checking it...";
@@ -14376,7 +14241,7 @@ std::wstring GetFfmpeg() {
     progress.buttons = {{kGlyphClose, L"Cancel"}};
     progress.start = [download, target](HWND window) {
         std::thread([download, target, window]() {
-            RunFfmpegDownload(*download, target, window);
+            RunFfmpegDownload(*download, {}, target, window);
             PostMessageW(window, kDialogFinish, kDialogFinished, 0);
         }).detach();
     };
@@ -20416,6 +20281,7 @@ bool HandlePhotosCommand(UINT command,
 
 constexpr WCHAR kInboxSortClass[] = L"DualPaneInboxSort";
 constexpr WCHAR kSortFoldersClass[] = L"DualPaneSortFolders";
+constexpr WCHAR kUpdatesClass[] = L"DualPaneUpdates";
 constexpr WCHAR kHistoryClass[] = L"DualPaneHistory";
 constexpr WCHAR kHistoryListClass[] = L"DualPaneHistoryList";
 constexpr WCHAR kSortNoteClass[] = L"DualPaneSortNote";
@@ -24198,6 +24064,723 @@ void ShowHistory() {
         };
         ShowFilesInPane(!shows(pane) && shows(other) ? other : pane,
                         view.showFolder, view.showNames);
+    } else {
+        FocusView(ActivePane());
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The Updates window: DualPane's version and FFmpeg's, checked together
+
+// A copy of FFmpeg on this PC. Only the build that DualPane's releases have,
+// in a place DualPane downloads it to, is DualPane's to replace.
+struct FfmpegCopy {
+    std::wstring path;     // Empty if there's none
+    std::string version;   // "n8.1.4-45-gf8dfad3613-20261224"
+    bool ours = false;
+    bool starts = true;
+    std::wstring known;    // What to remember: running it again takes a while
+};
+
+struct UpdateLook {
+    UpdateCheck check;
+    FfmpegCopy ffmpeg;
+};
+
+std::shared_ptr<UpdateLook> g_updateLook;  // The last that was finished
+
+// "167593472|133792345|n8.1.4-45-gf8dfad3613-20261224" is remembered for a
+// file of that size and time.
+FfmpegCopy LookAtFfmpeg(const std::wstring& known) {
+    FfmpegCopy copy;
+    copy.path = FindFfmpeg();
+    if (copy.path.empty()) {
+        return copy;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    GetFileAttributesExW(copy.path.c_str(), GetFileExInfoStandard, &data);
+    std::wstring same =
+        std::to_wstring(static_cast<ULONGLONG>(data.nFileSizeHigh) << 32 |
+                        data.nFileSizeLow) +
+        L"|" +
+        std::to_wstring(
+            static_cast<ULONGLONG>(data.ftLastWriteTime.dwHighDateTime) << 32 |
+            data.ftLastWriteTime.dwLowDateTime) +
+        L"|";
+    if (known.compare(0, same.size(), same) == 0) {
+        copy.version = Narrow(known.substr(same.size()));
+        copy.known = known;
+    } else {
+        ToolRun tool;
+        std::string output;
+        // Without this, Windows shows a message of its own for a damaged file.
+        DWORD before = 0;
+        SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
+                           &before);
+        DWORD type = 0;
+        copy.starts = GetBinaryTypeW(copy.path.c_str(), &type) &&
+                      tool.Run(copy.path, {L"-version"}, false, output);
+        SetThreadErrorMode(before, nullptr);
+        copy.version = update::FindFfmpegVersion(output).text;
+        if (copy.starts) {
+            copy.known = same + Widen(copy.version);
+        }
+    }
+    std::wstring folder = FolderOf(copy.path);
+    copy.ours = (SamePath(folder, FolderOf(ExePath())) ||
+                 SamePath(folder, JoinPath(KnownFolderPath(FOLDERID_LocalAppData),
+                                           L"DualPane"))) &&
+                (!copy.starts || !copy.version.empty());
+    return copy;
+}
+
+bool FfmpegIsOld(const UpdateLook& look) {
+    return look.check.ok && !look.check.release.ffmpegUrl.empty() &&
+           look.ffmpeg.ours && look.ffmpeg.starts &&
+           update::FfmpegOutdated(look.ffmpeg.version,
+                                  look.check.release.ffmpegVersion);
+}
+
+void RunUpdateLook(UpdateLook& look, const std::wstring& known) {
+    RunUpdateCheck(look.check);
+    if (!look.check.cancel) {
+        look.ffmpeg = LookAtFfmpeg(known);
+    }
+}
+
+// The button in the top row. It's not shown again for an FFmpeg update that
+// was seen in the window and left alone.
+void ShowUpdateButton() {
+    std::wstring label;
+    if (g_updateLook && g_updateLook->check.ok) {
+        const update::ReleaseInfo& release = g_updateLook->check.release;
+        if (IsNewer(release)) {
+            label = L"Update to " + ShortVersion(Widen(release.version));
+        } else if (FfmpegIsOld(*g_updateLook) &&
+                   ReadIniString(L"FfmpegUpdateSeen") !=
+                       Widen(release.ffmpegVersion)) {
+            label = L"Update FFmpeg";
+        }
+    }
+    SetWindowTextW(g.updateButton, label.empty() ? L"Update" : label.c_str());
+    ShowWindow(g.updateButton, label.empty() ? SW_HIDE : SW_SHOW);
+    LayoutMain();
+}
+
+// Keeps what was found out.
+void FinishUpdateLook(std::shared_ptr<UpdateLook> look) {
+    if (!look->ffmpeg.known.empty()) {
+        WriteIniString(L"FfmpegVersion", look->ffmpeg.known);
+    }
+    g_updateLook = std::move(look);
+    ShowUpdateButton();
+}
+
+std::shared_ptr<UpdateLook> g_startupLook;
+
+void StartStartupUpdateCheck() {
+    g_startupLook = std::make_shared<UpdateLook>();
+    std::thread([look = g_startupLook, window = g.main,
+                 known = ReadIniString(L"FfmpegVersion")]() {
+        Sleep(3000);  // Let DualPane finish starting first
+        RunUpdateLook(*look, known);
+        PostMessageW(window, kStartupUpdateChecked, 0, 0);
+    }).detach();
+}
+
+void OnStartupUpdateCheck() {
+    // Quiet: no messages if it failed; just the button if there's news.
+    if (g_startupLook && g_startupLook->check.ok && !g_updateLook) {
+        FinishUpdateLook(g_startupLook);
+    }
+    g_startupLook.reset();
+}
+
+enum : int {
+    ID_UPDATES_PART = 4700,  // + index of the part
+    ID_UPDATES_NEWS = 4710,
+    ID_UPDATES_AUTO,
+    ID_UPDATES_AGAIN,
+    ID_UPDATES_BOTH,
+    ID_UPDATES_CLOSE,
+};
+
+enum UpdatePart { kPartDualPane, kPartFfmpeg, kPartCount };
+
+struct UpdatesWindow {
+    HWND window = nullptr;
+    HWND part[kPartCount] = {};
+    HWND news = nullptr;
+    HWND automatic = nullptr;
+    HWND again = nullptr;
+    HWND both = nullptr;
+    HWND close = nullptr;
+    RECT cards[kPartCount] = {};
+    RECT noteRect = {};
+    HFONT boldFont = nullptr;
+    int buttonsTop = 0;
+    std::shared_ptr<UpdateLook> checking;  // While it's checking
+    std::shared_ptr<UpdateDownload> download;
+    std::shared_ptr<FfmpegCopy> got;  // FFmpeg after downloading it
+    int downloading = -1;  // The part
+    int percent = 0;
+    bool thenDualPane = false;
+    bool byHand = false;   // DualPane can't replace itself here
+    bool updated = false;  // FFmpeg was, just now
+    std::wstring problem;
+    bool restart = false;
+    bool done = false;
+};
+
+const UpdateLook* ShownLook(const UpdatesWindow& view) {
+    return view.checking ? nullptr : g_updateLook.get();
+}
+
+bool CanUpdatePart(const UpdatesWindow& view, int part) {
+    const UpdateLook* look = ShownLook(view);
+    if (!look || !look->check.ok) {
+        return false;
+    }
+    return part == kPartDualPane
+               ? IsNewer(look->check.release)
+               : FfmpegIsOld(*look) ||
+                     (!look->check.release.ffmpegUrl.empty() &&
+                      (look->ffmpeg.path.empty() ||
+                       (look->ffmpeg.ours && !look->ffmpeg.starts)));
+}
+
+std::wstring UpdatePartText(const UpdatesWindow& view, int part) {
+    std::wstring dot = L"  \x00B7  ";
+    const UpdateLook* look = ShownLook(view);
+    int64_t size = 0;
+    if (g_updateLook) {
+        const update::ReleaseInfo& release = g_updateLook->check.release;
+        size = part == kPartDualPane ? release.exeSize : release.ffmpegSize;
+    }
+    if (view.downloading == part) {
+        return L"Downloading and checking" + dot +
+               std::to_wstring(view.percent) + L"% of " + FormatBytes(size);
+    }
+    bool can = CanUpdatePart(view, part);
+    if (part == kPartDualPane) {
+        std::wstring mine = ShortVersion(AppVersion());
+        if (!can) {
+            return L"Version " + mine;
+        }
+        return L"Version " +
+               ShortVersion(Widen(look->check.release.version)) +
+               L" is available" + (size ? dot + FormatBytes(size) : L"") + dot +
+               L"you have " + mine;
+    }
+    if (!look) {
+        return L"Converts and edits sound and video";
+    }
+    const FfmpegCopy& copy = look->ffmpeg;
+    if (copy.path.empty()) {
+        return L"Not installed. Only needed for sound and video" +
+               (can ? dot + FormatBytes(size) : L"");
+    }
+    if (!copy.ours) {
+        return L"Your own copy, in " + FolderOf(copy.path);
+    }
+    if (!copy.starts) {
+        return L"This copy doesn't start. Download it again?" +
+               (can ? dot + FormatBytes(size) : L"");
+    }
+    update::FfmpegVersion mine = update::FindFfmpegVersion(copy.version);
+    update::FfmpegVersion theirs =
+        update::FindFfmpegVersion(look->check.release.ffmpegVersion);
+    std::wstring version = Widen(mine.number);
+    if (!can) {
+        return L"Version " + version + dot + L"build of " + Widen(mine.date);
+    }
+    if (mine.number == theirs.number) {
+        return L"A newer build of " + version + L" is available" + dot +
+               FormatBytes(size) + dot + L"yours is of " + Widen(mine.date);
+    }
+    return L"Version " + Widen(theirs.number) + L" is available" + dot +
+           FormatBytes(size) + dot + L"you have " + version;
+}
+
+// What stands where the button would be.
+std::wstring UpdatePartState(const UpdatesWindow& view, int part) {
+    const UpdateLook* look = ShownLook(view);
+    if (!look) {
+        return L"Checking...";
+    }
+    if (!look->check.ok) {
+        return L"";
+    }
+    if (part == kPartFfmpeg &&
+        (!look->ffmpeg.ours || look->check.release.ffmpegVersion.empty())) {
+        return look->ffmpeg.path.empty() ? L"" : L"Installed";
+    }
+    return part == kPartFfmpeg && view.updated ? L"Updated" : L"Up to date";
+}
+
+void LayoutUpdates(UpdatesWindow& view) {
+    bool busy = view.downloading >= 0;
+    const UpdateLook* look = ShownLook(view);
+    bool can[kPartCount];
+    for (int i = 0; i < kPartCount; i++) {
+        can[i] = CanUpdatePart(view, i);
+        PCWSTR text = L"Update";
+        WCHAR glyph = kGlyphDownload;
+        if (view.downloading == i) {
+            text = L"Cancel";
+            glyph = kGlyphClose;
+        } else if (i == kPartDualPane && look &&
+                   (view.byHand || look->check.release.exeUrl.empty())) {
+            text = L"Get it from GitHub";
+            glyph = kGlyphGlobe;
+        } else if (i == kPartFfmpeg && look &&
+                   (look->ffmpeg.path.empty() || !look->ffmpeg.starts)) {
+            text = L"Download";
+        }
+        SetWindowTextW(view.part[i], text);
+        SetPropW(view.part[i], L"glyph",
+                 reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(glyph)));
+        EnableWindow(view.part[i], !busy || view.downloading == i);
+        int width = std::max(LabelButtonWidth(view.part[i]), S(96));
+        const RECT& card = view.cards[i];
+        int top = card.top + (card.bottom - card.top - S(34)) / 2;
+        int left = card.right - S(16) - width;
+        SetWindowPos(view.part[i], nullptr, left, top, width, S(34),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(view.part[i],
+                   can[i] || view.downloading == i ? SW_SHOWNA : SW_HIDE);
+        if (i == kPartDualPane) {
+            int its = LabelButtonWidth(view.news);
+            SetWindowPos(view.news, nullptr, left - S(6) - its, top, its, S(34),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(view.news, can[i] && !busy ? SW_SHOWNA : SW_HIDE);
+        }
+    }
+    // One button for both if both have an update, but not to get FFmpeg for
+    // the first time.
+    bool both = can[0] && look && FfmpegIsOld(*look) && !busy && !view.byHand &&
+                !look->check.release.exeUrl.empty();
+    for (int i = 0; i < kPartCount; i++) {
+        // The main button, if there's just one update
+        if (can[i] && !both && !busy &&
+            (i == kPartDualPane || (!can[0] && FfmpegIsOld(*look)))) {
+            SetPropW(view.part[i], L"primary", reinterpret_cast<HANDLE>(1));
+        } else {
+            RemovePropW(view.part[i], L"primary");
+        }
+    }
+    if (both) {
+        SetWindowTextW(view.both,
+                       (L"Update both (" +
+                        FormatBytes(look->check.release.exeSize +
+                                    look->check.release.ffmpegSize) +
+                        L")").c_str());
+    }
+    RECT rc;
+    GetClientRect(view.window, &rc);
+    int right = rc.right - S(24);
+    for (HWND button : {view.close, view.both}) {
+        int width = std::max(LabelButtonWidth(button), S(90));
+        right -= width;
+        SetWindowPos(button, nullptr, right, view.buttonsTop, width, S(34),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        right -= S(8);
+    }
+    ShowWindow(view.both, both ? SW_SHOWNA : SW_HIDE);
+    EnableWindow(view.again, !busy && look);
+    SetPropW(view.automatic, L"glyph",
+             reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(
+                 g.autoCheckUpdates ? kGlyphCheckboxChecked : kGlyphCheckbox)));
+    HWND focus = GetFocus();
+    if (GetActiveWindow() == view.window &&
+        (!focus || !IsWindowVisible(focus) || !IsWindowEnabled(focus))) {
+        SetFocus(both ? view.both : view.close);
+    }
+    RedrawWindow(view.window, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void CheckUpdatesAgain(UpdatesWindow& view) {
+    view.checking = std::make_shared<UpdateLook>();
+    view.problem.clear();
+    view.byHand = view.updated = false;
+    LayoutUpdates(view);
+    std::thread([look = view.checking, window = view.window,
+                 known = ReadIniString(L"FfmpegVersion")]() {
+        RunUpdateLook(*look, known);
+        PostMessageW(window, kDialogCount,
+                     reinterpret_cast<WPARAM>(look.get()), 0);
+    }).detach();
+}
+
+void DownloadUpdatePart(UpdatesWindow& view, int part) {
+    const UpdateLook* look = ShownLook(view);
+    if (!look || view.downloading >= 0) {
+        return;
+    }
+    update::ReleaseInfo release = look->check.release;
+    view.problem.clear();
+    if (part == kPartDualPane) {
+        std::wstring newPath = ExePath() + L".new";
+        if (view.byHand || release.exeUrl.empty()) {
+            OpenUrl(Widen(release.pageUrl).c_str());
+            return;
+        }
+        if (ConversionsRunning()) {
+            view.problem = L"DualPane is still converting files. It has to "
+                           L"restart to update, so wait until that's done.";
+            LayoutUpdates(view);
+            return;
+        }
+        if (!CanWriteFile(newPath)) {
+            view.byHand = true;
+            view.problem = L"Windows doesn't let DualPane change files in "
+                           L"its own folder. Get the new version from GitHub, "
+                           L"or move DualPane to a folder of your own, such as "
+                           L"Documents.";
+            LayoutUpdates(view);
+            return;
+        }
+        view.download = std::make_shared<UpdateDownload>();
+        std::thread([download = view.download, release, newPath,
+                     window = view.window]() {
+            RunUpdateDownload(*download, release, newPath, window);
+            if (download->cancel) {
+                DeleteFileW(newPath.c_str());
+            }
+            PostMessageW(window, kDialogFinish,
+                         reinterpret_cast<WPARAM>(download.get()), 0);
+        }).detach();
+    } else {
+        std::wstring target = look->ffmpeg.path.empty() ? FfmpegTarget()
+                                                        : look->ffmpeg.path;
+        if (target.empty() || !CanWriteFile(target + L".download")) {
+            view.problem = L"Windows doesn't let DualPane change files in " +
+                           FolderOf(target) + L".";
+            LayoutUpdates(view);
+            return;
+        }
+        view.download = std::make_shared<UpdateDownload>();
+        view.got = std::make_shared<FfmpegCopy>();
+        std::thread([download = view.download, got = view.got, release, target,
+                     window = view.window]() {
+            RunFfmpegDownload(*download, release, target, window);
+            if (download->error.empty()) {
+                *got = LookAtFfmpeg(L"");
+            }
+            PostMessageW(window, kDialogFinish,
+                         reinterpret_cast<WPARAM>(download.get()), 0);
+        }).detach();
+    }
+    view.downloading = part;
+    view.percent = 0;
+    LayoutUpdates(view);
+}
+
+void FinishUpdateDownload(UpdatesWindow& view) {
+    int part = view.downloading;
+    bool next = view.thenDualPane;
+    view.downloading = -1;
+    view.thenDualPane = false;
+    view.problem = view.download->error;
+    view.download.reset();
+    if (!view.problem.empty()) {
+        if (next) {
+            view.problem += L" DualPane wasn't updated either.";
+        }
+    } else if (part == kPartFfmpeg) {
+        g_updateLook->ffmpeg = *view.got;
+        view.updated = true;
+        FinishUpdateLook(g_updateLook);
+        if (!view.got->starts) {
+            view.problem = L"FFmpeg was downloaded, but it doesn't start.";
+        } else if (next) {
+            DownloadUpdatePart(view, kPartDualPane);
+            return;
+        }
+    } else if (ConversionsRunning()) {
+        DeleteFileW((ExePath() + L".new").c_str());
+        view.problem = L"DualPane started converting files meanwhile. Update "
+                       L"when that's done.";
+    } else if (SwapInUpdate()) {
+        view.restart = view.done = true;
+        return;
+    } else {
+        view.problem = L"DualPane couldn't replace itself, so nothing was "
+                       L"changed. Try again, or get the new version from "
+                       L"GitHub.";
+    }
+    LayoutUpdates(view);
+}
+
+void PaintUpdates(UpdatesWindow& view, HDC dc, const RECT& rc) {
+    FillRect(dc, &rc, g.barBrush);
+    SetBkMode(dc, TRANSPARENT);
+    UINT line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    HGDIOBJ old = SelectObject(dc, g.textFont);
+    HPEN border = CreatePen(PS_SOLID, 1, g.colors.border);
+    for (int i = 0; i < kPartCount; i++) {
+        const RECT& card = view.cards[i];
+        HGDIOBJ oldPen = SelectObject(dc, border);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, card.left, card.top, card.right, card.bottom, S(10),
+                  S(10));
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        int middle = (card.top + card.bottom) / 2;
+        if (i == kPartDualPane) {
+            if (HICON icon = static_cast<HICON>(
+                    LoadImageW(g.instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                               S(32), S(32), LR_DEFAULTCOLOR))) {
+                DrawIconEx(dc, card.left + S(18), middle - S(16), icon, S(32),
+                           S(32), 0, nullptr, DI_NORMAL);
+                DestroyIcon(icon);
+            }
+        } else {
+            LOGFONTW font = {};
+            GetObjectW(g.iconFont, sizeof(font), &font);
+            font.lfHeight = -S(26);
+            HFONT large = CreateFontIndirectW(&font);
+            DrawGlyph(dc, kGlyphVideo, large,
+                      {card.left + S(14), card.top, card.left + S(54),
+                       card.bottom},
+                      g.colors.accent);
+            DeleteObject(large);
+        }
+        int right = card.right - S(16);
+        HWND shown = nullptr;
+        for (HWND button : {view.part[i], i ? nullptr : view.news}) {
+            if (button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE)) {
+                shown = button;  // The one to the left comes last
+            }
+        }
+        if (shown) {
+            RECT its;
+            GetWindowRect(shown, &its);
+            MapWindowPoints(nullptr, view.window,
+                            reinterpret_cast<POINT*>(&its), 2);
+            right = its.left - S(12);
+        } else {
+            std::wstring state = UpdatePartState(view, i);
+            SelectObject(dc, g.textFont);
+            SIZE size = {};
+            GetTextExtentPoint32W(dc, state.c_str(),
+                                  static_cast<int>(state.size()), &size);
+            RECT text = {right - size.cx, card.top, right, card.bottom};
+            SetTextColor(dc, g.colors.subtle);
+            DrawTextW(dc, state.c_str(), -1, &text,
+                      DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
+            right = text.left - S(12);
+            if (ShownLook(view) && !state.empty()) {
+                DrawGlyph(dc, kGlyphCheck, g.iconFont,
+                          {text.left - S(26), card.top, text.left - S(4),
+                           card.bottom},
+                          g.colors.accent);
+                right -= S(26);
+            }
+        }
+        bool busy = view.downloading == i;
+        int up = busy ? S(7) : 0;
+        RECT title = {card.left + S(66), middle - S(23) - up, right,
+                      middle - up};
+        SelectObject(dc, view.boldFont);
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, i == kPartDualPane ? L"DualPane" : L"FFmpeg", -1, &title,
+                  DT_LEFT | line);
+        RECT text = {title.left, middle - up, right, middle + S(22) - up};
+        SelectObject(dc, g.textFont);
+        SetTextColor(dc, g.colors.subtle);
+        DrawTextW(dc, UpdatePartText(view, i).c_str(), -1, &text,
+                  DT_LEFT | line);
+        if (busy) {
+            RECT bar = {title.left, text.bottom + S(4), right,
+                        text.bottom + S(8)};
+            FillRect(dc, &bar, g.editBrush);
+            bar.right = bar.left + (bar.right - bar.left) * view.percent / 100;
+            HBRUSH accent = CreateSolidBrush(g.colors.accent);
+            FillRect(dc, &bar, accent);
+            DeleteObject(accent);
+        }
+    }
+    DeleteObject(border);
+    std::wstring note = view.problem;
+    const UpdateLook* look = ShownLook(view);
+    if (note.empty() && look && !look->check.ok) {
+        note = L"Couldn't check for updates. " + look->check.error;
+    }
+    SetTextColor(dc, g.colors.text);
+    if (note.empty() && view.downloading < 0 &&
+        CanUpdatePart(view, kPartDualPane)) {
+        SetTextColor(dc, g.colors.subtle);
+        note = L"DualPane restarts after updating. Your folders, favorites and "
+               L"settings are kept.";
+    }
+    RECT where = view.noteRect;
+    DrawTextW(dc, note.c_str(), -1, &where,
+              DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+UpdatesWindow* g_updates = nullptr;
+
+LRESULT CALLBACK UpdatesProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                             LPARAM lParam) {
+    if (!g_updates) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    UpdatesWindow& view = *g_updates;
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            PaintBuffered(hWnd, [](HDC dc, const RECT& rc) {
+                PaintUpdates(*g_updates, dc, rc);
+            });
+            return 0;
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case kDialogCount:  // Checked
+            if (view.checking &&
+                reinterpret_cast<WPARAM>(view.checking.get()) == wParam) {
+                FinishUpdateLook(std::move(view.checking));
+                view.checking.reset();
+                LayoutUpdates(view);
+            }
+            return 0;
+        case kDialogProgress:
+            if (view.downloading >= 0) {
+                view.percent = static_cast<int>(wParam);
+                InvalidateRect(hWnd, &view.cards[view.downloading], FALSE);
+            }
+            return 0;
+        case kDialogFinish:
+            if (view.download &&
+                reinterpret_cast<WPARAM>(view.download.get()) == wParam) {
+                FinishUpdateDownload(view);
+            }
+            return 0;
+        case WM_COMMAND: {
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            int id = LOWORD(wParam);
+            if (id >= ID_UPDATES_PART && id < ID_UPDATES_PART + kPartCount) {
+                int part = id - ID_UPDATES_PART;
+                if (view.downloading == part) {
+                    view.download->cancel = true;  // The thread tidies up
+                    view.download.reset();
+                    view.downloading = -1;
+                    view.thenDualPane = false;
+                    LayoutUpdates(view);
+                } else {
+                    DownloadUpdatePart(view, part);
+                }
+            } else if (id == ID_UPDATES_BOTH) {
+                if (ConversionsRunning()) {
+                    DownloadUpdatePart(view, kPartDualPane);  // Says why not
+                } else {
+                    // DualPane last, as it restarts then.
+                    view.thenDualPane = true;
+                    DownloadUpdatePart(view, kPartFfmpeg);
+                    view.thenDualPane = view.downloading >= 0;
+                }
+            } else if (id == ID_UPDATES_NEWS && g_updateLook) {
+                OpenUrl(Widen(g_updateLook->check.release.pageUrl).c_str());
+            } else if (id == ID_UPDATES_AGAIN) {
+                CheckUpdatesAgain(view);
+            } else if (id == ID_UPDATES_AUTO) {
+                g.autoCheckUpdates = !g.autoCheckUpdates;
+                SaveSettings();
+                LayoutUpdates(view);
+            } else if (id == ID_UPDATES_CLOSE) {
+                view.done = true;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            view.done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// `check` asks GitHub; otherwise what was found last is shown.
+void ShowUpdates(bool check) {
+    if (g_updates) {
+        return;
+    }
+    UpdatesWindow view;
+    g_updates = &view;
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    font.lfWeight = FW_SEMIBOLD;
+    view.boldFont = CreateFontIndirectW(&font);
+    int margin = S(24);
+    int width = S(680);
+    int y = margin;
+    for (RECT& card : view.cards) {
+        card = {margin, y, width - margin, y + S(80)};
+        y += S(90);
+    }
+    y += S(2);
+    view.noteRect = {margin, y, width - margin, y + S(40)};
+    y += S(46);
+    int automaticTop = y;
+    y += S(34) + S(14);
+    view.buttonsTop = y;
+    y += S(34) + margin;
+    view.window =
+        CreateSortWindow(kUpdatesClass, L"Updates", g.main, width, y, &view);
+    if (view.window) {
+        auto button = [&](int id, WCHAR glyph, PCWSTR text) {
+            HWND made = CreateButton(view.window, id, glyph, text, nullptr);
+            MakeTabStop(made);
+            return made;
+        };
+        HANDLE yes = reinterpret_cast<HANDLE>(1);
+        view.news = button(ID_UPDATES_NEWS, kGlyphGlobe, L"What's new");
+        for (int i = 0; i < kPartCount; i++) {
+            view.part[i] =
+                button(ID_UPDATES_PART + i, kGlyphDownload, L"Update");
+            SetPropW(view.part[i], L"filled", yes);
+        }
+        view.automatic = button(ID_UPDATES_AUTO, kGlyphCheckbox,
+                                L"Check for updates when DualPane starts");
+        SetWindowPos(view.automatic, HWND_BOTTOM, margin - S(10), automaticTop,
+                     LabelButtonWidth(view.automatic), S(34), SWP_NOACTIVATE);
+        view.again = button(ID_UPDATES_AGAIN, kGlyphRefresh, L"Check again");
+        SetWindowPos(view.again, HWND_BOTTOM, margin - S(10), view.buttonsTop,
+                     LabelButtonWidth(view.again), S(34), SWP_NOACTIVATE);
+        view.both = button(ID_UPDATES_BOTH, kGlyphDownload, L"Update both");
+        SetPropW(view.both, L"primary", yes);
+        view.close = button(ID_UPDATES_CLOSE, kGlyphClose, L"Close");
+        SetPropW(view.close, L"filled", yes);
+        if (check || !g_updateLook) {
+            CheckUpdatesAgain(view);
+        } else {
+            LayoutUpdates(view);
+        }
+        RunSortDialog(view.window, g.main, view.close, view.done);
+    }
+    if (view.checking) {
+        view.checking->check.cancel = true;
+    }
+    if (view.download) {
+        view.download->cancel = true;
+    }
+    if (g_updateLook && FfmpegIsOld(*g_updateLook)) {
+        WriteIniString(L"FfmpegUpdateSeen",
+                       Widen(g_updateLook->check.release.ffmpegVersion));
+    }
+    DeleteObject(view.boldFont);
+    g_updates = nullptr;
+    ShowUpdateButton();
+    if (view.restart) {
+        // Close normally, which saves everything; the new version starts once
+        // this one has finished.
+        g.restartAfterExit = true;
+        PostMessageW(g.main, WM_CLOSE, 0, 0);
     } else {
         FocusView(ActivePane());
     }
@@ -31018,7 +31601,7 @@ void RunCommand(int id) {
             ShowMoreMenu();
             break;
         case ID_UPDATE:
-            OfferUpdate();
+            ShowUpdates(false);
             break;
         case ID_INBOX:
             ShowInboxMenu();
@@ -36253,6 +36836,7 @@ bool RegisterClasses() {
     for (auto [name, proc, style] :
          {std::tuple{+kInboxSortClass, &InboxSortProc, UINT{0}},
           {+kSortFoldersClass, &SortFoldersProc, UINT{0}},
+          {+kUpdatesClass, &UpdatesProc, UINT{0}},
           {+kHistoryClass, &HistoryProc, UINT{0}},
           {+kHistoryListClass, &HistoryListProc, UINT{0}},
           {+kSortNoteClass, &SortNoteProc, UINT{CS_DROPSHADOW}},

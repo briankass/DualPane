@@ -339,6 +339,83 @@ inline bool VersionLess(const std::string& a, const std::string& b) {
     return false;
 }
 
+// FFmpeg's version, as its Windows builds say it themselves:
+// "n8.1.4-45-gf8dfad3613-20261224" is 8.1.4 with 45 later fixes, built on
+// December 24, 2026.
+struct FfmpegVersion {
+    std::string text;    // All of it; empty if there's none
+    std::string number;  // "8.1.4"
+    std::string date;    // "2026-12-24"
+    int day = 0;         // The same as a number of days
+};
+
+// Finds one in a text, such as what "ffmpeg -version" says. Builds from
+// elsewhere say it differently, and aren't found.
+inline FfmpegVersion FindFfmpegVersion(const std::string& text) {
+    auto digit = [&](size_t i) {
+        return i < text.size() && text[i] >= '0' && text[i] <= '9';
+    };
+    auto word = [&](size_t i) {
+        return digit(i) ||
+               (i < text.size() && ((text[i] >= 'a' && text[i] <= 'z') ||
+                                    (text[i] >= 'A' && text[i] <= 'Z') ||
+                                    text[i] == '-' || text[i] == '_' ||
+                                    text[i] == '.'));
+    };
+    for (size_t start = 0; start < text.size(); start++) {
+        if (text[start] != 'n' || !digit(start + 1) ||
+            (start > 0 && word(start - 1))) {
+            continue;
+        }
+        size_t end = start;
+        while (word(end)) {
+            end++;
+        }
+        size_t dash = text.find('-', start);
+        size_t last = text.rfind('-', end - 1);
+        if (dash == std::string::npos || dash >= end || end - last != 9) {
+            continue;
+        }
+        FfmpegVersion found;
+        found.text = text.substr(start, end - start);
+        found.number = text.substr(start + 1, dash - start - 1);
+        std::string date = text.substr(last + 1, 8);
+        std::vector<int> parts;
+        if (!ParseVersion(found.number, parts) ||
+            date.find_first_not_of("0123456789") != std::string::npos) {
+            continue;
+        }
+        int year = std::stoi(date.substr(0, 4));
+        int month = std::stoi(date.substr(4, 2));
+        int day = std::stoi(date.substr(6, 2));
+        if (year < 2000 || month < 1 || month > 12 || day < 1 || day > 31) {
+            continue;
+        }
+        found.date = date.substr(0, 4) + "-" + date.substr(4, 2) + "-" +
+                     date.substr(6, 2);
+        int y = month > 2 ? year : year - 1;
+        int m = month > 2 ? month - 3 : month + 9;
+        found.day = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day;
+        return found;
+    }
+    return {};
+}
+
+// Whether a copy of FFmpeg is worth replacing. There's a new build nearly
+// every day, and it's a large download, so another build of the same version
+// only counts if it's a month newer.
+inline bool FfmpegOutdated(const std::string& mine, const std::string& theirs) {
+    FfmpegVersion a = FindFfmpegVersion(mine);
+    FfmpegVersion b = FindFfmpegVersion(theirs);
+    if (a.text.empty() || b.text.empty()) {
+        return false;
+    }
+    if (VersionLess(a.number, b.number)) {
+        return true;
+    }
+    return !VersionLess(b.number, a.number) && b.day - a.day >= 30;
+}
+
 struct ReleaseInfo {
     std::string tag;       // "v3.1.0"
     std::string version;   // "3.1.0"
@@ -351,6 +428,7 @@ struct ReleaseInfo {
     std::string ffmpegUrl;     // ffmpeg.exe, for converting sound and video
     int64_t ffmpegSize = 0;
     std::string ffmpegSha256;
+    std::string ffmpegVersion;  // From the file's label on the release
 };
 
 // Reads GitHub's /releases/latest answer. Returns false if it isn't a usable
@@ -397,6 +475,8 @@ inline bool ParseLatestRelease(const std::string& body, ReleaseInfo& out) {
                 url = &out.ffmpegUrl;
                 size = &out.ffmpegSize;
                 sha256 = &out.ffmpegSha256;
+                out.ffmpegVersion =
+                    FindFfmpegVersion(asset.StringAt("label")).text;
             } else {
                 continue;
             }

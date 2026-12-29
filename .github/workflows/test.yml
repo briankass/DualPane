@@ -18,6 +18,7 @@ on:
       - "src/photo_dates.h"
       - "src/similar_photos.h"
       - "src/text_fixes.h"
+      - "src/update_check.h"
       - "src/video_join.h"
       - "src/video_trim.h"
       - "tests/**"
@@ -43,7 +44,7 @@ jobs:
       - name: Build the photo and video tests
         shell: bash
         run: |
-          for name in photo_dates similar_photos video_trim video_join text_fixes inbox_sort history; do
+          for name in photo_dates similar_photos video_trim video_join text_fixes inbox_sort history update_check; do
             g++ -std=c++20 -O1 -Wall tests/${name}_test.cpp -o ${name}_test.exe -static
           done
       - name: Dates of photos
@@ -58,6 +59,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: ./history_test.exe
+      - name: Updates
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ./update_check_test.exe
       - name: Corrections to text
         if: ${{ !cancelled() }}
         shell: bash
