@@ -779,4 +779,374 @@ Status Open(const std::wstring& path, const std::wstring& password,
     return Status::Failed;
 }
 
+namespace {
+
+// A file or folder that goes into an archive.
+struct NewItem {
+    std::wstring from;
+    std::wstring name;  // With the folders it's in, in the archive
+    bool folder = false;
+    uint64_t size = 0;
+    FILETIME modified = {};
+    DWORD attributes = 0;
+};
+
+// Links to other places. Files that are only in the cloud so far also have a
+// reparse point, but those are read like any other.
+bool IsLink(const WIN32_FIND_DATAW& found) {
+    return (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           (found.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+            found.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+}
+
+struct Listing {
+    std::vector<NewItem> items;
+    Created* created = nullptr;
+    const Progress* progress = nullptr;
+    bool cancelled = false;
+
+    void Add(const WIN32_FIND_DATAW& found, const std::wstring& path,
+             const std::wstring& name) {
+        if (*progress && items.size() % 64 == 0 && !(*progress)(0, 0)) {
+            cancelled = true;
+        }
+        if (cancelled) {
+            return;
+        }
+        if (IsLink(found)) {
+            created->links++;
+            return;
+        }
+        NewItem item;
+        item.from = path;
+        item.name = name;
+        item.folder = found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+        item.size = item.folder ? 0
+                                : static_cast<uint64_t>(found.nFileSizeHigh) << 32 |
+                                      found.nFileSizeLow;
+        item.modified = found.ftLastWriteTime;
+        item.attributes = found.dwFileAttributes &
+                          (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                           FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DIRECTORY |
+                           FILE_ATTRIBUTE_ARCHIVE);
+        bool folder = item.folder;
+        items.push_back(std::move(item));
+        if (!folder) {
+            created->files++;
+            return;
+        }
+        created->folders++;
+        WIN32_FIND_DATAW inside = {};
+        HANDLE find = FindFirstFileW((Long(path) + L"\\*").c_str(), &inside);
+        if (find == INVALID_HANDLE_VALUE) {
+            created->problems.push_back({path, StatusOf(GetLastError())});
+            return;
+        }
+        do {
+            if (wcscmp(inside.cFileName, L".") != 0 &&
+                wcscmp(inside.cFileName, L"..") != 0) {
+                Add(inside, path + L"\\" + inside.cFileName,
+                    name + L"\\" + inside.cFileName);
+            }
+        } while (!cancelled && FindNextFileW(find, &inside));
+        FindClose(find);
+    }
+};
+
+// Writes the archive. 7-Zip goes back to fill in sizes it knows later.
+Z7_CLASS_IMP_COM_1(
+  ArchiveWriter
+  , IOutStream
+)
+  Z7_IFACE_COM7_IMP(ISequentialOutStream)
+   public:
+    HANDLE file = INVALID_HANDLE_VALUE;
+    DWORD error = 0;
+    ~ArchiveWriter() { Close(); }
+    bool Close() {
+        bool ok = file == INVALID_HANDLE_VALUE || CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        return ok;
+    }
+};
+
+Z7_COM7F_IMF(ArchiveWriter::Write(const void* data, UInt32 size,
+                                  UInt32* processed)) {
+    DWORD written = 0;
+    BOOL ok = WriteFile(file, data, size, &written, nullptr);
+    if (processed) {
+        *processed = written;
+    }
+    if (!ok || (written == 0 && size > 0)) {
+        error = ok ? ERROR_DISK_FULL : GetLastError();
+        return HRESULT_FROM_WIN32(error);
+    }
+    return S_OK;
+}
+
+Z7_COM7F_IMF(ArchiveWriter::Seek(Int64 offset, UInt32 origin, UInt64* position)) {
+    LARGE_INTEGER to, now = {};
+    to.QuadPart = offset;
+    if (origin > STREAM_SEEK_END) {
+        return STG_E_INVALIDFUNCTION;
+    }
+    if (!SetFilePointerEx(file, to, &now, origin)) {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    if (position) {
+        *position = static_cast<UInt64>(now.QuadPart);
+    }
+    return S_OK;
+}
+
+Z7_COM7F_IMF(ArchiveWriter::SetSize(UInt64 size)) {
+    LARGE_INTEGER zero = {}, now = {}, to;
+    to.QuadPart = static_cast<LONGLONG>(size);
+    bool ok = SetFilePointerEx(file, zero, &now, FILE_CURRENT) &&
+              SetFilePointerEx(file, to, nullptr, FILE_BEGIN) &&
+              SetEndOfFile(file);
+    if (!ok) {
+        error = GetLastError();
+    }
+    return SetFilePointerEx(file, now, nullptr, FILE_BEGIN) && ok
+               ? S_OK
+               : HRESULT_FROM_WIN32(error ? error : GetLastError());
+}
+
+// Tells 7-Zip what to put in. It can ask from several threads.
+Z7_CLASS_IMP_COM_2(
+  CreateCallback
+  , IArchiveUpdateCallback
+  , ICryptoGetTextPassword2
+)
+  Z7_IFACE_COM7_IMP(IProgress)
+   public:
+    const std::vector<NewItem>* items = nullptr;
+    std::wstring password;
+    const Progress* progress = nullptr;
+    std::atomic<uint64_t> total{0};
+    std::atomic<bool> cancelled{false};
+
+    std::mutex mutex;
+    Created* created = nullptr;
+};
+
+Z7_COM7F_IMF(CreateCallback::SetTotal(UInt64 size)) {
+    total = size;
+    return S_OK;
+}
+
+Z7_COM7F_IMF(CreateCallback::SetCompleted(const UInt64* done)) {
+    if (*progress && !(*progress)(done ? *done : 0, total)) {
+        cancelled = true;
+        return E_ABORT;
+    }
+    return S_OK;
+}
+
+Z7_COM7F_IMF(CreateCallback::GetUpdateItemInfo(UInt32, Int32* newData,
+                                               Int32* newProps,
+                                               UInt32* indexInArchive)) {
+    if (newData) {
+        *newData = 1;
+    }
+    if (newProps) {
+        *newProps = 1;
+    }
+    if (indexInArchive) {
+        *indexInArchive = static_cast<UInt32>(-1);
+    }
+    return S_OK;
+}
+
+Z7_COM7F_IMF(CreateCallback::GetProperty(UInt32 index, PROPID id,
+                                         PROPVARIANT* value)) {
+    value->vt = VT_EMPTY;
+    const NewItem& item = (*items)[index];
+    switch (id) {
+        case kpidIsAnti:
+            value->vt = VT_BOOL;
+            value->boolVal = VARIANT_FALSE;
+            break;
+        case kpidIsDir:
+            value->vt = VT_BOOL;
+            value->boolVal = item.folder ? VARIANT_TRUE : VARIANT_FALSE;
+            break;
+        case kpidPath:
+            value->bstrVal = SysAllocString(item.name.c_str());
+            if (!value->bstrVal) {
+                return E_OUTOFMEMORY;
+            }
+            value->vt = VT_BSTR;
+            break;
+        case kpidSize:
+            value->vt = VT_UI8;
+            value->uhVal.QuadPart = item.size;
+            break;
+        case kpidAttrib:
+            value->vt = VT_UI4;
+            value->ulVal = item.attributes;
+            break;
+        case kpidMTime:
+            value->vt = VT_FILETIME;
+            value->filetime = item.modified;
+            break;
+    }
+    return S_OK;
+}
+
+Z7_COM7F_IMF(CreateCallback::GetStream(UInt32 index,
+                                       ISequentialInStream** stream)) {
+    *stream = nullptr;
+    const NewItem& item = (*items)[index];
+    if (item.folder) {
+        return S_OK;
+    }
+    auto* reader = new FileReader;
+    CMyComPtr<ISequentialInStream> keep = reader;
+    DWORD error = reader->Add(item.from, false);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (error) {
+        created->files--;
+        created->problems.push_back({item.from, StatusOf(error)});
+        return S_FALSE;  // Goes on without it
+    }
+    *stream = keep.Detach();
+    return S_OK;
+}
+
+Z7_COM7F_IMF(CreateCallback::SetOperationResult(Int32)) {
+    return S_OK;
+}
+
+Z7_COM7F_IMF(CreateCallback::CryptoGetTextPassword2(Int32* defined,
+                                                    BSTR* text)) {
+    *defined = !password.empty();
+    *text = SysAllocString(password.c_str());
+    return *text ? S_OK : E_OUTOFMEMORY;
+}
+
+HRESULT SetOptions(IOutArchive* archive, Kind kind, bool password) {
+    CMyComPtr<ISetProperties> set;
+    archive->QueryInterface(IID_ISetProperties, reinterpret_cast<void**>(&set));
+    if (!set) {
+        return E_NOTIMPL;
+    }
+    std::vector<const wchar_t*> names = {L"x"};
+    Value values[3];
+    values[0].vt = VT_UI4;
+    values[0].ulVal = 5;
+    if (kind == Kind::Zip) {
+        names.push_back(L"cu");  // Names as UTF-8, whatever is in them
+        values[1].vt = VT_BOOL;
+        values[1].boolVal = VARIANT_TRUE;
+        if (password) {
+            names.push_back(L"em");
+            values[2].bstrVal = SysAllocString(L"AES256");
+            values[2].vt = VT_BSTR;
+        }
+    } else if (password) {
+        names.push_back(L"he");
+        values[1].vt = VT_BOOL;
+        values[1].boolVal = VARIANT_TRUE;
+    }
+    PROPVARIANT plain[3];
+    memcpy(plain, values, sizeof(plain));
+    return set->SetProperties(names.data(), plain,
+                              static_cast<UInt32>(names.size()));
+}
+
+}  // namespace
+
+Created Create(const std::vector<std::wstring>& paths, const std::wstring& to,
+               Kind kind, const std::wstring& password,
+               const Progress& progress) try {
+    Created created;
+    auto fail = [&created](Status why) {
+        created.status = why;
+        return created;
+    };
+    Listing listing;
+    listing.created = &created;
+    listing.progress = &progress;
+    std::vector<std::wstring> names;
+    for (const std::wstring& path : paths) {
+        names.push_back(NameOf(path));
+    }
+    names = DifferentNames(names);
+    for (size_t i = 0; i < paths.size() && !listing.cancelled; i++) {
+        WIN32_FIND_DATAW found = {};
+        HANDLE find = names[i].empty()
+                          ? INVALID_HANDLE_VALUE
+                          : FindFirstFileW(Long(paths[i]).c_str(), &found);
+        if (find == INVALID_HANDLE_VALUE) {
+            created.problems.push_back({paths[i], StatusOf(GetLastError())});
+            continue;
+        }
+        FindClose(find);
+        listing.Add(found, paths[i], names[i]);
+    }
+    if (listing.cancelled) {
+        return fail(Status::Cancelled);
+    }
+    if (listing.items.empty()) {
+        return fail(created.problems.empty() ? Status::NotFound
+                                             : created.problems[0].why);
+    }
+
+    CMyComPtr<IOutArchive> archive;
+    for (const Handler& handler : Handlers()) {
+        if (Lower(handler.name) == (kind == Kind::Zip ? L"zip" : L"7z") &&
+            CreateArchiver(&handler.id, &IID_IOutArchive,
+                           reinterpret_cast<void**>(&archive)) == S_OK) {
+            break;
+        }
+    }
+    if (!archive || FAILED(SetOptions(archive, kind, !password.empty()))) {
+        return fail(Status::Failed);
+    }
+
+    auto* writer = new ArchiveWriter;
+    CMyComPtr<IOutStream> keepWriter = writer;
+    writer->file = CreateFileW(Long(to).c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                               nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+                               nullptr);
+    if (writer->file == INVALID_HANDLE_VALUE) {
+        return fail(GetLastError() == ERROR_DISK_FULL ? Status::DiskFull
+                                                      : Status::CantWrite);
+    }
+    auto* callback = new CreateCallback;
+    CMyComPtr<IArchiveUpdateCallback> keepCallback = callback;
+    callback->items = &listing.items;
+    callback->password = password;
+    callback->progress = &progress;
+    callback->created = &created;
+    HRESULT hr = archive->UpdateItems(
+        writer, static_cast<UInt32>(listing.items.size()), callback);
+    if (!writer->Close() && hr == S_OK) {
+        hr = E_FAIL;
+        writer->error = GetLastError();
+    }
+    bool full = writer->error == ERROR_DISK_FULL ||
+                writer->error == ERROR_HANDLE_DISK_FULL;
+    Status status = callback->cancelled             ? Status::Cancelled
+                    : full                          ? Status::DiskFull
+                    : writer->error                 ? Status::CantWrite
+                    : hr != S_OK                    ? Status::Failed
+                    : created.files + created.folders == 0 &&
+                            !created.problems.empty()
+                        ? created.problems[0].why
+                        : Status::Ok;
+    if (status != Status::Ok) {
+        DeleteFileW(Long(to).c_str());
+    }
+    created.status = status;
+    return created;
+} catch (const std::bad_alloc&) {
+    DeleteFileW(Long(to).c_str());
+    Created created;
+    created.status = Status::Failed;
+    return created;
+}
+
 }  // namespace archive

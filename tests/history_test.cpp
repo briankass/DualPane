@@ -47,6 +47,7 @@ int main() {
     Check(items.size() == 1, "skipped files don't count");
 
     Check(MadeCopies(Kind::Extracted) && MadeCopies(Kind::Copied) &&
+              MadeCopies(Kind::Compressed) &&
               !MadeCopies(Kind::Moved),
           "undoing an extraction removes what it made");
 

@@ -160,7 +160,8 @@ once.
   the basket only remembers them. The button shows how many it holds.
 * **Drop off:** open the folder they should go to and click **Basket**. **Copy
   here** and **Move here** send everything to the active pane's folder, which is
-  named above the buttons.
+  named above the buttons. **Compress** puts everything in one
+  [ZIP or 7z](#making-archives).
 * **Take something out:** click its **✕** (or pick it with the arrow keys and
   press Delete). **Empty** takes everything out. Neither deletes any files.
   Ctrl+B on files that are already in the basket takes them out too.
@@ -177,7 +178,7 @@ number, like `Report (2).pdf`.
 
 **⋯ > History**, or Ctrl+H, lists what you did in DualPane, the newest first, and
 undoes any of it, not only the last thing: files you moved, copied, renamed,
-deleted or extracted, syncs, and photos and phone files that were sorted.
+deleted or extracted, archives you made, syncs, and photos and phone files that were sorted.
 
 * **Undo** on a line undoes all of it. Click the line to see its files, clear the
   check marks of those that should stay as they are, and click **Undo these**.
@@ -286,7 +287,7 @@ DualPane draws one that looks and works the same way:
   videos](#joining-videos), [Resize picture](#resizing-pictures), [Convert
   to](#converting-files) and Set as desktop background.
 * **The file itself:** Copy as path (Ctrl+Shift+C), **NanaZip** (when it's
-  installed), Add to Favorites (folders) and **File tools** or **Folder
+  installed), [Compress to ZIP or 7z](#making-archives), Add to Favorites (folders) and **File tools** or **Folder
   tools**: [Checksum and compare](#checksums-and-comparing-files), [What's
   using this file?](#whats-using-this-file), [Find
   copies](#finding-duplicate-files), [Folder size](#folder-sizes), [Find
@@ -486,15 +487,38 @@ so does Esc.
 * If an archive has a password, DualPane asks for it and remembers it only until
   you leave the archive.
 
-DualPane can't change archives or make new ones; NanaZip and the other programs
-you have are still in the right-click menu and under **Open with**.
+DualPane can't change an archive that's already there. To do that, extract it and
+make a new one, or use NanaZip; it and the other programs you have are still in
+the right-click menu and under **Open with**.
+
+### Making archives
+
+Right-click files or folders and choose **Compress to ZIP or 7z**. For files from
+several folders, collect them in the [basket](#basket) and click **Compress**
+there.
+
+* **Format:** a ZIP opens everywhere. A 7z is often smaller, but takes longer to
+  make and needs an app such as DualPane, NanaZip or 7-Zip. DualPane remembers
+  which one you used last.
+* **Save in:** this pane's folder or the other pane's.
+* **Password** (optional): the files are encrypted with AES-256. A 7z hides the
+  names of the files too; in a ZIP they can still be seen. File Explorer can't
+  open a ZIP like that, but DualPane, NanaZip and 7-Zip can. If you forget the
+  password, nobody can get the files out.
+* If the name is taken, the new archive gets a number, like `Trip (2).zip`. The
+  same goes for files with the same name from different folders. Nothing is
+  overwritten.
+* Files that can't be read, such as one another program is using, are left out,
+  and DualPane says which. So are links to other places.
+* Your files stay where they are. The new archive is in the
+  [history](#history), so you can undo it.
 
 A file name in an archive can't make DualPane write outside of the folder you
 extract to. Links in an archive can lead somewhere else, so those are left out,
 and DualPane says so. Files from a downloaded archive are marked as downloaded
 too, so Windows still warns you about programs.
 
-Opening archives uses parts of [7-Zip](https://www.7-zip.org) by Igor Pavlov,
+Opening and making archives uses parts of [7-Zip](https://www.7-zip.org) by Igor Pavlov,
 which are licensed under the GNU LGPL and the unRAR license restriction (see
 `7-Zip-LICENSE.txt` in the ZIP file).
 

@@ -245,6 +245,124 @@ int wmain(int argc, wchar_t** argv) {
         Check(fs::remove(made / "plain.zip"),
               L"the archive can be deleted while it's open");
     }
+    // Making archives. What's in them is checked with the reader above, and
+    // by make_archives.py's 7-Zip and Python in the workflow.
+    fs::path source = out / "source";
+    fs::create_directories(source / "Trip" / "empty");
+    fs::create_directories(source / "other");
+    auto write = [](const fs::path& path, const std::string& text) {
+        std::ofstream(path, std::ios::binary) << text;
+    };
+    std::string big;
+    for (int i = 0; i < 700000; i++) {
+        big += static_cast<char>((i * 7919u) >> 7);
+    }
+    write(source / "Trip" / "beach.bin", big);
+    write(source / "Trip" / L"Zürich 日本.txt", "gr\xC3\xBC" "ezi");
+    write(source / "Trip" / "nothing.txt", "");
+    write(source / "list.txt", "one");
+    write(source / "other" / "list.txt", "two");
+    std::vector<std::wstring> sources = {(source / "Trip").wstring(),
+                                         (source / "list.txt").wstring(),
+                                         (source / "other" / "list.txt").wstring()};
+    std::map<std::wstring, std::string> packed = {
+        {L"Trip", "folder"},
+        {L"Trip\\empty", "folder"},
+        {L"Trip\\beach.bin", big},
+        {L"Trip\\Zürich 日本.txt", "gr\xC3\xBC" "ezi"},
+        {L"Trip\\nothing.txt", ""},
+        {L"list.txt", "one"},
+        {L"list (2).txt", "two"}};
+    for (Kind kind : {Kind::Zip, Kind::SevenZip}) {
+        for (const wchar_t* password :
+             {L"", kind == Kind::Zip ? L"secret 1" : L"pässword"}) {
+            std::wstring name = std::wstring(*password ? L"new-locked" : L"new") +
+                                (kind == Kind::Zip ? L".zip" : L".7z");
+            fs::path to = made / name;
+            Created created = Create(sources, to.wstring(), kind, password, nullptr);
+            bool ok = created.status == Status::Ok && created.files == 5 &&
+                      created.folders == 2 && created.problems.empty();
+            Opened opened = OpenOne(to, password);
+            fs::path folder;
+            ok = ok && opened.status == Status::Ok &&
+                 All(*opened.reader, password, folder).status == Status::Ok &&
+                 Contents(folder) == packed &&
+                 fs::is_directory(folder / "Trip" / "empty") &&
+                 fs::last_write_time(folder / "list.txt").time_since_epoch().count() /
+                         20000000 ==
+                     fs::last_write_time(source / "list.txt")
+                             .time_since_epoch().count() / 20000000;
+            if (*password) {
+                fs::path none;
+                ok = ok && (kind == Kind::SevenZip
+                                ? OpenOne(to).status == Status::NeedPassword
+                                : All(*opened.reader, L"no", none).status ==
+                                      Status::WrongPassword);
+            }
+            Check(ok, L"making " + name + L": " +
+                          std::to_wstring(static_cast<int>(created.status)) + L" " +
+                          std::to_wstring(created.files) + L" files");
+            uintmax_t size = fs::exists(to) ? fs::file_size(to) : 0;
+            Check(Create(sources, to.wstring(), kind, password, nullptr).status ==
+                          Status::CantWrite &&
+                      fs::file_size(to) == size,
+                  L"never over an archive that's there");
+
+            fs::path stopped = made / "stopped.tmp";
+            Check(Create(sources, stopped.wstring(), kind, password,
+                         [](uint64_t done, uint64_t) { return done == 0; })
+                              .status == Status::Cancelled &&
+                      !fs::exists(stopped),
+                  L"stopping leaves nothing");
+        }
+        // A file that another program doesn't let others read.
+        HANDLE locked = CreateFileW((source / "list.txt").c_str(), GENERIC_READ, 0,
+                                    nullptr, OPEN_EXISTING, 0, nullptr);
+        fs::path to = made / (kind == Kind::Zip ? "part.zip" : "part.7z");
+        Created created = Create(sources, to.wstring(), kind, L"", nullptr);
+        Opened opened = OpenOne(to);
+        fs::path folder;
+        auto expectedNow = packed;
+        expectedNow.erase(L"list.txt");
+        Check(created.status == Status::Ok && created.files == 4 &&
+                  created.problems.size() == 1 &&
+                  created.problems[0].why == Status::InUse &&
+                  opened.status == Status::Ok &&
+                  All(*opened.reader, L"", folder).status == Status::Ok &&
+                  Contents(folder) == expectedNow,
+              L"a file in use is left out and named");
+        fs::path none = made / "none.tmp";
+        created = Create({(source / "list.txt").wstring()}, none.wstring(), kind,
+                         L"", nullptr);
+        Check(created.status == Status::InUse && !fs::exists(none),
+              L"no archive with nothing in it");
+        CloseHandle(locked);
+    }
+    {
+        // A junction to the folder it's in would go on forever.
+        std::wstring command = L"cmd /c mklink /J \"" +
+                               (source / "Trip" / "loop").wstring() + L"\" \"" +
+                               source.wstring() + L"\" >nul";
+        _wsystem(command.c_str());
+        Created created = Create({(source / "Trip").wstring()},
+                                 (made / "loop.zip").wstring(), Kind::Zip, L"",
+                                 nullptr);
+        Check(created.status == Status::Ok && created.links == 1 &&
+                  created.files == 3,
+              L"links are left out");
+        fs::path deep = L"\\\\?\\" + (source / "deep").wstring();
+        for (int i = 0; i < 8; i++) {
+            deep /= std::wstring(45, L'a' + i);
+        }
+        fs::create_directories(deep);
+        write(deep / "end.txt", "end");
+        created = Create({(source / "deep").wstring()},
+                         (made / "deep.7z").wstring(), Kind::SevenZip, L"",
+                         nullptr);
+        Check(created.status == Status::Ok && created.files == 1 &&
+                  created.problems.empty(),
+              L"very long paths");
+    }
     std::printf(failures ? "%d tests FAILED\n" : "all tests passed\n", failures);
     return failures != 0;
 }

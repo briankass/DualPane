@@ -135,8 +135,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: archive-tests
-      - name: Opening and extracting archives
+      - name: Opening, extracting and making archives
         shell: bash
         run: |
           python tests/make_archives.py made
           ./archive_engine_test.exe made tests/archives
+          python tests/check_archives.py made

@@ -110,6 +110,26 @@ int main() {
         Tree tree({File(L""), File(L"..")});
         Check(tree.size() == 1, "nothing usable");
     }
+    Check(NewArchiveName(L" Trip ", L".zip") == L"Trip.zip" &&
+              NewArchiveName(L"Trip.ZIP", L".7z") == L"Trip.7z" &&
+              NewArchiveName(L"v1.2", L".zip") == L"v1.2.zip" &&
+              NewArchiveName(L"Trip.", L".zip") == L"Trip.zip" &&
+              NewArchiveName(L"a/b:c", L".zip") == L"a_b_c.zip" &&
+              NewArchiveName(L"nul", L".zip") == L"_nul.zip",
+          "typed names");
+    Check(NewArchiveName(L"  ", L".zip").empty() &&
+              NewArchiveName(L"...", L".zip").empty() &&
+              NewArchiveName(L" .zip", L".zip") == L".zip.zip",
+          "typed names with nothing in them");
+    Check(FitsZip(L"") && FitsZip(L"aZ 9~") && !FitsZip(L"\u00E4"),
+          "passwords for ZIP");
+    Check(NumberedName(L"Trip.zip", 2) == L"Trip (2).zip" &&
+              NumberedName(L"Trip", 3) == L"Trip (3)",
+          "numbered names");
+    Check(DifferentNames({L"a.txt", L"A.txt", L"a (2).txt", L"b", L"a.txt"}) ==
+              std::vector<std::wstring>{L"a.txt", L"A (3).txt", L"a (2).txt",
+                                        L"b", L"a (4).txt"},
+          "the same name from several folders");
     std::printf(failures ? "%d tests FAILED\n" : "all tests passed\n", failures);
     return failures != 0;
 }

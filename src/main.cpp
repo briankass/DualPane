@@ -123,6 +123,7 @@ constexpr WCHAR kGlyphHistory = 0xE81C;
 constexpr WCHAR kGlyphPair = 0xE71B;
 constexpr WCHAR kGlyphTerminal = 0xE756;
 constexpr WCHAR kGlyphExtract = 0xE896;
+constexpr WCHAR kGlyphCompress = 0xE7B8;
 
 // Menu commands for the Sort and View menus.
 enum : UINT {
@@ -493,6 +494,7 @@ void ArchiveBack(Pane* pane);
 void ArchiveForward(Pane* pane);
 void ArchiveUp(Pane* pane);
 void CloseArchive(Pane* pane);
+bool CompressPaths(Pane* pane, const std::vector<std::wstring>& paths);
 void CopyArchivePaths(Pane* pane);
 void CopyFromArchive(Pane* pane);
 void ExtractToOtherPane(Pane* pane);
@@ -8244,6 +8246,7 @@ enum : UINT {
     IDC_ARCHIVE_TO = 0x70F2,
     IDC_ARCHIVE_HERE = 0x70F3,
     IDC_ARCHIVE_COPY = 0x70F4,
+    IDC_COMPRESS = 0x70F5,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -10097,6 +10100,13 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
                           AllInBasket(allPaths) ? L"Remove from basket"
                                                 : L"Add to basket",
                           kGlyphBasket, L"Ctrl+B");
+        if (std::none_of(allPaths.begin(), allPaths.end(),
+                         [](const std::wstring& path) {
+                             return PathIsRootW(path.c_str()) != FALSE;
+                         })) {
+            AddCompactCommand(menu, IDC_COMPRESS, L"Compress to ZIP or 7z",
+                              kGlyphCompress);
+        }
     }
     if (nanaZip && g.menuNanaZip) {
         AddMirroredEntry(menu, contextMenu.Get(), *nanaZip);
@@ -10194,6 +10204,8 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         } else if (defaultId) {
             InvokeClassicCommand(contextMenu.Get(), owner, defaultId, pt);
         }
+    } else if (command == IDC_COMPRESS) {
+        CompressPaths(pane, allPaths);
     } else if (command == IDC_ARCHIVE_TO) {
         ExtractArchives(filePaths, OtherPaneFolder(pane));
     } else if (command == IDC_ARCHIVE_HERE) {
@@ -11543,6 +11555,7 @@ struct Basket {
     HWND empty = nullptr;
     HWND copy = nullptr;
     HWND move = nullptr;
+    HWND compress = nullptr;
     std::vector<BasketRow> rows;
     int rowsHeight = 0;
     int folders = 0;
@@ -11559,7 +11572,8 @@ struct Basket {
     ULONGLONG closedByButton = 0;
 } g_basket;
 
-enum : int { ID_BASKET_LIST = 1, ID_BASKET_EMPTY, ID_BASKET_COPY, ID_BASKET_MOVE };
+enum : int { ID_BASKET_LIST = 1, ID_BASKET_EMPTY, ID_BASKET_COPY, ID_BASKET_MOVE,
+             ID_BASKET_COMPRESS };
 
 int FindInBasket(const std::wstring& path) {
     for (size_t i = 0; i < g_basket.items.size(); i++) {
@@ -11797,6 +11811,38 @@ void TransferBasket(bool move) {
     FocusView(pane);
 }
 
+bool FileExists(const std::wstring& path);
+
+// Puts everything in one archive. It all stays in the basket too.
+void CompressBasket() {
+    HideBasketPanel();
+    std::vector<std::wstring> paths;
+    for (const BasketItem& item : g_basket.items) {
+        if (FileExists(item.path)) {
+            paths.push_back(item.path);
+        }
+    }
+    int missing = static_cast<int>(g_basket.items.size() - paths.size());
+    bool go = !paths.empty();
+    if (missing > 0) {
+        std::wstring heading =
+            CountText(missing, L"item", L"items") + L" can't be found";
+        PCWSTR body = L"It may have been moved, renamed or deleted, or its "
+                      L"drive isn't connected.";
+        if (go) {
+            go = ShowMessage(heading, body,
+                             {{kGlyphCheck, L"Compress the others"},
+                              {kGlyphClose, L"Cancel"}}) == 0;
+        } else {
+            ShowMessage(heading, body, {{kGlyphClose, L"Close"}});
+        }
+    }
+    if (go) {
+        CompressPaths(ActivePane(), paths);
+    }
+    FocusView(ActivePane());
+}
+
 bool BasketPanelShown() {
     return g_basket.panel && IsWindowVisible(g_basket.panel);
 }
@@ -11994,15 +12040,18 @@ void LayoutBasketPanel() {
         g_basket.destinationRect = {margin + S(4), y, width - margin,
                                     y + S(24)};
         y += S(24) + S(4);
-        int half = (width - 2 * margin - S(8)) / 2;
-        SetWindowPos(g_basket.copy, nullptr, margin, y, half, S(34),
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetWindowPos(g_basket.move, nullptr, width - margin - half, y, half,
-                     S(34), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        int third = (width - 2 * margin - 2 * S(8)) / 3;
+        int x = margin;
+        for (HWND part : {g_basket.copy, g_basket.move, g_basket.compress}) {
+            SetWindowPos(part, nullptr, x, y, third, S(34),
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            x += third + S(8);
+        }
         y += S(34) + S(12);
     } else {
         ShowWindow(g_basket.copy, SW_HIDE);
         ShowWindow(g_basket.move, SW_HIDE);
+        ShowWindow(g_basket.compress, SW_HIDE);
         y += S(8);
     }
     int left = std::clamp<int>(
@@ -12059,15 +12108,19 @@ void ShowBasketPanel() {
         g_basket.move = CreateButton(g_basket.panel, ID_BASKET_MOVE,
                                      kGlyphMove, L"Move here",
                                      L"What's moved leaves the basket");
+        g_basket.compress = CreateButton(g_basket.panel, ID_BASKET_COMPRESS,
+                                         kGlyphCompress, L"Compress",
+                                         L"Puts everything in one ZIP or 7z");
         g_basket.empty = CreateButton(g_basket.panel, ID_BASKET_EMPTY,
                                       kGlyphDelete, L"Empty",
                                       L"Takes everything out of the basket. No "
                                       L"files are deleted");
         SetPropW(g_basket.copy, L"primary", reinterpret_cast<HANDLE>(1));
-        for (HWND button : {g_basket.copy, g_basket.move}) {
+        for (HWND button : {g_basket.copy, g_basket.move, g_basket.compress}) {
             SetPropW(button, L"filled", reinterpret_cast<HANDLE>(1));
         }
-        for (HWND button : {g_basket.copy, g_basket.move, g_basket.empty}) {
+        for (HWND button : {g_basket.copy, g_basket.move, g_basket.compress,
+                            g_basket.empty}) {
             SetWindowLongPtrW(button, GWL_STYLE,
                               GetWindowLongPtrW(button, GWL_STYLE) |
                                   WS_TABSTOP);
@@ -12459,6 +12512,9 @@ LRESULT CALLBACK BasketPanelProc(HWND hWnd,
                     return 0;
                 case ID_BASKET_MOVE:
                     TransferBasket(true);
+                    return 0;
+                case ID_BASKET_COMPRESS:
+                    CompressBasket();
                     return 0;
             }
             break;
@@ -20636,6 +20692,7 @@ bool HandlePhotosCommand(UINT command,
 
 constexpr WCHAR kInboxSortClass[] = L"DualPaneInboxSort";
 constexpr WCHAR kSortFoldersClass[] = L"DualPaneSortFolders";
+constexpr WCHAR kCreateArchiveClass[] = L"DualPaneCreateArchive";
 constexpr WCHAR kUpdatesClass[] = L"DualPaneUpdates";
 constexpr WCHAR kHistoryClass[] = L"DualPaneHistory";
 constexpr WCHAR kHistoryListClass[] = L"DualPaneHistoryList";
@@ -21852,7 +21909,7 @@ bool RunSortDialog(HWND window, HWND owner, HWND focus, const bool& done) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
             GetParent(msg.hwnd) == window &&
             GetClassNameW(msg.hwnd, name, ARRAYSIZE(name)) &&
-            _wcsicmp(name, L"Button") == 0) {
+            _wcsicmp(name, L"Button") == 0 && !GetPropW(msg.hwnd, L"choice")) {
             SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
             continue;
         }
@@ -22995,6 +23052,7 @@ std::wstring HistoryTitle(const history::Entry& entry) {
         case history::Kind::Deleted: return L"Deleted " + what;
         case history::Kind::Synced: return L"Synced " + what;
         case history::Kind::Extracted: return L"Extracted " + what;
+        case history::Kind::Compressed: return L"Made " + what;
         case history::Kind::SortedPhotos: return L"Sorted " + what + L" by date";
         default: return L"Sorted " + what + L" from your phone";
     }
@@ -23907,6 +23965,7 @@ void PaintHistoryList(HDC dc, const RECT& rc) {
                 case history::Kind::Deleted: glyph = kGlyphDelete; break;
                 case history::Kind::Synced: glyph = kGlyphSync; break;
                 case history::Kind::Extracted: glyph = kGlyphExtract; break;
+                case history::Kind::Compressed: glyph = kGlyphCompress; break;
                 case history::Kind::SortedPhotos: glyph = kGlyphCalendar; break;
                 default: break;
             }
@@ -32987,6 +33046,490 @@ std::vector<MenuFolder> ArchiveSubfolders(
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Making archives
+//
+// Puts files and folders in a new ZIP or 7z, next to them or in the other
+// pane's folder. It's written under another name first, so what's there under
+// the real one is always complete.
+
+enum : int {
+    ID_CREATE_NAME = 4801,
+    ID_CREATE_PASSWORD,
+    ID_CREATE_AGAIN,
+    ID_CREATE_KIND,  // + 1 for 7z
+    ID_CREATE_PLACE = ID_CREATE_KIND + 2,  // + 1 for the second one
+    ID_CREATE_OK = ID_CREATE_PLACE + 2,
+    ID_CREATE_CANCEL,
+};
+
+struct CreateDialog {
+    HWND window = nullptr;
+    HWND name = nullptr;
+    HWND password = nullptr;
+    HWND again = nullptr;
+    HWND kinds[2] = {};
+    HWND places[2] = {};
+    HWND ok = nullptr;
+    HWND cancel = nullptr;
+    RECT nameRect = {};
+    RECT passwordRect = {};
+    RECT againRect = {};
+    int rowsTop[4] = {};
+    RECT noteRect = {};
+    std::wstring note;
+    bool warn = false;
+
+    std::vector<std::wstring> folders;
+    int kind = 0;
+    int place = 0;
+    std::wstring chosenName;
+    std::wstring chosenPassword;
+    bool apply = false;
+    bool done = false;
+
+    std::wstring Name() const {
+        return archive::NewArchiveName(GetWindowString(name),
+                                       kind ? L".7z" : L".zip");
+    }
+};
+
+// The name it gets if this one is taken.
+std::wstring FreeArchiveName(const std::wstring& folder,
+                             const std::wstring& name) {
+    std::wstring free = name;
+    for (int i = 2; i < 10000 && FileExists(JoinPath(folder, free)); i++) {
+        free = archive::NumberedName(name, i);
+    }
+    return free;
+}
+
+void UpdateCreateDialog(CreateDialog& dialog) {
+    auto choose = [](HWND button, bool chosen) {
+        if (chosen) {
+            SetPropW(button, L"primary", reinterpret_cast<HANDLE>(1));
+        } else {
+            RemovePropW(button, L"primary");
+        }
+        InvalidateRect(button, nullptr, FALSE);
+    };
+    for (int i = 0; i < 2; i++) {
+        choose(dialog.kinds[i], dialog.kind == i);
+        if (dialog.places[i]) {
+            choose(dialog.places[i], dialog.place == i);
+        }
+    }
+    std::wstring name = dialog.Name();
+    std::wstring password = GetWindowString(dialog.password);
+    bool same = password == GetWindowString(dialog.again);
+    bool fits = dialog.kind || archive::FitsZip(password);
+    const std::wstring& folder = dialog.folders[dialog.place];
+    dialog.warn = false;
+    if (name.empty()) {
+        dialog.note = L"Type a name for it.";
+    } else if (!fits) {
+        dialog.warn = true;
+        dialog.note = L"The password of a ZIP can only have plain letters, "
+                      L"digits and signs. Use 7z for a password with others.";
+    } else if (!same) {
+        dialog.warn = !GetWindowString(dialog.again).empty();
+        dialog.note = dialog.warn ? L"The two passwords aren't the same."
+                                  : L"Type the password again to be sure.";
+    } else {
+        std::wstring free = FreeArchiveName(folder, name);
+        dialog.note = free == name
+                          ? L"Makes \"" + ShortName(name, 60) + L"\"."
+                          : L"There's already a \"" + ShortName(name, 40) +
+                                L"\", so this one becomes \"" +
+                                ShortName(free, 44) + L"\".";
+        if (!password.empty()) {
+            dialog.note +=
+                dialog.kind
+                    ? L" Without the password, nobody can see what's in it. If "
+                      L"you forget it, nobody can get the files out."
+                    : L" The names of the files can still be seen; 7z hides "
+                      L"those too. File Explorer can't open it, but DualPane "
+                      L"and NanaZip can. If you forget the password, nobody "
+                      L"can get the files out.";
+        }
+    }
+    EnableWindow(dialog.ok, !name.empty() && same && fits);
+    InvalidateRect(dialog.window, &dialog.noteRect, FALSE);
+}
+
+LRESULT CALLBACK CreateArchiveProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                   LPARAM lParam) {
+    if (uMsg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* dialog = reinterpret_cast<CreateDialog*>(
+        GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    if (!dialog) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    switch (uMsg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            FillRect(dc, &rc, g.barBrush);
+            SetBkMode(dc, TRANSPARENT);
+            HGDIOBJ old = SelectObject(dc, g.textFont);
+            SetTextColor(dc, g.colors.text);
+            const PCWSTR labels[] = {L"Name", L"Format", L"Save in",
+                                     L"Password"};
+            for (int i = 0; i < 4; i++) {
+                RECT label = {S(24), dialog->rowsTop[i], S(120),
+                              dialog->rowsTop[i] + S(34)};
+                DrawTextW(dc, labels[i], -1, &label,
+                          DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
+            for (const RECT* box : {&dialog->nameRect, &dialog->passwordRect,
+                                    &dialog->againRect}) {
+                PaintTextBox(dc, *box);
+            }
+            SetTextColor(dc, dialog->warn ? g.colors.text : g.colors.subtle);
+            DrawTextW(dc, dialog->note.c_str(), -1, &dialog->noteRect,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, old);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, g.colors.text);
+            SetBkColor(dc, g.colors.editBackground);
+            return reinterpret_cast<LRESULT>(g.editBrush);
+        }
+        case WM_DRAWITEM:
+            DrawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case DM_GETDEFID:  // Enter in a text box
+            return MAKELRESULT(ID_CREATE_OK, DC_HASDEFID);
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (HIWORD(wParam) == EN_CHANGE) {
+                if (dialog->ok) {
+                    UpdateCreateDialog(*dialog);
+                }
+                return 0;
+            }
+            if (HIWORD(wParam) != BN_CLICKED) {
+                break;
+            }
+            if (id == ID_CREATE_KIND || id == ID_CREATE_KIND + 1) {
+                dialog->kind = id - ID_CREATE_KIND;
+            } else if (id == ID_CREATE_PLACE || id == ID_CREATE_PLACE + 1) {
+                dialog->place = id - ID_CREATE_PLACE;
+            } else if (id == ID_CREATE_OK && IsWindowEnabled(dialog->ok)) {
+                dialog->chosenName = dialog->Name();
+                dialog->chosenPassword = GetWindowString(dialog->password);
+                dialog->apply = dialog->done = true;
+            } else if (id == ID_CREATE_CANCEL) {
+                dialog->done = true;
+            }
+            UpdateCreateDialog(*dialog);
+            return 0;
+        }
+        case WM_CLOSE:
+            dialog->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// The name that's proposed: that of the only file or folder, or of the folder
+// they're in.
+std::wstring ProposedArchiveName(const std::vector<std::wstring>& paths) {
+    std::wstring name;
+    if (paths.size() == 1) {
+        name = FileNameOf(paths[0]);
+        size_t dot = name.rfind(L'.');
+        DWORD attributes = GetFileAttributesW(paths[0].c_str());
+        if (dot != std::wstring::npos && dot > 0 &&
+            !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            name.resize(dot);
+        }
+        return name;
+    }
+    std::wstring folder = ParentPath(paths[0]);
+    bool same = std::all_of(paths.begin(), paths.end(),
+                            [&](const std::wstring& path) {
+                                return _wcsicmp(ParentPath(path).c_str(),
+                                                folder.c_str()) == 0;
+                            });
+    name = same ? FileNameOf(folder) : L"";
+    return name.empty() ? L"Files" : name;
+}
+
+struct NewArchive {
+    std::wstring folder;
+    std::wstring name;
+    std::wstring password;
+    archive::Kind kind = archive::Kind::Zip;
+};
+
+bool AskNewArchive(const std::vector<std::wstring>& paths,
+                   const std::vector<std::wstring>& folders,
+                   NewArchive& wanted) {
+    CreateDialog dialog;
+    dialog.folders = folders;
+    dialog.kind = ReadIniInt(L"ArchiveFormat", 0) == 1;
+    int margin = S(24);
+    int width = S(560);
+    int left = S(120);
+    int y = margin;
+    for (int i = 0; i < 4; i++) {
+        dialog.rowsTop[i] = y;
+        y += S(46);
+    }
+    dialog.nameRect = {left, dialog.rowsTop[0], width - margin,
+                       dialog.rowsTop[0] + S(34)};
+    int half = (width - margin - left - S(8)) / 2;
+    dialog.passwordRect = {left, dialog.rowsTop[3], left + half,
+                           dialog.rowsTop[3] + S(34)};
+    dialog.againRect = {width - margin - half, dialog.rowsTop[3],
+                        width - margin, dialog.rowsTop[3] + S(34)};
+    dialog.noteRect = {left, y, width - margin,
+                       y + 4 * (g.textHeight + S(2))};
+    y = dialog.noteRect.bottom + S(12);
+    int buttonsTop = y;
+    y += S(34) + margin;
+    std::wstring title =
+        L"Compress " +
+        (paths.size() == 1
+             ? L"\"" + ShortName(FileNameOf(paths[0]), 50) + L"\""
+             : CountText(static_cast<int>(paths.size()), L"item", L"items"));
+    dialog.window = CreateSortWindow(kCreateArchiveClass, title.c_str(), g.main,
+                                     width, y, &dialog);
+    if (!dialog.window) {
+        return false;
+    }
+    auto button = [&](int id, WCHAR glyph, const std::wstring& text,
+                      PCWSTR tip, int x, int top) {
+        HWND window =
+            CreateButton(dialog.window, id, glyph, text.c_str(), tip);
+        SetWindowPos(window, HWND_BOTTOM, x, top,
+                     std::max(LabelButtonWidth(window), S(90)), S(34),
+                     SWP_NOACTIVATE);
+        SetPropW(window, L"filled", reinterpret_cast<HANDLE>(1));
+        MakeTabStop(window);
+        return window;
+    };
+    auto after = [](HWND window) {
+        RECT rc;
+        GetWindowRect(window, &rc);
+        return static_cast<int>(rc.right - rc.left) + S(8);
+    };
+    dialog.name = CreateTextBox(dialog.window, ID_CREATE_NAME, nullptr);
+    PlaceTextBox(dialog.name, dialog.nameRect);
+    SendMessageW(dialog.name, EM_SETLIMITTEXT, 200, 0);
+    dialog.kinds[0] = button(ID_CREATE_KIND, kGlyphCompress, L"ZIP",
+                             L"Opens everywhere, also on phones and Macs", left,
+                             dialog.rowsTop[1]);
+    dialog.kinds[1] = button(ID_CREATE_KIND + 1, kGlyphCompress, L"7z",
+                             L"Smaller, but takes longer and needs an app such "
+                             L"as DualPane, NanaZip or 7-Zip",
+                             left + after(dialog.kinds[0]), dialog.rowsTop[1]);
+    int x = left;
+    for (size_t i = 0; i < folders.size(); i++) {
+        std::wstring place = FileNameOf(folders[i]);
+        dialog.places[i] = button(
+            ID_CREATE_PLACE + static_cast<int>(i), kGlyphFolder,
+            ShortName(place.empty() ? folders[i] : place, 20),
+            folders[i].c_str(), x, dialog.rowsTop[2]);
+        x += after(dialog.places[i]);
+    }
+    dialog.password = CreateTextBox(dialog.window, ID_CREATE_PASSWORD,
+                                    L"Optional", ES_PASSWORD);
+    PlaceTextBox(dialog.password, dialog.passwordRect);
+    dialog.again = CreateTextBox(dialog.window, ID_CREATE_AGAIN, L"Again",
+                                 ES_PASSWORD);
+    PlaceTextBox(dialog.again, dialog.againRect);
+    for (HWND box : {dialog.password, dialog.again}) {
+        SendMessageW(box, EM_SETLIMITTEXT, 99, 0);
+    }
+    dialog.cancel = button(ID_CREATE_CANCEL, kGlyphClose, L"Cancel", nullptr, 0,
+                           buttonsTop);
+    HWND ok = button(ID_CREATE_OK, kGlyphCheck, L"Compress", nullptr, 0,
+                     buttonsTop);
+    SetPropW(ok, L"primary", reinterpret_cast<HANDLE>(1));
+    int right = width - margin;
+    for (HWND window : {dialog.cancel, ok}) {
+        right -= after(window) - S(8);
+        SetWindowPos(window, nullptr, right, buttonsTop, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        right -= S(8);
+    }
+    // Space picks one of these. Enter starts, as it does in the text boxes.
+    for (HWND window : {dialog.kinds[0], dialog.kinds[1], dialog.places[0],
+                        dialog.places[1]}) {
+        if (window) {
+            SetPropW(window, L"choice", reinterpret_cast<HANDLE>(1));
+        }
+    }
+    // Tab goes from the top to the bottom.
+    for (HWND window :
+         {dialog.name, dialog.kinds[0], dialog.kinds[1], dialog.places[0],
+          dialog.places[1], dialog.password, dialog.again, ok, dialog.cancel}) {
+        if (window) {
+            SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    SetWindowTextW(dialog.name, ProposedArchiveName(paths).c_str());
+    SendMessageW(dialog.name, EM_SETSEL, 0, -1);
+    dialog.ok = ok;
+    UpdateCreateDialog(dialog);
+
+    if (!RunSortDialog(dialog.window, g.main, dialog.name, dialog.done) ||
+        !dialog.apply) {
+        return false;
+    }
+    wanted.name = dialog.chosenName;
+    wanted.password = dialog.chosenPassword;
+    wanted.folder = dialog.folders[dialog.place];
+    wanted.kind = dialog.kind ? archive::Kind::SevenZip : archive::Kind::Zip;
+    WriteIniInt(L"ArchiveFormat", dialog.kind);
+    return true;
+}
+
+void TellCreateProblems(const archive::Created& created) {
+    if (created.problems.empty() && created.links == 0) {
+        return;
+    }
+    std::wstring body;
+    for (size_t i = 0; i < created.problems.size() && i < 6; i++) {
+        body += L"\"" + ShortName(FileNameOf(created.problems[i].path), 40) +
+                L"\": " + ArchiveProblemText(created.problems[i].why) + L"\n";
+    }
+    if (created.problems.size() > 6) {
+        body += L"And " + std::to_wstring(created.problems.size() - 6) +
+                L" more.\n";
+    }
+    if (created.links) {
+        body += (body.empty() ? L"" : L"\n") +
+                CountText(created.links, L"link", L"links") +
+                L" to other places " + (created.links == 1 ? L"was" : L"were") +
+                L" left out.\n";
+    }
+    body.pop_back();
+    ShowMessage(created.problems.empty()
+                    ? L"Links were left out"
+                    : CountText(static_cast<int>(created.problems.size()),
+                                L"item isn't", L"items aren't") +
+                          L" in the archive",
+                body, {{kGlyphClose, L"Close"}});
+}
+
+// Asks how, and makes it. Returns whether there's a new archive.
+bool CompressPaths(Pane* pane, const std::vector<std::wstring>& paths) {
+    if (paths.empty()) {
+        MessageBeep(MB_ICONINFORMATION);
+        return false;
+    }
+    std::vector<std::wstring> folders;
+    std::wstring here = pane->inSearchResults
+                            ? L""
+                            : SaveFolderPath(GetPaneFolder(pane).Get());
+    for (const std::wstring& folder : {here, OtherPaneFolder(pane, false)}) {
+        if (!folder.empty() &&
+            (folders.empty() ||
+             _wcsicmp(folders[0].c_str(), folder.c_str()) != 0)) {
+            folders.push_back(folder);
+        }
+    }
+    if (folders.empty()) {
+        ShowMessage(L"Neither pane shows a folder",
+                    L"Open the folder you want the archive in first.",
+                    {{kGlyphClose, L"Close"}});
+        return false;
+    }
+    NewArchive wanted;
+    if (!AskNewArchive(paths, folders, wanted)) {
+        return false;
+    }
+
+    WCHAR unique[32];
+    swprintf(unique, ARRAYSIZE(unique), L"~DualPane-%08lX.tmp",
+             static_cast<unsigned long>(GetTickCount64() ^
+                                        (GetCurrentProcessId() << 16)));
+    std::wstring temp = JoinPath(wanted.folder, unique);
+    struct Work {
+        archive::Created result;
+        // Who gets here second when it's cancelled removes the file.
+        std::atomic<int> left{0};
+    };
+    auto work = std::make_shared<Work>();
+    bool finished = RunFileTask(
+        L"Making \"" + ShortName(wanted.name, 50) + L"\"", 0,
+        [work, paths, temp, wanted](FileTask& task) {
+            work->result = archive::Create(paths, temp, wanted.kind,
+                                           wanted.password,
+                                           ArchiveProgress(task));
+            if (work->left.exchange(1) == 2) {
+                DeleteFileW(temp.c_str());
+            }
+        },
+        L"Compressing " +
+            CountText(static_cast<int>(paths.size()), L"item", L"items") +
+            L"...");
+    if (!finished) {
+        if (work->left.exchange(2) == 1) {
+            DeleteFileW(temp.c_str());
+        }
+        return false;
+    }
+    archive::Created& created = work->result;
+    if (created.status != archive::Status::Ok) {
+        if (created.status != archive::Status::Cancelled) {
+            std::wstring why = ArchiveProblemText(created.status);
+            if (created.status == archive::Status::Failed) {
+                why = L"One of the files couldn't be read, or something else "
+                      L"went wrong.";
+            }
+            ShowMessage(L"Can't make \"" + ShortName(wanted.name, 50) + L"\"",
+                        why, {{kGlyphClose, L"Close"}});
+        }
+        return false;
+    }
+
+    // Another file may have got the name meanwhile.
+    std::wstring name;
+    bool moved = false;
+    for (int i = 0; i < 20 && !moved; i++) {
+        name = FreeArchiveName(wanted.folder, wanted.name);
+        moved = MoveFileW(temp.c_str(), JoinPath(wanted.folder, name).c_str());
+        if (!moved && GetLastError() != ERROR_ALREADY_EXISTS) {
+            Sleep(100);  // Such as a virus scanner that's looking at it
+        }
+    }
+    if (!moved) {
+        DeleteFileW(temp.c_str());
+        ShowMessage(L"Can't make \"" + ShortName(wanted.name, 50) + L"\"",
+                    ArchiveProblemText(archive::Status::CantWrite),
+                    {{kGlyphClose, L"Close"}});
+        return false;
+    }
+    history::Item item;
+    item.from = JoinPath(ParentPath(paths[0]), name);
+    item.to = JoinPath(wanted.folder, name);
+    AddHistoryItems(history::Kind::Compressed, {item});
+    // Otherwise the temporary name can stay in the list for a while.
+    SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, temp.c_str(),
+                   nullptr);
+    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                   item.to.c_str(), nullptr);
+    SelectInPanes(wanted.folder, {name});
+    TellCreateProblems(created);
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Pane window
 
 void PaintPane(Pane* pane, const PAINTSTRUCT& ps) {
@@ -39105,6 +39648,7 @@ bool RegisterClasses() {
     for (auto [name, proc, style] :
          {std::tuple{+kInboxSortClass, &InboxSortProc, UINT{0}},
           {+kSortFoldersClass, &SortFoldersProc, UINT{0}},
+          {+kCreateArchiveClass, &CreateArchiveProc, UINT{0}},
           {+kUpdatesClass, &UpdatesProc, UINT{0}},
           {+kHistoryClass, &HistoryProc, UINT{0}},
           {+kHistoryListClass, &HistoryListProc, UINT{0}},

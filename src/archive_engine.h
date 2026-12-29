@@ -1,4 +1,4 @@
-// Reads archives with 7-Zip's code. The rest of DualPane only sees this, so
+// Reads and makes archives with 7-Zip's code. The rest of DualPane only sees this, so
 // that 7-Zip's own headers stay in archive_engine.cpp.
 #pragma once
 
@@ -74,5 +74,25 @@ Status Open(const std::wstring& path,
             const std::wstring& scratch,
             const Progress& progress,
             std::unique_ptr<Reader>& reader);
+
+enum class Kind { Zip, SevenZip };
+
+struct Created {
+    // Ok also if some files couldn't be read; those are listed.
+    Status status = Status::Ok;
+    size_t files = 0;
+    size_t folders = 0;
+    int links = 0;  // Left out
+    std::vector<Problem> problems;
+};
+
+// Puts files and folders into a new archive, at a path where nothing is yet.
+// Unless the result is Ok, nothing is left there. A password also hides the
+// names in a 7z; ZIP can't do that.
+Created Create(const std::vector<std::wstring>& paths,
+               const std::wstring& to,
+               Kind kind,
+               const std::wstring& password,
+               const Progress& progress);
 
 }  // namespace archive

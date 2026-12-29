@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -115,6 +116,71 @@ inline bool IsFirstPiece(const std::wstring& name) {
     std::wstring lower = Lower(name);
     return EndsWith(lower, L".7z.001") || EndsWith(lower, L".zip.001") ||
            EndsWith(lower, L".rar.001") || EndsWith(lower, L".tar.001");
+}
+
+// "Trip" or "Trip.zip" -> "Trip.7z", for a typed name. Empty if there's no
+// name in it.
+inline std::wstring NewArchiveName(std::wstring typed, const std::wstring& end) {
+    auto trim = [&typed] {
+        while (!typed.empty() && (typed.back() == L' ' || typed.back() == L'.')) {
+            typed.pop_back();
+        }
+        typed.erase(0, typed.find_first_not_of(L' ') == std::wstring::npos
+                           ? typed.size()
+                           : typed.find_first_not_of(L' '));
+    };
+    trim();
+    for (const wchar_t* other : {L".zip", L".7z"}) {
+        if (EndsWith(Lower(typed), other)) {
+            typed.resize(typed.size() - std::wstring(other).size());
+            trim();
+            break;
+        }
+    }
+    return typed.empty() ? L"" : SafeName(typed) + end;
+}
+
+// Others mean something else in each program.
+inline bool FitsZip(const std::wstring& password) {
+    for (wchar_t c : password) {
+        if (c < 0x20 || c > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// "Trip.zip", 2 -> "Trip (2).zip"
+inline std::wstring NumberedName(const std::wstring& name, int number) {
+    size_t dot = name.rfind(L'.');
+    if (dot == std::wstring::npos || dot == 0) {
+        dot = name.size();
+    }
+    return name.substr(0, dot) + L" (" + std::to_wstring(number) + L")" +
+           name.substr(dot);
+}
+
+// Files from several folders can have the same name; in the archive they're
+// next to each other.
+inline std::vector<std::wstring> DifferentNames(
+    const std::vector<std::wstring>& names) {
+    std::set<std::wstring> taken;
+    for (const std::wstring& name : names) {
+        taken.insert(Lower(name));
+    }
+    std::set<std::wstring> used;
+    std::vector<std::wstring> different;
+    for (const std::wstring& name : names) {
+        std::wstring now = name;
+        for (int i = 2; used.count(Lower(now)) ||
+                        (now != name && taken.count(Lower(now)));
+             i++) {
+            now = NumberedName(name, i);
+        }
+        used.insert(Lower(now));
+        different.push_back(now);
+    }
+    return different;
 }
 
 inline bool IsArchiveName(const std::wstring& name) {
