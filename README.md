@@ -437,8 +437,50 @@ right-click menu. It fills the screen DualPane is on.
 * **Ctrl+Z** undoes the last rotation, deletion or copy.
 * **Space** or **Esc** closes the viewer and selects the photo you stopped on.
 
-The buttons fade away when the mouse is still. Videos are skipped. HEIC, AVIF
+The buttons fade away when the mouse is still. Videos are skipped; they have their
+own [player](#playing-videos-and-music). HEIC, AVIF
 and raw photos need Windows' own extensions for them, from the Microsoft Store.
+
+## Playing videos and music
+
+Select a video or a song and press **Space** or **Enter**, double-click it, or
+choose **Play** in the right-click menu.
+
+A **video** plays in a window of its own:
+
+| Key | What it does |
+| --- | --- |
+| Space, or a click on the picture | Play or pause |
+| ← and → | 10 seconds back, 30 seconds forward (5 with Shift) |
+| ↑ and ↓, or the mouse wheel | Volume |
+| Shift+wheel | Moves through the video |
+| F, Enter or a double-click | Full screen |
+| N and P | Next and previous video in the folder |
+| [ and ] | Slower and faster |
+| C | Subtitles |
+| R, M, T | Repeat, mute, trim |
+| Esc | Leaves full screen, or closes |
+
+**Music** plays in a bar below the panes and goes on to the next song in the
+folder. Space on the song that's playing pauses it.
+
+* **Only some files:** select several, and they play one after another.
+* **Media keys** on the keyboard work while something is open in the player.
+* **Subtitles:** a `.srt` or `.vtt` file that starts with the video's name shows by
+  itself. The **CC** button also lists the ones inside the video, and opens other
+  files. Subtitles made of pictures, as on DVDs and Blu-rays, can't be shown.
+* **Formats Windows can't play** need FFmpeg (see [Updates](#updates)). DualPane
+  makes a temporary copy that Windows can play, and deletes it afterwards.
+* **Deleting or moving** a file that's playing stops it first.
+
+To open videos and music in DualPane from other apps too, choose **⋯ > DualPane as
+Windows' player**. It adds DualPane to Windows' list of players and opens Windows'
+settings, where you make the choice. The same place removes it from the list. This
+is the only thing DualPane writes to the registry, and only if you ask. Files
+opened this way play without the panes; so does `DualPane.exe --play "video.mp4"`.
+
+To keep your usual player for double-clicking and Enter, clear **⋯ > Play videos
+and music in DualPane**.
 
 ## Copying text from pictures
 

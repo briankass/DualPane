@@ -20,6 +20,7 @@ on:
       - "src/inbox_sort.h"
       - "src/photo_dates.h"
       - "src/similar_photos.h"
+      - "src/subtitles.h"
       - "src/text_fixes.h"
       - "src/update_check.h"
       - "src/video_join.h"
@@ -48,7 +49,7 @@ jobs:
       - name: Build the photo and video tests
         shell: bash
         run: |
-          for name in photo_dates similar_photos video_trim video_join text_fixes inbox_sort history update_check archive_paths; do
+          for name in photo_dates similar_photos video_trim video_join text_fixes inbox_sort history update_check archive_paths subtitles; do
             g++ -std=c++20 -O1 -Wall tests/${name}_test.cpp -o ${name}_test.exe -static
           done
       - name: Dates of photos
@@ -63,6 +64,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: ./archive_paths_test.exe
+      - name: Subtitles
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ./subtitles_test.exe
       - name: What can be undone
         if: ${{ !cancelled() }}
         shell: bash

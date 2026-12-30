@@ -123,9 +123,10 @@ class Player {
 
     // What happens comes to `window` as `message`, with an Event in wParam.
     // `hardware` uses the graphics card, which large videos need to play
-    // smoothly. False if this PC has no media engine.
+    // smoothly. With a `device`, it's used instead, for CopyTo. False if this
+    // PC has no media engine.
     bool Open(const std::wstring& path, HWND window, UINT message,
-              bool hardware) {
+              bool hardware, ID3D11Device* device = nullptr) {
         Close();
         // Loaded only now: Windows' N editions don't have it.
         static HMODULE platform = LoadLibraryExW(
@@ -144,7 +145,9 @@ class Player {
         }
         started_ = true;
         IMFDXGIDeviceManager* manager =
-            hardware ? CreateDevice(platform) : nullptr;
+            device     ? CreateManager(platform, device)
+            : hardware ? CreateDevice(platform)
+                       : nullptr;
         MediaEngineFactory* factory = nullptr;
         IMFAttributes* attributes = nullptr;
         HRESULT hr = CoCreateInstance(kFactoryClass, nullptr,
@@ -194,6 +197,15 @@ class Player {
             size_ = size;
         }
         return device_ ? CopyFromCard(bits) : CopyFromMemory(bits);
+    }
+
+    // Copies the current picture to a texture of the device it was opened
+    // with, stretched to this size.
+    bool CopyTo(IUnknown* texture, SIZE size) {
+        RECT all = {0, 0, size.cx, size.cy};
+        const BYTE black[4] = {0, 0, 0, 255};
+        return engine_ && SUCCEEDED(engine_->TransferVideoFrame(
+                              texture, nullptr, &all, black));
     }
 
     // Lets go of the file.
@@ -254,6 +266,27 @@ class Player {
     }
     double Time() const { return engine_ ? engine_->GetCurrentTime() : 0; }
     bool IsSeeking() const { return engine_ && engine_->IsSeeking(); }
+    // In seconds; 0 if it isn't known
+    double Length() const {
+        double length = engine_ ? engine_->GetDuration() : 0;
+        return length > 0 && length < 1e8 ? length : 0;
+    }
+    bool HasPicture() const { return engine_ && engine_->HasVideo(); }
+    bool HasSound() const { return engine_ && engine_->HasAudio(); }
+    // As it's meant to be shown, turned if the file says so
+    SIZE Shape() const {
+        DWORD width = 0, height = 0, across = 0, down = 0;
+        if (!engine_ || FAILED(engine_->GetNativeVideoSize(&width, &height)) ||
+            !width || !height) {
+            return {};
+        }
+        if (SUCCEEDED(engine_->GetVideoAspectRatio(&across, &down)) && across &&
+            down) {
+            width = static_cast<DWORD>(
+                static_cast<double>(height) * across / down + 0.5);
+        }
+        return {static_cast<LONG>(width), static_cast<LONG>(height)};
+    }
 
    private:
     template <typename T>
@@ -278,10 +311,7 @@ class Player {
             direct3d ? Find<PFN_D3D11_CREATE_DEVICE>(direct3d,
                                                      "D3D11CreateDevice")
                      : nullptr;
-        auto createManager =
-            Find<HRESULT(WINAPI*)(UINT*, IMFDXGIDeviceManager**)>(
-                platform, "MFCreateDXGIDeviceManager");
-        if (!createDevice || !createManager) {
+        if (!createDevice) {
             return nullptr;
         }
         HRESULT hr = createDevice(
@@ -297,18 +327,25 @@ class Player {
             threads->SetMultithreadProtected(TRUE);
             threads->Release();
         }
-        IMFDXGIDeviceManager* manager = nullptr;
-        UINT token = 0;
-        if (SUCCEEDED(hr)) {
-            hr = createManager(&token, &manager);
-        }
-        if (SUCCEEDED(hr)) {
-            hr = manager->ResetDevice(device_, token);
-        }
-        if (FAILED(hr)) {
-            Drop(manager);
+        IMFDXGIDeviceManager* manager =
+            SUCCEEDED(hr) ? CreateManager(platform, device_) : nullptr;
+        if (!manager) {
             Drop(context_);
             Drop(device_);
+        }
+        return manager;
+    }
+
+    static IMFDXGIDeviceManager* CreateManager(HMODULE platform,
+                                               ID3D11Device* device) {
+        auto createManager =
+            Find<HRESULT(WINAPI*)(UINT*, IMFDXGIDeviceManager**)>(
+                platform, "MFCreateDXGIDeviceManager");
+        IMFDXGIDeviceManager* manager = nullptr;
+        UINT token = 0;
+        if (createManager && SUCCEEDED(createManager(&token, &manager)) &&
+            FAILED(manager->ResetDevice(device, token))) {
+            Drop(manager);
         }
         return manager;
     }

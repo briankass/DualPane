@@ -14,6 +14,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
+#include <mmdeviceapi.h>
 #include <propsys.h>
 #include <propvarutil.h>
 #include <winhttp.h>
@@ -51,7 +52,9 @@
 #include "photo_dates.h"
 #include "picture_text.h"
 #include "similar_photos.h"
+#include "subtitles.h"
 #include "video_player.h"
+#include "video_screen.h"
 #include "video_join.h"
 #include "video_trim.h"
 #include "update_check.h"
@@ -153,6 +156,8 @@ enum : UINT {
     IDM_SORT_PHOTOS,
     IDM_HISTORY,
     IDM_UNDO_LAST,
+    IDM_PLAY_HERE,
+    IDM_DEFAULT_PLAYER,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -542,6 +547,16 @@ bool AllInBasket(const std::vector<std::wstring>& paths);
 void ToggleInBasket(const std::vector<std::wstring>& paths);
 void HideBasketPanel(bool activateMain = true);
 bool ShowViewer(Pane* pane);
+bool PlaySelection(Pane* pane, bool toggles);
+bool IsPlayable(const std::wstring& path);
+bool PlayInstead(Pane* pane);
+bool IsPlayerWindow(HWND window);
+int SongBarHeight();
+void PlaceSongBar(int width, int height);
+void ClosePlayers();
+void StopPlaying(const std::vector<std::wstring>& paths);
+void ChooseDefaultPlayer();
+extern bool g_playHere;
 bool CopyTextFromPictures(const std::vector<std::wstring>& paths);
 bool IsViewablePhoto(const std::wstring& path);
 bool ActivateViewer();
@@ -2569,6 +2584,7 @@ void TransferItems(IShellItemArray* selection,
                 sources[i].clear();  // It's meant to stay behind
             }
         }
+        StopPlaying(sources);
         // A file in the preview can't be moved.
         pause = std::make_unique<PreviewPause>();
         std::vector<std::wstring> moving = sources;
@@ -2822,6 +2838,7 @@ void SaveSettings() {
     WriteIniInt(L"MenuButtonLabels", g.menuLabels ? 1 : 0);
     WriteIniInt(L"MenuQuickShare", g.menuQuickShare ? 1 : 0);
     WriteIniInt(L"MenuNanaZip", g.menuNanaZip ? 1 : 0);
+    WriteIniInt(L"PlayInDualPane", g_playHere ? 1 : 0);
     SaveInboxSettings();
     SaveRecentFolders();
     WriteIniInt(L"PreviewPercent", static_cast<int>(g.previewRatio * 100 + 0.5));
@@ -7513,6 +7530,13 @@ LRESULT CALLBACK MessageWndProc(HWND hWnd,
 // Returns the index of the button clicked, -1 for Esc or the close box, or
 // what background work sent with kDialogFinish.
 int ShowMessageDialog(MessageDialog& dialog) {
+    // The video player asks things too, with or without the panes.
+    HWND parent = !g.main || IsPlayerWindow(GetForegroundWindow())
+                      ? GetForegroundWindow()
+                      : g.main;
+    if (!g.main && !IsPlayerWindow(parent)) {
+        parent = nullptr;
+    }
     LOGFONTW headingFont = {};
     GetObjectW(g.textFont, sizeof(headingFont), &headingFont);
     headingFont.lfHeight = headingFont.lfHeight * 4 / 3;
@@ -7551,14 +7575,18 @@ int ShowMessageDialog(MessageDialog& dialog) {
     int frameWidth = frame.right - frame.left;
     int frameHeight = frame.bottom - frame.top;
     RECT owner;
-    GetWindowRect(g.main, &owner);
+    if (!parent) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &owner, 0);
+    } else {
+        GetWindowRect(parent, &owner);
+    }
     int x = owner.left + (owner.right - owner.left - frameWidth) / 2;
     int top = owner.top + (owner.bottom - owner.top - frameHeight) / 3;
 
     dialog.window = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kMessageClass, kAppName,
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, top,
-        frameWidth, frameHeight, g.main, nullptr, g.instance, &dialog);
+        frameWidth, frameHeight, parent, nullptr, g.instance, &dialog);
     if (!dialog.window) {
         DeleteObject(dialog.headingFont);
         return -1;
@@ -7603,7 +7631,7 @@ int ShowMessageDialog(MessageDialog& dialog) {
         bx += widths[i] + S(8);
     }
 
-    EnableWindow(g.main, FALSE);
+    EnableWindow(parent, FALSE);
     ShowWindow(dialog.window, SW_SHOW);
     if (dialog.textBox) {
         SetFocus(dialog.textBox);
@@ -7647,10 +7675,10 @@ int ShowMessageDialog(MessageDialog& dialog) {
         GetWindowTextW(dialog.textBox, text, ARRAYSIZE(text));
         *dialog.text = text;
     }
-    EnableWindow(g.main, TRUE);
+    EnableWindow(parent, TRUE);
     DestroyWindow(dialog.window);
     DeleteObject(dialog.headingFont);
-    SetActiveWindow(g.main);
+    SetActiveWindow(parent);
     if (quit) {
         PostQuitMessage(static_cast<int>(msg.wParam));
         return -1;
@@ -8182,6 +8210,11 @@ void ShowMoreMenu() {
     AppendMenuW(menu, MF_STRING, IDM_SIZES, L"Folder sizes");
     AppendMenuW(menu, MF_STRING, IDM_SORT_PHOTOS, L"Sort photos by date...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(menu, IDM_PLAY_HERE, L"Play videos and music in DualPane",
+                   g_playHere, false);
+    AppendMenuW(menu, MF_STRING, IDM_DEFAULT_PLAYER,
+                L"DualPane as Windows' player...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Updates");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendGlassMenu(menu);
@@ -8211,6 +8244,13 @@ void ShowMoreMenu() {
         case IDM_CLASSIC_MENU:
             g.classicMenu = !g.classicMenu;
             SaveSettings();
+            break;
+        case IDM_PLAY_HERE:
+            g_playHere = !g_playHere;
+            SaveSettings();
+            break;
+        case IDM_DEFAULT_PLAYER:
+            ChooseDefaultPlayer();
             break;
         case IDM_JUMP:
             FocusSearchBox(ActivePane());
@@ -8293,6 +8333,7 @@ enum : UINT {
     IDC_ARCHIVE_HERE = 0x70F3,
     IDC_ARCHIVE_COPY = 0x70F4,
     IDC_COMPRESS = 0x70F5,
+    IDC_PLAY = 0x70F6,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -10097,6 +10138,11 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
                                      : L"Copy text from pictures",
                           kGlyphLetter, L"Ctrl+Shift+T");
     }
+    if (!filePaths.empty() && filePaths.size() == count &&
+        std::all_of(filePaths.begin(), filePaths.end(),
+                    IsPlayable)) {
+        AddCompactCommand(menu, IDC_PLAY, L"Play", 0xE768, L"Space");
+    }
     const ClassicEntry* rotateLeft = nullptr;
     const ClassicEntry* rotateRight = nullptr;
     for (const ClassicEntry* entry : mainVerbs) {
@@ -10259,6 +10305,8 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         Navigate(g.panes[1 - pane->index], firstPidl.Get());
     } else if (command == IDC_VIEW_PHOTO) {
         ShowViewer(pane);
+    } else if (command == IDC_PLAY) {
+        PlaySelection(pane, false);
     } else if (command == IDC_PICTURE_TEXT) {
         CopyTextFromPictures(filePaths);
     } else if (command == IDC_COPY_PATH) {
@@ -10335,6 +10383,9 @@ LRESULT CALLBACK ViewMenuSubclassProc(HWND hWnd,
         std::wstring file = SelectedArchive(pane);
         if (!file.empty()) {
             OpenArchiveLater(pane, file, L"", true);
+            return 0;
+        }
+        if (PlayInstead(pane)) {
             return 0;
         }
     }
@@ -16269,7 +16320,7 @@ void PlaceConvertPanel() {
     ClientToScreen(g.main, &corner);
     int width = S(380), height = S(112);
     SetWindowPos(g_convertPanel, nullptr, corner.x - width - S(16),
-                 corner.y - height - S(40), width, height,
+                 corner.y - height - S(40) - SongBarHeight(), width, height,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     SetWindowPos(g_convertCancel, nullptr, width - S(12) - S(92), S(10), S(92),
                  S(30), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -20966,7 +21017,7 @@ void PlaceSortNote() {
     ClientToScreen(g.main, &corner);
     int width = S(360);
     int height = S(72);
-    int bottom = corner.y - S(40);
+    int bottom = corner.y - S(40) - SongBarHeight();
     if (g_convertPanel && IsWindowVisible(g_convertPanel)) {
         bottom -= S(112) + S(8);
     }
@@ -23476,6 +23527,7 @@ bool DeleteSelection(Pane* pane) {
     }
     if (queued) {
         PreviewPause pause;
+        StopPlaying(paths);
         ComPtr<HistorySink> sink = WatchOperation(operation.Get());
         operation->PerformOperations();
         AddHistory(history::Kind::Deleted, sink);
@@ -30074,7 +30126,8 @@ void LayoutMain() {
     RECT rc;
     GetClientRect(g.main, &rc);
     int width = rc.right;
-    int height = rc.bottom;
+    PlaceSongBar(width, rc.bottom);
+    int height = std::max(0L, rc.bottom - SongBarHeight());
 
     int topBar = S(kHeaderHeight);
     int buttonHeight = S(32);
@@ -34756,6 +34809,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                 CancelConversions();
             }
             SaveSettings();
+            ClosePlayers();
             DestroyWindow(hWnd);
             return 0;
 
@@ -35455,6 +35509,51 @@ void LoadViewerFull(HWND window,
     SendViewerResult(window, kViewerFull, std::move(result));
 }
 
+// The small picture Windows has for a file. False if there's none.
+bool ReadThumbnail(const std::wstring& path, int side, ViewerPixels& pixels) {
+    ComPtr<IShellItemImageFactory> images;
+    HBITMAP bitmap = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+                                           IID_PPV_ARGS(images.Put()))) ||
+        FAILED(images->GetImage({side, side},
+                                SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT,
+                                &bitmap)) ||
+        !bitmap) {
+        return false;
+    }
+    BITMAP info = {};
+    GetObjectW(bitmap, sizeof(info), &info);
+    BITMAPINFO header = {};
+    header.bmiHeader.biSize = sizeof(header.bmiHeader);
+    header.bmiHeader.biWidth = info.bmWidth;
+    header.bmiHeader.biHeight = -info.bmHeight;
+    header.bmiHeader.biPlanes = 1;
+    header.bmiHeader.biBitCount = 32;
+    pixels.width = info.bmWidth;
+    pixels.height = info.bmHeight;
+    pixels.data.resize(static_cast<size_t>(info.bmWidth) * info.bmHeight * 4);
+    HDC dc = GetDC(nullptr);
+    bool ok = GetDIBits(dc, bitmap, 0, info.bmHeight, pixels.data.data(), &header,
+                        DIB_RGB_COLORS) != 0;
+    ReleaseDC(nullptr, dc);
+    DeleteObject(bitmap);
+    bool hasAlpha = false;
+    for (size_t i = 3; i < pixels.data.size(); i += 4) {
+        hasAlpha = hasAlpha || pixels.data[i] != 0;
+    }
+    if (hasAlpha) {
+        FillSeeThrough(pixels);
+    } else {  // It just isn't filled in
+        for (size_t i = 3; i < pixels.data.size(); i += 4) {
+            pixels.data[i] = 255;
+        }
+    }
+    if (!ok) {
+        pixels = {};
+    }
+    return ok;
+}
+
 void LoadViewerThumb(HWND window,
                      const std::wstring& path,
                      int version,
@@ -35463,44 +35562,7 @@ void LoadViewerThumb(HWND window,
     result->path = path;
     result->version = version;
     // The one Windows already has is quickest.
-    ComPtr<IShellItemImageFactory> images;
-    HBITMAP bitmap = nullptr;
-    if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr,
-                                              IID_PPV_ARGS(images.Put()))) &&
-        SUCCEEDED(images->GetImage({side, side},
-                                   SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT,
-                                   &bitmap)) &&
-        bitmap) {
-        BITMAP info = {};
-        GetObjectW(bitmap, sizeof(info), &info);
-        BITMAPINFO header = {};
-        header.bmiHeader.biSize = sizeof(header.bmiHeader);
-        header.bmiHeader.biWidth = info.bmWidth;
-        header.bmiHeader.biHeight = -info.bmHeight;
-        header.bmiHeader.biPlanes = 1;
-        header.bmiHeader.biBitCount = 32;
-        result->fit.width = info.bmWidth;
-        result->fit.height = info.bmHeight;
-        result->fit.data.resize(static_cast<size_t>(info.bmWidth) *
-                                info.bmHeight * 4);
-        HDC dc = GetDC(nullptr);
-        result->ok = GetDIBits(dc, bitmap, 0, info.bmHeight,
-                               result->fit.data.data(), &header,
-                               DIB_RGB_COLORS) != 0;
-        ReleaseDC(nullptr, dc);
-        DeleteObject(bitmap);
-        bool hasAlpha = false;
-        for (size_t i = 3; i < result->fit.data.size(); i += 4) {
-            hasAlpha = hasAlpha || result->fit.data[i] != 0;
-        }
-        if (hasAlpha) {
-            FillSeeThrough(result->fit);
-        } else {  // It just isn't filled in
-            for (size_t i = 3; i < result->fit.data.size(); i += 4) {
-                result->fit.data[i] = 255;
-            }
-        }
-    }
+    result->ok = ReadThumbnail(path, side, result->fit);
     if (!result->ok && !IsOnlineOnly(path)) {
         ComPtr<IWICImagingFactory> factory = ViewerPictureFactory();
         result->ok = factory && ReadViewerPhoto(factory.Get(), path, side, side,
@@ -39259,6 +39321,2757 @@ bool ShowViewer(Pane* pane) {
     return true;
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Playing videos and music
+//
+// A video plays in a window of its own, and music in a bar below the panes, so
+// that they can be used meanwhile. Windows' own media engine plays them (see
+// video_player.h). For the kinds it doesn't know, FFmpeg makes a temporary copy
+// that it does. Opened from another app, a file plays without the panes.
+
+constexpr WCHAR kPlayerClass[] = L"DualPanePlayer";
+constexpr WCHAR kPlayerBarClass[] = L"DualPanePlayerBar";
+constexpr UINT kPlayerEvent = WM_APP + 1;  // A player::Event
+constexpr UINT kPlayerBeat = WM_APP + 2;
+constexpr UINT kPlayerNews = WM_APP + 3;  // LPARAM: PlayerNews*
+constexpr UINT_PTR kPlayerTimer = 1;
+constexpr ULONG_PTR kPlayThis = 0x44505031;  // For WM_COPYDATA
+constexpr WCHAR kPlayerAlone[] = L"DualPanePlaysAlone";
+constexpr int kPlayerBarHeight = 76;
+
+constexpr WCHAR kGlyphSkipBack = 0xE892;
+constexpr WCHAR kGlyphSkipNext = 0xE893;
+constexpr WCHAR kGlyphBack10 = 0xED3C;
+constexpr WCHAR kGlyphForward30 = 0xED3D;
+constexpr WCHAR kGlyphMuted = 0xE74F;
+constexpr WCHAR kGlyphSubtitles = 0xE7F0;
+constexpr WCHAR kGlyphRepeatAll = 0xE8EE;
+constexpr WCHAR kGlyphRepeatOne = 0xE8ED;
+constexpr WCHAR kGlyphShuffle = 0xE8B1;
+constexpr WCHAR kGlyphFullScreen = 0xE740;
+constexpr WCHAR kGlyphLeaveFull = 0xE73F;
+constexpr WCHAR kGlyphMusic = 0xE8D6;
+
+enum PlayerButton : int {
+    PB_NONE,
+    PB_PLAY,
+    PB_PREVIOUS,
+    PB_NEXT,
+    PB_BACK,
+    PB_FORWARD,
+    PB_SEEK,
+    PB_VOLUME,
+    PB_MUTE,
+    PB_SPEED,
+    PB_SUBTITLES,
+    PB_REPEAT,
+    PB_SHUFFLE,
+    PB_TRIM,
+    PB_FULL,
+    PB_CLOSE,
+    PB_TOOL,
+};
+
+// What runs in the background for one file.
+struct PlayerJob {
+    ToolRun about;
+    ToolRun copy;
+    ToolRun text;
+    std::atomic<bool> stopped{false};
+
+    void Stop() {
+        stopped = true;
+        about.Stop();
+        copy.Stop();
+        text.Stop();
+    }
+};
+
+struct PlayerNews {
+    enum Kind { About, Text, Progress, Copied } kind = About;
+    std::shared_ptr<PlayerJob> job;
+    std::wstring title;
+    std::wstring artist;
+    ViewerPixels art;
+    bool asked = false;  // Whether FFmpeg looked at it
+    trim::Info info;
+    std::vector<subtitles::Track> tracks;
+    std::vector<subtitles::Line> lines;
+    int number = 0;  // Percent, or the subtitle track
+    bool ok = false;
+    std::wstring path;
+};
+
+struct MediaPlayer {
+    enum class State { Opening, Ready, Preparing, Failed };
+
+    bool film = false;   // In its own window
+    bool alone = false;  // Without the rest of DualPane
+    HWND window = nullptr;
+    Pane* pane = nullptr;
+    int dpi = 96;
+    bool busy = false;  // Asking something
+
+    std::vector<std::wstring> paths;
+    bool chosen = false;  // Several were selected, so they play in a row
+    int current = 0;
+    std::vector<int> order;
+
+    player::Player player;
+    player::Screen screen;
+    player::Beat beat;
+    State state = State::Opening;
+    bool hardware = true;
+    int resets = 0;
+    int retries = 0;
+    std::wstring source;  // What's playing: the file, or its copy
+    std::wstring copy;
+    bool encoded = false;  // The copy's picture was made anew
+    int percent = 0;
+    std::wstring problem;
+    bool needsTool = false;
+    bool playing = false;
+    bool wantPlay = false;
+    bool ended = false;
+    double startAt = 0;
+    double length = 0;
+    double dragTo = -1;
+    double seekNext = -1;
+    ULONGLONG awakeUntil = 0;
+    bool frameWaiting = false;
+    bool dirty = true;
+    bool subtitlesUp = false;
+
+    double volume = 1;
+    bool muted = false;
+    double speed = 1;
+    int repeat = 0;  // 1: all, 2: this one
+    bool shuffle = false;
+
+    std::shared_ptr<PlayerJob> job;
+    PlayerNews about;
+    std::vector<std::wstring> textFiles;
+    std::vector<subtitles::Line> lines;
+    int textChosen = -1;  // From textFiles, then the tracks
+
+    int width = 0;
+    int height = 0;
+    int hot = PB_NONE;
+    ULONGLONG hotSince = 0;
+    int pressed = PB_NONE;
+    POINT mouse = {-1, -1};
+    ULONGLONG lastMoved = 0;
+    float shown = 1;
+    ULONGLONG shownAt = 0;
+    std::wstring message;
+    double messageLevel = -1;
+    ULONGLONG messageUntil = 0;
+    std::vector<std::pair<int, RECT>> hits;
+    bool full = false;
+    WINDOWPLACEMENT before = {sizeof(before)};
+
+    ID2D1RenderTarget* target = nullptr;  // While drawing
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<ID2D1DCRenderTarget> barTarget;
+    ComPtr<IDWriteTextFormat> text;
+    ComPtr<IDWriteTextFormat> bold;
+    ComPtr<IDWriteTextFormat> large;
+    ComPtr<IDWriteTextFormat> smallText;
+    ComPtr<IDWriteTextFormat> icons;
+    ComPtr<IDWriteTextFormat> largeIcons;
+    ComPtr<IDWriteTextFormat> subtitleText;
+    int subtitleSize = 0;
+
+    int P(int value) const { return MulDiv(value, dpi, 96); }
+    const std::wstring& Path() const { return paths[current]; }
+    bool HasSongPicture() const { return !film || !player.HasPicture(); }
+};
+
+std::unique_ptr<MediaPlayer> g_film;
+std::unique_ptr<MediaPlayer> g_song;
+bool g_playHere = true;  // Double-clicking a video or song plays it here
+ComPtr<ID2D1Factory> g_playerFactory;
+ComPtr<IDWriteFactory> g_playerWrite;
+
+void PlayerOpen(MediaPlayer& m, bool play);
+void PlayerPrepare(MediaPlayer& m, bool encode);
+void PlayerWake(MediaPlayer& m, bool redraw = true);
+
+// Which player it is, if it's still there: menus and messages let other things
+// happen meanwhile.
+MediaPlayer* PlayerOf(HWND window) {
+    for (auto* player : {&g_film, &g_song}) {
+        if (*player && (*player)->window == window) {
+            return player->get();
+        }
+    }
+    return nullptr;
+}
+
+ConvertKind PlayableKind(const std::wstring& path) {
+    ConvertKind kind = ConvertKindOf(path);
+    if (kind == ConvertKind::Video &&
+        _wcsicmp(PathFindExtensionW(path.c_str()), L".ts") == 0) {
+        // Also the name of program code. A video's start is always the same.
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                      FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, 0, nullptr);
+        BYTE first = 0;
+        DWORD read = 0;
+        if (file != INVALID_HANDLE_VALUE) {
+            ReadFile(file, &first, 1, &read, nullptr);
+            CloseHandle(file);
+        }
+        return first == 0x47 ? kind : ConvertKind::None;
+    }
+    return kind == ConvertKind::Video || kind == ConvertKind::Sound
+               ? kind
+               : ConvertKind::None;
+}
+
+bool IsPlayable(const std::wstring& path) {
+    return PlayableKind(path) != ConvertKind::None;
+}
+
+std::wstring PlayerTemp() {
+    WCHAR folder[MAX_PATH] = {};
+    GetTempPathW(ARRAYSIZE(folder), folder);
+    return std::wstring(folder) + L"DualPane-play-";
+}
+
+// Copies left behind if DualPane was stopped. One that's playing in another
+// DualPane can't be deleted.
+void CleanPlayerTemp() {
+    std::wstring pattern = PlayerTemp();
+    std::wstring folder = FolderOf(pattern);
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW((pattern + L"*").c_str(), &found);
+    if (search != INVALID_HANDLE_VALUE) {
+        do {
+            DeleteFileW((folder + L"\\" + found.cFileName).c_str());
+        } while (FindNextFileW(search, &found));
+        FindClose(search);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// In the background
+
+void SendPlayerNews(HWND window, std::unique_ptr<PlayerNews> news) {
+    if (!news->job->stopped &&
+        PostMessageW(window, kPlayerNews, 0,
+                     reinterpret_cast<LPARAM>(news.get()))) {
+        news.release();
+    }
+}
+
+std::wstring StoredText(IPropertyStore* store, const PROPERTYKEY& key) {
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    std::wstring text;
+    PWSTR found = nullptr;
+    if (SUCCEEDED(store->GetValue(key, &value)) && value.vt != VT_EMPTY &&
+        SUCCEEDED(PropVariantToStringAlloc(value, &found))) {
+        text = found;
+        CoTaskMemFree(found);
+    }
+    PropVariantClear(&value);
+    return text;
+}
+
+// The title, the artist, the cover, and what FFmpeg knows, if it's there.
+void ReadPlayerFile(HWND window, std::shared_ptr<PlayerJob> job,
+                    const std::wstring& path, bool song) {
+    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    auto news = std::make_unique<PlayerNews>();
+    news->job = job;
+    if (song) {
+        ComPtr<IPropertyStore> store;
+        if (SUCCEEDED(SHGetPropertyStoreFromParsingName(
+                path.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(store.Put())))) {
+            static const PROPERTYKEY kTitle = {
+                {0xf29f85e0, 0x4ff9, 0x1068,
+                 {0xab, 0x91, 0x08, 0x00, 0x2b, 0x27, 0xb3, 0xd9}}, 2};
+            static const PROPERTYKEY kArtist = {
+                {0x56a3372e, 0xce9c, 0x11d2,
+                 {0x9f, 0x0e, 0x00, 0x60, 0x97, 0xc6, 0x86, 0xf6}}, 2};
+            news->title = StoredText(store.Get(), kTitle);
+            news->artist = StoredText(store.Get(), kArtist);
+        }
+        ReadThumbnail(path, 256, news->art);
+    }
+    if (com) {
+        CoUninitialize();
+    }
+    std::wstring ffmpeg = FindFfmpeg();
+    if (!ffmpeg.empty() && !job->stopped) {
+        std::string text;
+        job->about.Run(ffmpeg, {L"-hide_banner", L"-nostdin", L"-i", path}, true,
+                       text);
+        news->info = trim::ReadInfo(text);
+        news->tracks = subtitles::TracksIn(text);
+        news->asked = !text.empty();
+    }
+    SendPlayerNews(window, std::move(news));
+}
+
+// Makes a copy that Windows can play. What's already fine in it is kept as it
+// is, which is much quicker.
+void MakePlayerCopy(HWND window, std::shared_ptr<PlayerJob> job,
+                    const std::wstring& ffmpeg, const std::wstring& path,
+                    const std::wstring& to, bool song, bool encode) {
+    std::string text;
+    job->copy.Run(ffmpeg, {L"-hide_banner", L"-nostdin", L"-i", path}, true,
+                  text);
+    double seconds = trim::ReadInfo(text).seconds;
+    auto row = [&](const char* kind) {
+        size_t at = text.find(kind);
+        return at == std::string::npos
+                   ? std::string()
+                   : text.substr(at, text.find('\n', at) - at);
+    };
+    std::string picture = row("Video: ");
+    std::string sound = row("Audio: ");
+    std::vector<std::wstring> arguments = {L"-hide_banner", L"-nostdin", L"-y",
+                                           L"-i", path};
+    auto add = [&](std::initializer_list<PCWSTR> more) {
+        arguments.insert(arguments.end(), more.begin(), more.end());
+    };
+    if (song) {
+        add({L"-map", L"0:a:0", L"-c:a", L"flac"});
+    } else {
+        add({L"-map", L"0:v:0", L"-map", L"0:a:0?", L"-sn", L"-dn"});
+        if (!encode && picture.starts_with("Video: h264") &&
+            picture.find(" yuv420p") != std::string::npos) {
+            add({L"-c:v", L"copy"});
+        } else {
+            std::wstring scale = trim::ScaleFilter(1080);
+            add({L"-vf", scale.c_str(), L"-c:v", L"libx264", L"-preset",
+                 L"veryfast", L"-crf", L"20", L"-pix_fmt", L"yuv420p"});
+        }
+        if (sound.starts_with("Audio: aac")) {
+            add({L"-c:a", L"copy"});
+        } else {
+            add({L"-c:a", L"aac", L"-b:a", L"192k", L"-ac", L"2"});
+        }
+    }
+    add({L"-progress", L"pipe:1", L"-nostats"});
+    arguments.push_back(to);
+    std::string pending;
+    std::string output;
+    int last = -1;
+    bool ok = job->copy.Run(
+        ffmpeg, arguments, false, output, [&](const std::string& data) {
+            pending += data;
+            size_t at = pending.rfind("out_time_us=");
+            if (at == std::string::npos ||
+                pending.find('\n', at) == std::string::npos) {
+                return;
+            }
+            double done = atof(pending.c_str() + at + 12) / 1e6;
+            pending.clear();
+            int percent = seconds > 0 ? std::clamp(static_cast<int>(
+                                                       done * 100 / seconds),
+                                                   0, 99)
+                                      : 0;
+            if (percent != last) {
+                last = percent;
+                auto news = std::make_unique<PlayerNews>();
+                news->kind = PlayerNews::Progress;
+                news->job = job;
+                news->number = percent;
+                SendPlayerNews(window, std::move(news));
+            }
+        });
+    if (job->stopped || !ok) {
+        DeleteFileW(to.c_str());
+    }
+    auto news = std::make_unique<PlayerNews>();
+    news->kind = PlayerNews::Copied;
+    news->job = job;
+    news->ok = ok;
+    news->path = to;
+    SendPlayerNews(window, std::move(news));
+}
+
+std::wstring TextFromBytes(const std::string& bytes) {
+    if (bytes.size() >= 2 && bytes[0] == '\xFF' && bytes[1] == '\xFE') {
+        std::wstring text((bytes.size() - 2) / 2, L'\0');
+        memcpy(text.data(), bytes.data() + 2, text.size() * 2);
+        return text;
+    }
+    int size = static_cast<int>(bytes.size());
+    for (UINT page : {static_cast<UINT>(CP_UTF8), static_cast<UINT>(CP_ACP)}) {
+        DWORD flags = page == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+        int length = MultiByteToWideChar(page, flags, bytes.data(), size,
+                                         nullptr, 0);
+        if (length > 0) {
+            std::wstring text(length, L'\0');
+            MultiByteToWideChar(page, flags, bytes.data(), size, text.data(),
+                                length);
+            return text;
+        }
+    }
+    return L"";
+}
+
+std::vector<subtitles::Line> ReadSubtitleFile(const std::wstring& path) {
+    std::string bytes;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size = {};
+        DWORD read = 0;
+        if (GetFileSizeEx(file, &size) && size.QuadPart < 20000000) {
+            bytes.resize(static_cast<size_t>(size.QuadPart));
+            ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read,
+                     nullptr);
+            bytes.resize(read);
+        }
+        CloseHandle(file);
+    }
+    return subtitles::Read(TextFromBytes(bytes));
+}
+
+std::vector<std::wstring> FindSubtitleFiles(const std::wstring& video) {
+    std::vector<std::wstring> files;
+    std::wstring folder = FolderOf(video);
+    std::wstring name = FileNameOf(video);
+    for (PCWSTR kind : {L"*.srt", L"*.vtt"}) {
+        WIN32_FIND_DATAW found;
+        HANDLE search =
+            FindFirstFileW((folder + L"\\" + kind).c_str(), &found);
+        if (search == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        do {
+            if (subtitles::BelongsTo(found.cFileName, name)) {
+                files.push_back(folder + L"\\" + found.cFileName);
+            }
+        } while (FindNextFileW(search, &found));
+        FindClose(search);
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Playing
+
+// Keeps the screen on for a video, and the PC awake for music. The media keys
+// go to the one that's in front.
+void UpdatePlayerSystem() {
+    bool film = g_film && g_film->playing;
+    bool picture = film && !g_film->HasSongPicture();
+    bool song = g_song && g_song->playing;
+    SetThreadExecutionState(
+        ES_CONTINUOUS |
+        (film || song ? ES_SYSTEM_REQUIRED : static_cast<EXECUTION_STATE>(0)) |
+        (picture ? ES_DISPLAY_REQUIRED : static_cast<EXECUTION_STATE>(0)));
+
+    static HWND keysFor = nullptr;
+    HWND wanted = g_film ? g_film->window : g_song ? g_song->window : nullptr;
+    if (wanted == keysFor) {
+        return;
+    }
+    const UINT keys[] = {VK_MEDIA_PLAY_PAUSE, VK_MEDIA_NEXT_TRACK,
+                         VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP};
+    for (UINT key : keys) {
+        if (keysFor && IsWindow(keysFor)) {
+            UnregisterHotKey(keysFor, static_cast<int>(key));
+        }
+        if (wanted) {
+            RegisterHotKey(wanted, static_cast<int>(key), MOD_NOREPEAT, key);
+        }
+    }
+    keysFor = wanted;
+}
+
+void RedrawPlayer(MediaPlayer& m) {
+    m.dirty = true;
+    if (m.film) {
+        PlayerWake(m, false);
+    } else {
+        InvalidateRect(m.window, nullptr, FALSE);
+    }
+}
+
+void PlayerWake(MediaPlayer& m, bool redraw) {
+    if (redraw) {
+        m.dirty = true;
+    }
+    if (m.film) {
+        m.awakeUntil = GetTickCount64() + 700;
+        m.beat.Start(m.window, kPlayerBeat);
+    }
+}
+
+void PlayerSay(MediaPlayer& m, const std::wstring& text, double level = -1) {
+    m.message = text;
+    m.messageLevel = level;
+    m.messageUntil = GetTickCount64() + 1300;
+    RedrawPlayer(m);
+}
+
+void ApplyPlayerVolume(MediaPlayer& m) {
+    // How loud it seems isn't how strong it is.
+    m.player.SetVolume(m.volume * m.volume);
+    m.player.Mute(m.muted);
+}
+
+void SetPlayerVolume(MediaPlayer& m, double volume) {
+    m.volume = std::clamp(std::round(volume * 100) / 100, 0.0, 1.0);
+    m.muted = false;
+    ApplyPlayerVolume(m);
+    if (m.film) {
+        PlayerSay(m, L"Volume " + std::to_wstring(std::lround(m.volume * 100)) +
+                         L"%",
+                  m.volume);
+    } else {
+        RedrawPlayer(m);
+    }
+}
+
+void PlayerMute(MediaPlayer& m) {
+    m.muted = !m.muted;
+    ApplyPlayerVolume(m);
+    if (m.film) {
+        PlayerSay(m, m.muted ? L"Muted" : L"Sound on");
+    } else {
+        RedrawPlayer(m);
+    }
+}
+
+void PlayerPause(MediaPlayer& m) {
+    m.wantPlay = false;
+    if (m.playing) {
+        m.playing = false;
+        m.player.Pause();
+        UpdatePlayerSystem();
+    }
+    RedrawPlayer(m);
+}
+
+void PlayerPlay(MediaPlayer& m) {
+    // One at a time
+    MediaPlayer* other = m.film ? g_song.get() : g_film.get();
+    if (other && (other->playing || other->wantPlay)) {
+        PlayerPause(*other);
+    }
+    if (m.state == MediaPlayer::State::Ready) {
+        m.wantPlay = false;
+        m.playing = true;
+        if (m.ended) {
+            m.ended = false;
+            m.player.Seek(0);
+        }
+        m.player.Play();
+        UpdatePlayerSystem();
+    } else if (m.state != MediaPlayer::State::Failed) {
+        m.wantPlay = true;
+    }
+    RedrawPlayer(m);
+}
+
+void PlayerToggle(MediaPlayer& m) {
+    if (m.state == MediaPlayer::State::Failed && !m.needsTool) {
+        PlayerOpen(m, true);  // It may work now
+    } else if (m.playing || m.wantPlay) {
+        PlayerPause(m);
+    } else {
+        PlayerPlay(m);
+    }
+}
+
+double PlayerTime(const MediaPlayer& m) {
+    if (m.dragTo >= 0) {
+        return m.dragTo;
+    }
+    if (m.state != MediaPlayer::State::Ready) {
+        return m.startAt;
+    }
+    return m.ended ? m.length : m.seekNext >= 0 ? m.seekNext : m.player.Time();
+}
+
+void PlayerSeek(MediaPlayer& m, double to) {
+    if (m.state != MediaPlayer::State::Ready) {
+        return;
+    }
+    to = std::max(0.0, to);
+    if (m.length > 0) {
+        to = std::min(to, std::max(0.0, m.length - 0.1));
+    }
+    m.ended = false;
+    if (m.player.IsSeeking()) {
+        m.seekNext = to;  // When it's there
+    } else {
+        m.seekNext = -1;
+        m.player.Seek(to);
+    }
+    RedrawPlayer(m);
+}
+
+void PlayerSkip(MediaPlayer& m, double by) {
+    PlayerSeek(m, PlayerTime(m) + by);
+    if (m.film) {
+        m.lastMoved = GetTickCount64();
+    }
+}
+
+// The place in the list `by` further on, or -1.
+int PlayerNeighbor(const MediaPlayer& m, int by) {
+    auto here = std::find(m.order.begin(), m.order.end(), m.current);
+    int at = static_cast<int>(here - m.order.begin());
+    for (at += by; at >= 0 && at < static_cast<int>(m.order.size()); at += by) {
+        if (FileExists(m.paths[m.order[at]])) {
+            return m.order[at];
+        }
+    }
+    return -1;
+}
+
+void PlayerStep(MediaPlayer& m, int by) {
+    if (by < 0 && !m.film && PlayerTime(m) > 3) {
+        PlayerSeek(m, 0);
+        return;
+    }
+    int next = PlayerNeighbor(m, by);
+    if (next < 0 && m.repeat == 1 && !m.order.empty()) {
+        next = by > 0 ? m.order.front() : m.order.back();
+    }
+    if (next >= 0) {
+        m.current = next;
+        PlayerOpen(m, true);
+    }
+}
+
+void OrderPlayer(MediaPlayer& m) {
+    m.order.resize(m.paths.size());
+    for (size_t i = 0; i < m.order.size(); i++) {
+        m.order[i] = static_cast<int>(i);
+    }
+    if (m.shuffle) {
+        // The current one first, so that all the others follow.
+        std::swap(m.order[0], m.order[m.current]);
+        for (size_t i = m.order.size(); i > 2; i--) {
+            ULONG random = 0;
+            BCryptGenRandom(nullptr, reinterpret_cast<BYTE*>(&random),
+                            sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+            std::swap(m.order[i - 1], m.order[1 + random % (i - 1)]);
+        }
+    }
+}
+
+// Lets go of the file.
+void PlayerLetGo(MediaPlayer& m) {
+    if (m.job) {
+        m.job->Stop();
+        m.job.reset();
+    }
+    m.player.Close();
+    MSG msg;
+    while (PeekMessageW(&msg, m.window, kPlayerEvent, kPlayerEvent, PM_REMOVE)) {
+        // What the last file said doesn't count for the next.
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+    }
+    if (!m.copy.empty()) {
+        DeleteFileW(m.copy.c_str());
+        m.copy.clear();
+    }
+    m.playing = false;
+}
+
+void PlayerFail(MediaPlayer& m, const std::wstring& problem, bool tool = false) {
+    m.player.Close();
+    m.state = MediaPlayer::State::Failed;
+    m.problem = problem;
+    m.needsTool = tool;
+    m.playing = m.wantPlay = false;
+    UpdatePlayerSystem();
+    RedrawPlayer(m);
+}
+
+bool HasSoundOutput() {
+    ComPtr<IMMDeviceEnumerator> devices;
+    ComPtr<IMMDevice> device;
+    return FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                   CLSCTX_ALL, IID_PPV_ARGS(devices.Put()))) ||
+           devices->GetDefaultAudioEndpoint(eRender, eMultimedia,
+                                            device.Put()) !=
+               HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+
+void PlayerStart(MediaPlayer& m, const std::wstring& source) {
+    m.source = source;
+    m.state = MediaPlayer::State::Opening;
+    m.frameWaiting = false;
+    m.ended = false;
+    m.seekNext = -1;
+    if (m.film && !m.screen.Device() && !m.screen.Open(m.window, m.hardware)) {
+        m.hardware = false;
+        m.screen.Open(m.window, false);
+    }
+    if (PlayableKind(m.Path()) == ConvertKind::Sound && !HasSoundOutput()) {
+        // Windows' engine would wait for one.
+        PlayerFail(m, L"No speakers or headphones are connected.");
+        return;
+    }
+    if (!m.player.Open(source, m.window, kPlayerEvent, false,
+                       m.film ? m.screen.Device() : nullptr)) {
+        PlayerFail(m, L"This Windows doesn't have its media features. They're "
+                      L"in Settings > System > Optional features.");
+    }
+    RedrawPlayer(m);
+}
+
+void PlayerOpen(MediaPlayer& m, bool play) {
+    PlayerLetGo(m);
+    m.screen.ForgetFrame();
+    m.encoded = false;
+    m.retries = 0;
+    m.needsTool = false;
+    m.problem.clear();
+    m.startAt = 0;
+    m.length = 0;
+    m.dragTo = -1;
+    m.about = {};
+    m.lines.clear();
+    m.textFiles.clear();
+    m.textChosen = -1;
+    m.wantPlay = play;
+    m.lastMoved = GetTickCount64();
+    std::wstring path = m.Path();
+    SetWindowTextW(m.window, FileNameOf(path).c_str());
+    bool song = PlayableKind(path) == ConvertKind::Sound;
+    if (!song) {
+        m.textFiles = FindSubtitleFiles(path);
+        if (!m.textFiles.empty()) {
+            m.lines = ReadSubtitleFile(m.textFiles[0]);
+            m.textChosen = 0;
+        }
+    }
+    m.job = std::make_shared<PlayerJob>();
+    std::thread([window = m.window, job = m.job, path, song] {
+        ReadPlayerFile(window, job, path, song);
+    }).detach();
+    PlayerStart(m, path);
+}
+
+void PlayerPrepare(MediaPlayer& m, bool encode) {
+    bool play = m.playing || m.wantPlay;
+    std::wstring ffmpeg = FindFfmpeg();
+    bool song = PlayableKind(m.Path()) == ConvertKind::Sound;
+    if (ffmpeg.empty()) {
+        PlayerFail(m, song ? L"Windows can't play this kind of music file. "
+                             L"DualPane can, with FFmpeg."
+                           : L"Windows can't play this kind of video. DualPane "
+                             L"can, with FFmpeg.",
+                   true);
+        return;
+    }
+    if (m.state == MediaPlayer::State::Ready) {
+        m.startAt = m.player.Time();
+    }
+    m.player.Close();
+    if (!m.copy.empty()) {
+        DeleteFileW(m.copy.c_str());
+    }
+    m.playing = false;
+    m.wantPlay = play;
+    m.encoded = encode;
+    m.state = MediaPlayer::State::Preparing;
+    m.percent = 0;
+    static int number = 0;
+    m.copy = PlayerTemp() + std::to_wstring(GetCurrentProcessId()) + L"-" +
+             std::to_wstring(++number) + (song ? L".flac" : L".mp4");
+    std::thread([window = m.window, job = m.job, ffmpeg, path = m.Path(),
+                 to = m.copy, song, encode] {
+        MakePlayerCopy(window, job, ffmpeg, path, to, song, encode);
+    }).detach();
+    UpdatePlayerSystem();
+    RedrawPlayer(m);
+}
+
+// Windows plays the sound alone if it doesn't know the picture's kind, and the
+// other way around.
+void CheckPlayerParts(MediaPlayer& m) {
+    if (m.state != MediaPlayer::State::Ready || !m.about.asked ||
+        !m.copy.empty()) {
+        return;
+    }
+    bool video = PlayableKind(m.Path()) == ConvertKind::Video;
+    if ((video && m.about.info.video && !m.player.HasPicture()) ||
+        (m.about.info.sound && !m.player.HasSound())) {
+        PlayerPrepare(m, false);
+    }
+}
+
+void PlayerEnded(MediaPlayer& m) {
+    if (m.repeat == 2) {
+        m.player.Seek(0);
+        m.player.Play();
+        return;
+    }
+    if (!m.film || m.chosen) {
+        int next = PlayerNeighbor(m, 1);
+        if (next < 0 && m.repeat == 1) {
+            next = m.order.front();
+        }
+        if (next >= 0) {
+            m.current = next;
+            PlayerOpen(m, true);
+            return;
+        }
+    }
+    m.playing = false;
+    m.ended = true;
+    UpdatePlayerSystem();
+    RedrawPlayer(m);
+}
+
+void OnPlayerEvent(MediaPlayer& m, DWORD event, LPARAM code) {
+    switch (event) {
+        case player::kCanPlay:
+            if (m.state == MediaPlayer::State::Opening) {
+                m.state = MediaPlayer::State::Ready;
+                m.length = m.player.Length();
+                m.player.SetSpeed(m.speed);
+                ApplyPlayerVolume(m);
+                if (m.startAt > 0) {
+                    m.player.Seek(m.startAt);
+                    m.startAt = 0;
+                }
+                if (m.film && PlayableKind(m.Path()) == ConvertKind::Video &&
+                    !m.player.HasPicture() && FindFfmpeg().empty()) {
+                    PlayerPrepare(m, false);  // Says what's missing
+                    return;
+                }
+                if (m.wantPlay) {
+                    PlayerPlay(m);
+                }
+                CheckPlayerParts(m);
+                PlayerWake(m);
+            }
+            break;
+        case player::kSeeked:
+            if (m.seekNext >= 0) {
+                double to = m.seekNext;
+                m.seekNext = -1;
+                m.player.Seek(to);
+            }
+            m.frameWaiting = true;
+            RedrawPlayer(m);
+            break;
+        case player::kEnded:
+            if (m.playing) {
+                PlayerEnded(m);
+            }
+            break;
+        case player::kError: {
+            constexpr LPARAM kNotSupported = 4;
+            bool copied = !m.copy.empty();
+            bool started = m.state == MediaPlayer::State::Ready;
+            if (started) {
+                m.startAt = m.player.Time();
+                m.wantPlay = m.playing;
+                m.playing = false;
+            }
+            m.player.Close();
+            if (!FileExists(m.Path())) {
+                PlayerFail(m, L"The file isn't there anymore.");
+            } else if (started && ++m.retries <= 3) {
+                // The speakers or headphones may have been unplugged.
+                PlayerStart(m, m.source);
+            } else if (m.film && m.hardware &&
+                       (copied || code != kNotSupported)) {
+                // It may be the graphics card.
+                m.hardware = false;
+                m.screen.Close();
+                m.screen.Open(m.window, false);
+                PlayerStart(m, m.source);
+            } else if (!copied) {
+                PlayerPrepare(m, false);
+            } else if (!m.encoded && m.film) {
+                PlayerPrepare(m, true);
+            } else {
+                PlayerFail(m, L"This file can't be played. It may be damaged.");
+            }
+            break;
+        }
+    }
+}
+
+void ChoosePlayerText(MediaPlayer& m, int choice) {
+    m.lines.clear();
+    m.textChosen = choice;
+    int files = static_cast<int>(m.textFiles.size());
+    if (choice >= 0 && choice < files) {
+        m.lines = ReadSubtitleFile(m.textFiles[choice]);
+        if (m.lines.empty()) {
+            PlayerSay(m, L"There are no subtitles in that file");
+        }
+    } else if (choice >= files &&
+               choice - files < static_cast<int>(m.about.tracks.size())) {
+        int track = m.about.tracks[choice - files].number;
+        std::thread([window = m.window, job = m.job, path = m.Path(),
+                     ffmpeg = FindFfmpeg(), track, choice] {
+            auto news = std::make_unique<PlayerNews>();
+            news->kind = PlayerNews::Text;
+            news->job = job;
+            news->number = choice;
+            std::string output;
+            job->text.Run(ffmpeg,
+                          {L"-hide_banner", L"-nostdin", L"-v", L"error", L"-i",
+                           path, L"-map", L"0:s:" + std::to_wstring(track),
+                           L"-f", L"srt", L"pipe:1"},
+                          false, output);
+            news->lines = subtitles::Read(TextFromBytes(output));
+            SendPlayerNews(window, std::move(news));
+        }).detach();
+        PlayerSay(m, L"Reading the subtitles\u2026");
+        m.messageUntil = GetTickCount64() + 60000;
+        return;
+    } else {
+        m.textChosen = -1;
+    }
+    RedrawPlayer(m);
+}
+
+void TakePlayerNews(MediaPlayer& m, PlayerNews& news) {
+    if (news.job != m.job) {
+        return;  // About another file
+    }
+    switch (news.kind) {
+        case PlayerNews::About:
+            m.about = std::move(news);
+            CheckPlayerParts(m);
+            break;
+        case PlayerNews::Text:
+            if (news.number == m.textChosen) {
+                m.lines = std::move(news.lines);
+                m.messageUntil = 0;
+                if (m.lines.empty()) {
+                    PlayerSay(m, L"The subtitles couldn't be read");
+                }
+            }
+            break;
+        case PlayerNews::Progress:
+            m.percent = news.number;
+            break;
+        case PlayerNews::Copied:
+            if (m.state != MediaPlayer::State::Preparing) {
+                break;
+            }
+            if (news.ok) {
+                PlayerStart(m, m.copy);
+            } else if (!m.encoded && m.film) {
+                PlayerPrepare(m, true);
+            } else {
+                PlayerFail(m, L"This file can't be played. It may be damaged, "
+                              L"or the disk may be full.");
+            }
+            break;
+    }
+    RedrawPlayer(m);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Drawing
+
+bool PreparePlayerDrawing(MediaPlayer& m) {
+    if (!g_playerFactory &&
+        FAILED(D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr,
+            reinterpret_cast<void**>(g_playerFactory.Put())))) {
+        return false;
+    }
+    if (!g_playerWrite &&
+        FAILED(DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(g_playerWrite.Put())))) {
+        return false;
+    }
+    if (m.text) {
+        return true;
+    }
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    LOGFONTW iconFont = {};
+    GetObjectW(g.iconFont, sizeof(iconFont), &iconFont);
+    auto make = [&](PCWSTR name, DWRITE_FONT_WEIGHT weight, int size,
+                    ComPtr<IDWriteTextFormat>& format) {
+        if (FAILED(g_playerWrite->CreateTextFormat(
+                name, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(m.P(size)), L"",
+                format.Put()))) {
+            return false;
+        }
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        DWRITE_TRIMMING trimming = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        ComPtr<IDWriteInlineObject> dots;
+        if (SUCCEEDED(g_playerWrite->CreateEllipsisTrimmingSign(format.Get(),
+                                                                dots.Put()))) {
+            format->SetTrimming(&trimming, dots.Get());
+        }
+        return true;
+    };
+    if (!make(font.lfFaceName, DWRITE_FONT_WEIGHT_NORMAL, 14, m.text) ||
+        !make(font.lfFaceName, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14, m.bold) ||
+        !make(font.lfFaceName, DWRITE_FONT_WEIGHT_SEMI_BOLD, 22, m.large) ||
+        !make(font.lfFaceName, DWRITE_FONT_WEIGHT_NORMAL, 12, m.smallText) ||
+        !make(iconFont.lfFaceName, DWRITE_FONT_WEIGHT_NORMAL, 17, m.icons) ||
+        !make(iconFont.lfFaceName, DWRITE_FONT_WEIGHT_NORMAL, 56,
+              m.largeIcons)) {
+        m.text.Reset();
+        return false;
+    }
+    return true;
+}
+
+void PlayerBox(MediaPlayer& m, const RECT& rc, int radius, D2D1_COLOR_F color) {
+    m.brush->SetColor(color);
+    m.target->FillRoundedRectangle(
+        D2D1::RoundedRect(ViewerRect(rc), static_cast<float>(radius),
+                          static_cast<float>(radius)),
+        m.brush.Get());
+}
+
+void PlayerText(MediaPlayer& m, const std::wstring& text,
+                IDWriteTextFormat* format, const RECT& rc, D2D1_COLOR_F color,
+                DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING) {
+    if (rc.right <= rc.left) {
+        return;
+    }
+    m.brush->SetColor(color);
+    format->SetTextAlignment(alignment);
+    m.target->DrawText(text.c_str(), static_cast<UINT32>(text.size()), format,
+                       ViewerRect(rc), m.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                       DWRITE_MEASURING_MODE_NATURAL);
+}
+
+int PlayerTextWidth(const std::wstring& text, IDWriteTextFormat* format) {
+    ComPtr<IDWriteTextLayout> layout;
+    DWRITE_TEXT_METRICS metrics = {};
+    if (FAILED(g_playerWrite->CreateTextLayout(
+            text.c_str(), static_cast<UINT32>(text.size()), format, 10000, 1000,
+            layout.Put())) ||
+        FAILED(layout->GetMetrics(&metrics))) {
+        return 0;
+    }
+    return static_cast<int>(
+        std::ceil(metrics.widthIncludingTrailingWhitespace));
+}
+
+struct PlayerLook {
+    D2D1_COLOR_F text;
+    D2D1_COLOR_F quiet;
+    D2D1_COLOR_F accent;
+    D2D1_COLOR_F onAccent;
+    D2D1_COLOR_F hover;
+    D2D1_COLOR_F track;
+};
+
+void PlayerIcon(MediaPlayer& m, int button, WCHAR glyph, const RECT& rc,
+                const PlayerLook& look, bool on = false, bool enabled = true) {
+    if (m.hot == button && enabled) {
+        PlayerBox(m, rc, m.P(7), look.hover);
+    }
+    D2D1_COLOR_F color = on ? look.accent : look.text;
+    color.a *= enabled ? 1 : 0.35f;
+    PlayerText(m, std::wstring(1, glyph), m.icons.Get(), rc, color,
+               DWRITE_TEXT_ALIGNMENT_CENTER);
+    m.hits.emplace_back(button, rc);
+}
+
+void PlayerRound(MediaPlayer& m, POINT middle, int radius,
+                 const PlayerLook& look) {
+    RECT rc = {middle.x - radius, middle.y - radius, middle.x + radius,
+               middle.y + radius};
+    D2D1_COLOR_F color = look.accent;
+    color.a = m.hot == PB_PLAY ? 0.85f : 1;
+    PlayerBox(m, rc, radius, color);
+    bool playing = m.playing || m.wantPlay;
+    if (m.ended) {
+        PlayerText(m, std::wstring(1, L'\xE72C'), m.icons.Get(), rc,
+                   look.onAccent, DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else if (playing) {
+        int w = radius / 5, h = radius * 2 / 5;
+        for (int side : {-1, 1}) {
+            int x = middle.x + side * radius * 2 / 9;
+            PlayerBox(m, {x - w / 2, middle.y - h, x - w / 2 + w, middle.y + h},
+                      std::max(1, w / 4), look.onAccent);
+        }
+    } else {
+        ComPtr<ID2D1PathGeometry> shape;
+        ComPtr<ID2D1GeometrySink> sink;
+        float r = radius * 0.44f;
+        float x = static_cast<float>(middle.x) + r * 0.18f;
+        float y = static_cast<float>(middle.y);
+        if (SUCCEEDED(g_playerFactory->CreatePathGeometry(shape.Put())) &&
+            SUCCEEDED(shape->Open(sink.Put()))) {
+            sink->BeginFigure(D2D1::Point2F(x - r * 0.7f, y - r),
+                              D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(x + r, y));
+            sink->AddLine(D2D1::Point2F(x - r * 0.7f, y + r));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            m.brush->SetColor(look.onAccent);
+            m.target->FillGeometry(shape.Get(), m.brush.Get());
+        }
+    }
+    m.hits.emplace_back(PB_PLAY, rc);
+}
+
+// A line with a knob. `rc` is where it can be clicked.
+void PlayerSlider(MediaPlayer& m, int button, const RECT& rc, double at,
+                  const PlayerLook& look) {
+    int middle = (rc.top + rc.bottom) / 2;
+    bool hot = m.hot == button || m.pressed == button;
+    int thick = m.P(hot ? 6 : 4);
+    RECT line = {rc.left, middle - thick / 2, rc.right,
+                 middle - thick / 2 + thick};
+    PlayerBox(m, line, thick / 2, look.track);
+    int x = rc.left +
+            static_cast<int>((rc.right - rc.left) * std::clamp(at, 0.0, 1.0));
+    line.right = std::max(static_cast<LONG>(x), line.left + thick);
+    PlayerBox(m, line, thick / 2, look.accent);
+    if (hot || button == PB_SEEK) {
+        int r = m.P(hot ? 8 : 6);
+        PlayerBox(m, {x - r, middle - r, x + r, middle + r}, r, look.accent);
+    }
+    m.hits.emplace_back(button, rc);
+}
+
+WCHAR PlayerVolumeGlyph(const MediaPlayer& m) {
+    return m.muted || m.volume == 0 ? kGlyphMuted
+           : m.volume < 0.34        ? L'\xE993'
+           : m.volume < 0.67        ? L'\xE994'
+                                    : L'\xE995';
+}
+
+void DrawPlayerArt(MediaPlayer& m, const RECT& rc, const PlayerLook& look) {
+    const ViewerPixels& art = m.about.art;
+    ComPtr<ID2D1Bitmap> bitmap;
+    if (art && SUCCEEDED(m.target->CreateBitmap(
+                   D2D1::SizeU(art.width, art.height), art.data.data(),
+                   art.width * 4,
+                   D2D1::BitmapProperties(D2D1::PixelFormat(
+                       DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)),
+                   bitmap.Put()))) {
+        float scale = std::min((rc.right - rc.left) * 1.0f / art.width,
+                               (rc.bottom - rc.top) * 1.0f / art.height);
+        float w = art.width * scale / 2, h = art.height * scale / 2;
+        float x = (rc.left + rc.right) / 2.0f, y = (rc.top + rc.bottom) / 2.0f;
+        m.target->DrawBitmap(bitmap.Get(), D2D1::RectF(x - w, y - h, x + w, y + h),
+                             1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        return;
+    }
+    PlayerBox(m, rc, m.P(8), look.hover);
+    PlayerText(m, std::wstring(1, kGlyphMusic),
+               rc.right - rc.left > m.P(100) ? m.largeIcons.Get() : m.icons.Get(),
+               rc, look.quiet, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+std::wstring PlayerTitle(const MediaPlayer& m) {
+    if (!m.about.title.empty()) {
+        return m.about.title;
+    }
+    std::wstring name = FileNameOf(m.Path());
+    return name.substr(0, name.rfind(L'.'));
+}
+
+std::wstring PlayerStatus(const MediaPlayer& m) {
+    if (m.state == MediaPlayer::State::Preparing) {
+        return L"Getting it ready\u2026 " + std::to_wstring(m.percent) + L"%";
+    }
+    return m.state == MediaPlayer::State::Failed ? m.problem : L"";
+}
+
+std::wstring PlayerClock(double seconds) {
+    int whole = static_cast<int>(std::max(0.0, seconds));
+    WCHAR text[32];
+    if (whole >= 3600) {
+        swprintf(text, ARRAYSIZE(text), L"%d:%02d:%02d", whole / 3600,
+                 whole / 60 % 60, whole % 60);
+    } else {
+        swprintf(text, ARRAYSIZE(text), L"%d:%02d", whole / 60, whole % 60);
+    }
+    return text;
+}
+
+std::wstring PlayerSpeedText(double speed) {
+    WCHAR text[16];
+    swprintf(text, ARRAYSIZE(text), L"%g\u00D7", speed);
+    return text;
+}
+
+// What a button does, and its key
+std::pair<std::wstring, std::wstring> PlayerTip(const MediaPlayer& m) {
+    bool film = m.film;
+    auto near_ = [&](int by) {
+        int index = PlayerNeighbor(m, by);
+        return index < 0 ? std::wstring()
+                         : L": " + ShortName(FileNameOf(m.paths[index]), 50);
+    };
+    switch (m.hot) {
+        case PB_PLAY:
+            return {m.playing || m.wantPlay ? L"Pause"
+                    : m.ended               ? L"Play again"
+                                            : L"Play",
+                    film ? L"Space" : L""};
+        case PB_PREVIOUS: return {L"Previous" + near_(-1), film ? L"P" : L""};
+        case PB_NEXT: return {L"Next" + near_(1), film ? L"N" : L""};
+        case PB_BACK: return {L"Back 10 seconds", L"\u2190"};
+        case PB_FORWARD: return {L"Forward 30 seconds", L"\u2192"};
+        case PB_MUTE: return {m.muted ? L"Sound on" : L"Mute", film ? L"M" : L""};
+        case PB_SPEED: return {L"Speed", L"[  ]"};
+        case PB_SUBTITLES: return {L"Subtitles", L"C"};
+        case PB_REPEAT:
+            return {m.repeat == 0   ? L"Repeat: off"
+                    : m.repeat == 1 ? L"Repeat: all"
+                                    : L"Repeat: this one",
+                    film ? L"R" : L""};
+        case PB_SHUFFLE: return {m.shuffle ? L"Shuffle: on" : L"Shuffle: off", L""};
+        case PB_TRIM: return {L"Trim or edit this video", L"T"};
+        case PB_FULL: return {m.full ? L"Leave full screen" : L"Full screen", L"F"};
+        case PB_CLOSE: return {L"Stop and close", L""};
+        default: return {};
+    }
+}
+
+void DrawPlayerNote(MediaPlayer& m, const std::wstring& text,
+                    const std::wstring& key, int middle, int top,
+                    double level = -1) {
+    int textWidth = std::min(PlayerTextWidth(text, m.smallText.Get()) + 1,
+                             std::max(1, m.width - m.P(60)));
+    int keyWidth =
+        key.empty() ? 0 : PlayerTextWidth(key, m.smallText.Get()) + m.P(9);
+    int levelWidth = level < 0 ? 0 : m.P(92);
+    int total = textWidth + keyWidth + levelWidth + m.P(24);
+    int left = std::clamp(middle - total / 2, m.P(8),
+                          std::max(m.P(8), m.width - m.P(8) - total));
+    RECT rc = {left, top, left + total, top + m.P(32)};
+    PlayerBox(m, rc, m.P(7), ViewerColor(0x1D1F23, 0.92f));
+    RECT place = {left + m.P(12), rc.top, left + m.P(12) + textWidth, rc.bottom};
+    PlayerText(m, text, m.smallText.Get(), place, ViewerColor(0xFFFFFF));
+    if (!key.empty()) {
+        PlayerText(m, key, m.smallText.Get(),
+                   {place.right + m.P(9), rc.top, rc.right, rc.bottom},
+                   ViewerColor(0xAEB3BB));
+    }
+    if (level >= 0) {
+        int y = (rc.top + rc.bottom) / 2 - m.P(2);
+        RECT line = {rc.right - m.P(92), y, rc.right - m.P(12), y + m.P(4)};
+        PlayerBox(m, line, m.P(2), ViewerColor(0xFFFFFF, 0.3f));
+        line.right = line.left +
+                     static_cast<int>((line.right - line.left) * level);
+        PlayerBox(m, line, m.P(2), ViewerColor(0x4CC2FF));
+    }
+}
+
+void DrawPlayerSubtitles(MediaPlayer& m, float lift) {
+    std::wstring text = subtitles::At(m.lines, PlayerTime(m));
+    if (text.empty()) {
+        return;
+    }
+    int size = std::max(m.P(15), m.height / 21);
+    if (!m.subtitleText || size != m.subtitleSize) {
+        LOGFONTW font = {};
+        GetObjectW(g.textFont, sizeof(font), &font);
+        if (FAILED(g_playerWrite->CreateTextFormat(
+                font.lfFaceName, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                static_cast<float>(size), L"", m.subtitleText.Put()))) {
+            return;
+        }
+        m.subtitleText->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        m.subtitleText->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_FAR);
+        m.subtitleSize = size;
+    }
+    float bottom = m.height * 0.95f - lift * m.P(100);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(g_playerWrite->CreateTextLayout(
+            text.c_str(), static_cast<UINT32>(text.size()), m.subtitleText.Get(),
+            m.width * 0.88f, std::max(1.0f, bottom), layout.Put()))) {
+        return;
+    }
+    float edge = std::max(1.0f, size / 14.0f);
+    float x = m.width * 0.06f;
+    m.brush->SetColor(ViewerColor(0x000000, 0.85f));
+    for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+            if (dx || dy) {
+                m.target->DrawTextLayout(D2D1::Point2F(x + dx * edge, dy * edge),
+                                         layout.Get(), m.brush.Get());
+            }
+        }
+    }
+    m.brush->SetColor(ViewerColor(0xFFFFFF));
+    m.target->DrawTextLayout(D2D1::Point2F(x, 0), layout.Get(), m.brush.Get());
+}
+
+void DrawFilmControls(MediaPlayer& m) {
+    PlayerLook look = {ViewerColor(0xFFFFFF, 0.95f), ViewerColor(0xC3C8CF),
+                       ViewerColor(0x4CC2FF),        ViewerColor(0x06202E),
+                       ViewerColor(0xFFFFFF, 0.15f), ViewerColor(0xFFFFFF, 0.3f)};
+    int w = m.width, h = m.height;
+    // Dark towards the bottom, for the text to stand out
+    ComPtr<ID2D1GradientStopCollection> stops;
+    ComPtr<ID2D1LinearGradientBrush> shade;
+    D2D1_GRADIENT_STOP list[2] = {{0, ViewerColor(0, 0)},
+                                  {1, ViewerColor(0, 0.82f)}};
+    int top = std::max(0, h - m.P(190));
+    if (SUCCEEDED(m.target->CreateGradientStopCollection(
+            list, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, stops.Put())) &&
+        SUCCEEDED(m.target->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(0, static_cast<float>(top)),
+                D2D1::Point2F(0, static_cast<float>(h))),
+            stops.Get(), shade.Put()))) {
+        m.target->FillRectangle(ViewerRect({0, top, w, h}), shade.Get());
+    }
+    m.hits.emplace_back(-1, RECT{0, h - m.P(104), w, h});
+
+    double time = PlayerTime(m);
+    PlayerSlider(m, PB_SEEK, {m.P(22), h - m.P(103), w - m.P(22), h - m.P(81)},
+                 m.length > 0 ? time / m.length : 0, look);
+    RECT times = {m.P(22), h - m.P(82), w - m.P(22), h - m.P(62)};
+    PlayerText(m, PlayerClock(time), m.text.Get(), times, look.text);
+    PlayerText(m, PlayerClock(m.length), m.text.Get(), times, look.text,
+               DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+    int y = h - m.P(38);
+    auto cell = [&](int x, int width = 38) {
+        return RECT{x, y - m.P(19), x + m.P(width), y + m.P(19)};
+    };
+    bool roomy = w >= m.P(780);
+    bool tight = w < m.P(600);
+    int middle = w / 2;
+    PlayerRound(m, {middle, y}, m.P(24), look);
+    PlayerIcon(m, PB_BACK, kGlyphBack10, cell(middle - m.P(76)), look);
+    PlayerIcon(m, PB_FORWARD, kGlyphForward30, cell(middle + m.P(38)), look);
+    if (!tight) {
+        bool wraps = m.repeat == 1;
+        PlayerIcon(m, PB_PREVIOUS, kGlyphSkipBack, cell(middle - m.P(122)), look,
+                   false, wraps || PlayerNeighbor(m, -1) >= 0);
+        PlayerIcon(m, PB_NEXT, kGlyphSkipNext, cell(middle + m.P(84)), look,
+                   false, wraps || PlayerNeighbor(m, 1) >= 0);
+    }
+
+    int x = m.P(14);
+    PlayerIcon(m, PB_MUTE, PlayerVolumeGlyph(m), cell(x), look);
+    x += m.P(44);
+    if (roomy) {
+        PlayerSlider(m, PB_VOLUME, {x, y - m.P(14), x + m.P(92), y + m.P(14)},
+                     m.muted ? 0 : m.volume, look);
+        x += m.P(108);
+    }
+    RECT speed = cell(x, 52);
+    if (m.hot == PB_SPEED) {
+        PlayerBox(m, speed, m.P(7), look.hover);
+    }
+    PlayerText(m, PlayerSpeedText(m.speed), m.text.Get(), speed,
+               m.speed == 1 ? look.text : look.accent,
+               DWRITE_TEXT_ALIGNMENT_CENTER);
+    m.hits.emplace_back(PB_SPEED, speed);
+
+    x = w - m.P(14) - m.P(38);
+    PlayerIcon(m, PB_FULL, m.full ? kGlyphLeaveFull : kGlyphFullScreen, cell(x),
+               look);
+    bool video = PlayableKind(m.Path()) == ConvertKind::Video;
+    if (video && !m.alone && roomy) {
+        x -= m.P(88);
+        RECT rc = cell(x, 82);
+        PlayerBox(m, rc, m.P(7),
+                  ViewerColor(0xFFFFFF, m.hot == PB_TRIM ? 0.22f : 0.1f));
+        PlayerText(m, std::wstring(1, kGlyphTrim), m.icons.Get(),
+                   {rc.left + m.P(8), rc.top, rc.left + m.P(32), rc.bottom},
+                   look.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        PlayerText(m, L"Trim", m.text.Get(),
+                   {rc.left + m.P(40), rc.top, rc.right, rc.bottom}, look.text);
+        m.hits.emplace_back(PB_TRIM, rc);
+    }
+    if (!tight) {
+        x -= m.P(44);
+        PlayerIcon(m, PB_REPEAT,
+                   m.repeat == 2 ? kGlyphRepeatOne : kGlyphRepeatAll, cell(x),
+                   look, m.repeat != 0);
+    }
+    if (video) {
+        x -= m.P(44);
+        PlayerIcon(m, PB_SUBTITLES, kGlyphSubtitles, cell(x), look,
+                   m.textChosen >= 0);
+    }
+
+    if (m.hot > PB_NONE && m.pressed == PB_NONE &&
+        GetTickCount64() - m.hotSince > 450) {
+        auto [tip, key] = PlayerTip(m);
+        for (const auto& hit : m.hits) {
+            if (hit.first == m.hot && !tip.empty()) {
+                DrawPlayerNote(m, tip, key, (hit.second.left + hit.second.right) / 2,
+                               h - m.P(142));
+                break;
+            }
+        }
+    }
+    if ((m.hot == PB_SEEK || m.pressed == PB_SEEK) && m.length > 0) {
+        double at = std::clamp((m.mouse.x - m.P(22)) /
+                                   static_cast<double>(std::max(1, w - m.P(44))),
+                               0.0, 1.0);
+        DrawPlayerNote(m, PlayerClock(at * m.length), L"", m.mouse.x,
+                       h - m.P(142));
+    }
+}
+
+SIZE PlayerFit(const MediaPlayer& m) {
+    SIZE shape = m.player.Shape();
+    if (shape.cx <= 0 || shape.cy <= 0) {
+        return {};
+    }
+    double scale = std::min(m.width / static_cast<double>(shape.cx),
+                            m.height / static_cast<double>(shape.cy));
+    return {std::max(1L, std::lround(shape.cx * scale)),
+            std::max(1L, std::lround(shape.cy * scale))};
+}
+
+void DrawFilm(MediaPlayer& m) {
+    RECT rc;
+    GetClientRect(m.window, &rc);
+    m.width = std::max(1L, rc.right);
+    m.height = std::max(1L, rc.bottom);
+    m.dirty = false;
+    if (!PreparePlayerDrawing(m)) {
+        return;
+    }
+    if (m.state == MediaPlayer::State::Ready && m.player.HasPicture() &&
+        !m.player.IsSeeking()) {
+        // While it's on its way to another time, it may give a black one.
+        m.screen.TakeFrame(m.player, PlayerFit(m));
+        m.frameWaiting = false;
+    }
+    m.target = m.screen.Begin(g_playerFactory.Get(), {m.width, m.height});
+    if (!m.target) {
+        return;
+    }
+    m.target->SetTransform(D2D1::Matrix3x2F::Identity());
+    m.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    m.hits.clear();
+    if (SUCCEEDED(m.target->CreateSolidColorBrush(ViewerColor(0xFFFFFF),
+                                                  m.brush.Put()))) {
+        PlayerLook look = {ViewerColor(0xFFFFFF), ViewerColor(0xAEB3BB),
+                           ViewerColor(0x4CC2FF), ViewerColor(0x06202E),
+                           ViewerColor(0xFFFFFF, 0.1f),
+                           ViewerColor(0xFFFFFF, 0.3f)};
+        std::wstring status = PlayerStatus(m);
+        int middle = std::max(m.P(60), (m.height - m.P(104)) / 2);
+        if (!status.empty()) {
+            m.text->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            PlayerText(m, status, m.text.Get(),
+                       {m.P(30), middle - m.P(40), m.width - m.P(30),
+                        middle + m.P(10)},
+                       look.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            m.text->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (m.state == MediaPlayer::State::Preparing) {
+                RECT line = {m.width / 2 - m.P(130), middle + m.P(16),
+                             m.width / 2 + m.P(130), middle + m.P(20)};
+                PlayerBox(m, line, m.P(2), look.track);
+                line.right = line.left +
+                             (line.right - line.left) * m.percent / 100;
+                PlayerBox(m, line, m.P(2), look.accent);
+            } else if (m.needsTool) {
+                RECT button = {m.width / 2 - m.P(80), middle + m.P(18),
+                               m.width / 2 + m.P(80), middle + m.P(52)};
+                D2D1_COLOR_F color = look.accent;
+                color.a = m.hot == PB_TOOL ? 0.85f : 1;
+                PlayerBox(m, button, m.P(7), color);
+                PlayerText(m, L"Get FFmpeg", m.bold.Get(), button, look.onAccent,
+                           DWRITE_TEXT_ALIGNMENT_CENTER);
+                m.hits.emplace_back(PB_TOOL, button);
+            }
+        } else if (m.HasSongPicture() &&
+                   PlayableKind(m.Path()) == ConvertKind::Sound) {
+            int side = std::clamp(m.height - m.P(230), m.P(60), m.P(320));
+            int top = std::max(m.P(10), (m.height - m.P(104) - side - m.P(64)) / 2);
+            DrawPlayerArt(m, {(m.width - side) / 2, top, (m.width + side) / 2,
+                              top + side},
+                          look);
+            PlayerText(m, PlayerTitle(m), m.large.Get(),
+                       {m.P(20), top + side + m.P(10), m.width - m.P(20),
+                        top + side + m.P(42)},
+                       look.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            PlayerText(m, m.about.artist, m.text.Get(),
+                       {m.P(20), top + side + m.P(42), m.width - m.P(20),
+                        top + side + m.P(64)},
+                       look.quiet, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        if (m.shown > 0) {
+            if (m.shown < 1) {
+                D2D1_LAYER_PARAMETERS layer = D2D1::LayerParameters();
+                layer.opacity = m.shown;
+                m.target->PushLayer(layer, nullptr);
+            }
+            DrawFilmControls(m);
+            if (m.shown < 1) {
+                m.target->PopLayer();
+            }
+        }
+        DrawPlayerSubtitles(m, m.shown);
+        if (!m.message.empty()) {
+            DrawPlayerNote(m, m.message, L"", m.width / 2, m.P(20),
+                           m.messageLevel);
+        }
+        if (m.full && m.shown > 0.5f) {
+            PlayerText(m, FileNameOf(m.Path()), m.bold.Get(),
+                       {m.P(22), m.P(12), m.width / 2 - m.P(130), m.P(44)},
+                       look.text);
+        }
+    }
+    m.brush.Reset();
+    m.target = nullptr;
+    if (!m.screen.End()) {
+        // The graphics card was reset, or its driver updated.
+        if (++m.resets > 2) {
+            m.hardware = false;
+        }
+        bool play = m.playing || m.wantPlay;
+        if (m.state == MediaPlayer::State::Ready) {
+            m.startAt = m.player.Time();
+        }
+        m.player.Close();
+        m.screen.Close();
+        m.playing = false;
+        m.wantPlay = play;
+        if (m.state == MediaPlayer::State::Preparing ||
+            m.state == MediaPlayer::State::Failed) {
+            m.screen.Open(m.window, m.hardware);
+        } else if (m.resets < 6) {
+            PlayerStart(m, m.source);
+        } else {
+            PlayerFail(m, L"The video can't be shown on this screen.");
+        }
+    }
+}
+
+bool FilmControlsWanted(const MediaPlayer& m) {
+    return m.busy || m.hot != PB_NONE || m.pressed != PB_NONE ||
+           (!m.playing && !m.wantPlay) || m.HasSongPicture() ||
+           m.state != MediaPlayer::State::Ready ||
+           GetTickCount64() - m.lastMoved < kViewerIdle;
+}
+
+void OnFilmBeat(MediaPlayer& m) {
+    ULONGLONG now = GetTickCount64();
+    m.frameWaiting |= m.player.HasNewFrame();
+    float wanted = FilmControlsWanted(m) ? 1.0f : 0.0f;
+    if (m.shown != wanted) {
+        float step = std::min<ULONGLONG>(now - m.shownAt, 40) /
+                     (wanted > m.shown ? 90.0f : 280.0f);
+        m.shown = wanted > m.shown ? std::min(1.0f, m.shown + step)
+                                   : std::max(0.0f, m.shown - step);
+        m.dirty = true;
+        m.awakeUntil = now + 200;
+    }
+    m.shownAt = now;
+    if (!IsIconic(m.window) &&
+        (m.dirty || (m.frameWaiting && !m.player.IsSeeking()))) {
+        DrawFilm(m);
+    }
+    m.beat.Done();
+    if (!m.playing && now > m.awakeUntil) {
+        m.beat.Stop();
+    }
+}
+
+void DrawSongBar(MediaPlayer& m, HDC dc) {
+    if (!PreparePlayerDrawing(m)) {
+        return;
+    }
+    if (!m.barTarget) {
+        D2D1_RENDER_TARGET_PROPERTIES about = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            96, 96);
+        if (FAILED(g_playerFactory->CreateDCRenderTarget(&about,
+                                                         m.barTarget.Put()))) {
+            return;
+        }
+        m.barTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+    RECT rc = {0, 0, m.width, m.height};
+    if (FAILED(m.barTarget->BindDC(dc, &rc))) {
+        return;
+    }
+    m.target = m.barTarget.Get();
+    m.target->BeginDraw();
+    m.hits.clear();
+    if (SUCCEEDED(m.target->CreateSolidColorBrush(ViewerColor(0xFFFFFF),
+                                                  m.brush.Put()))) {
+        auto color = [](COLORREF from, float opacity = 1) {
+            return D2D1::ColorF(GetRValue(from) / 255.0f, GetGValue(from) / 255.0f,
+                                GetBValue(from) / 255.0f, opacity);
+        };
+        UINT front = g.dark ? 0xFFFFFF : 0x000000;
+        PlayerLook look = {color(g.colors.text),
+                           color(g.colors.subtle),
+                           color(g.colors.accent),
+                           g.dark ? ViewerColor(0x06202E) : ViewerColor(0xFFFFFF),
+                           ViewerColor(front, 0.1f),
+                           ViewerColor(front, 0.24f)};
+        int w = m.width, y = m.height / 2;
+        auto cell = [&](int x) {
+            return RECT{x, y - m.P(17), x + m.P(34), y + m.P(17)};
+        };
+        bool roomy = w >= m.P(900);
+        int titleWidth = roomy ? m.P(220) : m.P(130);
+        DrawPlayerArt(m, {m.P(12), y - m.P(26), m.P(64), y + m.P(26)}, look);
+        std::wstring status = PlayerStatus(m);
+        std::wstring below = !status.empty() ? status : m.about.artist;
+        RECT title = {m.P(76), y - m.P(21), m.P(76) + titleWidth, y};
+        if (below.empty() || m.state == MediaPlayer::State::Failed) {
+            OffsetRect(&title, 0, m.P(11));
+        }
+        PlayerText(m, PlayerTitle(m), m.bold.Get(), title, look.text);
+        bool failed = m.state == MediaPlayer::State::Failed;
+        int x = m.P(76) + titleWidth + m.P(14);
+        int right = w - m.P(10) - m.P(34);
+        PlayerIcon(m, PB_CLOSE, kGlyphClose, cell(right), look);
+        if (failed) {
+            // The room for the time says what's wrong instead.
+            if (m.needsTool) {
+                RECT button = {right - m.P(130), y - m.P(16), right - m.P(12),
+                               y + m.P(16)};
+                PlayerBox(m, button, m.P(7), look.accent);
+                PlayerText(m, L"Get FFmpeg", m.bold.Get(), button, look.onAccent,
+                           DWRITE_TEXT_ALIGNMENT_CENTER);
+                m.hits.emplace_back(PB_TOOL, button);
+                right = button.left;
+            }
+            PlayerText(m, status, m.text.Get(), {x, y - m.P(16), right, y + m.P(16)},
+                       look.text);
+        } else {
+            PlayerText(m, below, m.smallText.Get(),
+                       {title.left, y, title.right, y + m.P(20)}, look.quiet);
+            bool wraps = m.repeat == 1;
+            PlayerIcon(m, PB_PREVIOUS, kGlyphSkipBack, cell(x), look);
+            PlayerRound(m, {x + m.P(60), y}, m.P(20), look);
+            PlayerIcon(m, PB_NEXT, kGlyphSkipNext, cell(x + m.P(86)), look, false,
+                       wraps || PlayerNeighbor(m, 1) >= 0);
+            x += m.P(130);
+            if (roomy) {
+                right -= m.P(98);
+                PlayerSlider(m, PB_VOLUME,
+                             {right, y - m.P(14), right + m.P(84), y + m.P(14)},
+                             m.muted ? 0 : m.volume, look);
+            }
+            right -= m.P(38);
+            PlayerIcon(m, PB_MUTE, PlayerVolumeGlyph(m), cell(right), look);
+            right -= m.P(38);
+            PlayerIcon(m, PB_REPEAT,
+                       m.repeat == 2 ? kGlyphRepeatOne : kGlyphRepeatAll,
+                       cell(right), look, m.repeat != 0);
+            right -= m.P(38);
+            PlayerIcon(m, PB_SHUFFLE, kGlyphShuffle, cell(right), look, m.shuffle);
+            int clock = m.P(m.length >= 3600 ? 60 : 42);
+            double time = PlayerTime(m);
+            PlayerText(m, PlayerClock(time), m.smallText.Get(),
+                       {x, y - m.P(12), x + clock, y + m.P(12)}, look.quiet,
+                       DWRITE_TEXT_ALIGNMENT_TRAILING);
+            PlayerText(m, PlayerClock(m.length), m.smallText.Get(),
+                       {right - m.P(8) - clock, y - m.P(12), right - m.P(8),
+                        y + m.P(12)},
+                       look.quiet);
+            RECT seek = {x + clock + m.P(14), y - m.P(14),
+                         right - m.P(22) - clock, y + m.P(14)};
+            if (seek.right - seek.left > m.P(30)) {
+                PlayerSlider(m, PB_SEEK, seek, m.length > 0 ? time / m.length : 0,
+                             look);
+            }
+        }
+    }
+    if (m.target->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+        m.barTarget.Reset();
+        InvalidateRect(m.window, nullptr, FALSE);
+    }
+    m.brush.Reset();
+    m.target = nullptr;
+}
+
+void PaintSongBar(MediaPlayer& m) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(m.window, &ps);
+    RECT rc;
+    GetClientRect(m.window, &rc);
+    m.width = rc.right;
+    m.height = rc.bottom;
+    if (m.width > 0 && m.height > 0) {
+        GlassPaint paint(dc, m.window, rc);
+        paint.picture = {m.P(12), m.height / 2 - m.P(26), m.P(64),
+                         m.height / 2 + m.P(26)};
+        HDC memory = CreateCompatibleDC(dc);
+        HBITMAP bitmap = nullptr;
+        HGDIOBJ old = nullptr;
+        HDC to = paint.dc;
+        if (to == dc) {
+            bitmap = CreateCompatibleBitmap(dc, m.width, m.height);
+            old = SelectObject(memory, bitmap);
+            to = memory;
+        }
+        FillGlass(to, m.window, rc, g.barBrush);
+        FillLine(to, m.window, {0, 0, rc.right, std::max(1, S(1))},
+                 g.colors.border);
+        DrawSongBar(m, to);
+        if (bitmap) {
+            BitBlt(dc, 0, 0, m.width, m.height, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, old);
+            DeleteObject(bitmap);
+        }
+        DeleteDC(memory);
+    }
+    EndPaint(m.window, &ps);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Buttons, keys and the mouse
+
+void SetFilmFull(MediaPlayer& m, bool full) {
+    if (!m.film || m.full == full) {
+        return;
+    }
+    m.full = full;
+    LONG_PTR style = GetWindowLongPtrW(m.window, GWL_STYLE);
+    if (full) {
+        GetWindowPlacement(m.window, &m.before);
+        MONITORINFO monitor = {sizeof(monitor)};
+        GetMonitorInfoW(MonitorFromWindow(m.window, MONITOR_DEFAULTTONEAREST),
+                        &monitor);
+        const RECT& rc = monitor.rcMonitor;
+        SetWindowLongPtrW(m.window, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
+        SetWindowPos(m.window, HWND_TOP, rc.left, rc.top, rc.right - rc.left,
+                     rc.bottom - rc.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    } else {
+        SetWindowLongPtrW(m.window, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(m.window, &m.before);
+        SetWindowPos(m.window, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+    m.lastMoved = GetTickCount64();
+    PlayerWake(m);
+}
+
+void SetPlayerSpeed(MediaPlayer& m, double speed) {
+    m.speed = std::clamp(speed, 0.25, 2.0);
+    m.player.SetSpeed(m.speed);
+    PlayerSay(m, L"Speed " + PlayerSpeedText(m.speed));
+}
+
+// Above the button. 0 if nothing was chosen, or the player is gone.
+UINT TrackPlayerMenu(MediaPlayer& m, HMENU menu, int button) {
+    POINT pt = {m.width / 2, m.height / 2};
+    for (const auto& hit : m.hits) {
+        if (hit.first == button) {
+            pt = {hit.second.left, hit.second.top - m.P(6)};
+        }
+    }
+    HWND window = m.window;
+    ClientToScreen(window, &pt);
+    m.busy = true;
+    UINT command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, window,
+        nullptr);
+    DestroyMenu(menu);
+    MediaPlayer* still = PlayerOf(window);
+    if (!still) {
+        return 0;
+    }
+    still->busy = false;
+    still->lastMoved = GetTickCount64();
+    PlayerWake(*still);
+    return command;
+}
+
+void ShowPlayerSpeeds(MediaPlayer& m) {
+    static const double kSpeeds[] = {0.5, 0.75, 1, 1.25, 1.5, 1.75, 2};
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kSpeeds)); i++) {
+        AppendMenuItem(menu, 1 + i, PlayerSpeedText(kSpeeds[i]).c_str(),
+                       m.speed == kSpeeds[i]);
+    }
+    if (UINT command = TrackPlayerMenu(m, menu, PB_SPEED)) {
+        SetPlayerSpeed(m, kSpeeds[command - 1]);
+    }
+}
+
+void ShowPlayerSubtitles(MediaPlayer& m) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuItem(menu, 1, L"Off", m.textChosen < 0);
+    int number = 0;
+    auto label = [](std::wstring text) {
+        for (size_t at = 0; (at = text.find(L'&', at)) != std::wstring::npos;
+             at += 2) {
+            text.insert(at, 1, L'&');
+        }
+        return text;
+    };
+    for (const std::wstring& file : m.textFiles) {
+        AppendMenuItem(menu, 2 + number, label(FileNameOf(file)).c_str(),
+                       m.textChosen == number);
+        number++;
+    }
+    int inside = 0;
+    for (const subtitles::Track& track : m.about.tracks) {
+        std::wstring name = L"In the video, " + std::to_wstring(++inside);
+        if (!track.name.empty() && track.name != L"und") {
+            name += L" (" + label(track.name) + L")";
+        }
+        AppendMenuItem(menu, 2 + number, name.c_str(), m.textChosen == number);
+        number++;
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 1000, L"Choose a file...");
+    HWND window = m.window;
+    UINT command = TrackPlayerMenu(m, menu, PB_SUBTITLES);
+    if (command == 1000) {
+        ComPtr<IFileOpenDialog> dialog;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
+                                    IID_PPV_ARGS(dialog.Put())))) {
+            return;
+        }
+        COMDLG_FILTERSPEC kinds[] = {{L"Subtitles", L"*.srt;*.vtt"}};
+        dialog->SetFileTypes(1, kinds);
+        if (ComPtr<IShellItem> folder = ItemFromPath(FolderOf(m.Path()))) {
+            dialog->SetFolder(folder.Get());
+        }
+        m.busy = true;
+        std::shared_ptr<PlayerJob> job = m.job;
+        HRESULT hr = dialog->Show(window);
+        MediaPlayer* still = PlayerOf(window);
+        if (!still) {
+            return;
+        }
+        still->busy = false;
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(hr) && still->job == job &&
+            SUCCEEDED(dialog->GetResult(item.Put()))) {
+            still->textFiles.push_back(FileSystemPath(item.Get()));
+            ChoosePlayerText(*still,
+                             static_cast<int>(still->textFiles.size()) - 1);
+        }
+    } else if (command) {
+        ChoosePlayerText(m, static_cast<int>(command) - 2);
+    }
+}
+
+void GetPlayerTool(MediaPlayer& m) {
+    HWND window = m.window;
+    SetFilmFull(m, false);
+    m.busy = true;
+    std::wstring ffmpeg = GetFfmpeg();
+    if (MediaPlayer* still = PlayerOf(window)) {
+        still->busy = false;
+        if (!ffmpeg.empty()) {
+            PlayerOpen(*still, true);
+        }
+    }
+}
+
+// The player may be gone after this.
+void RunPlayerButton(MediaPlayer& m, int button) {
+    switch (button) {
+        case PB_PLAY: PlayerToggle(m); break;
+        case PB_PREVIOUS: PlayerStep(m, -1); break;
+        case PB_NEXT: PlayerStep(m, 1); break;
+        case PB_BACK: PlayerSkip(m, -10); break;
+        case PB_FORWARD: PlayerSkip(m, 30); break;
+        case PB_MUTE: PlayerMute(m); break;
+        case PB_SPEED: ShowPlayerSpeeds(m); break;
+        case PB_SUBTITLES: ShowPlayerSubtitles(m); break;
+        case PB_REPEAT:
+            // A video on its own has no others to go on to.
+            m.repeat = m.film && !m.chosen ? (m.repeat ? 0 : 2)
+                                           : (m.repeat + 1) % 3;
+            RedrawPlayer(m);
+            break;
+        case PB_SHUFFLE:
+            m.shuffle = !m.shuffle;
+            OrderPlayer(m);
+            RedrawPlayer(m);
+            break;
+        case PB_FULL: SetFilmFull(m, !m.full); break;
+        case PB_TOOL: GetPlayerTool(m); break;
+        case PB_TRIM:
+            if (!m.alone && PlayableKind(m.Path()) == ConvertKind::Video) {
+                std::wstring path = m.Path();
+                Pane* pane = m.pane;
+                DestroyWindow(m.window);
+                SetForegroundWindow(g.main);
+                TrimOneVideo(pane, path);
+            }
+            break;
+        case PB_CLOSE: SendMessageW(m.window, WM_CLOSE, 0, 0); break;
+    }
+}
+
+bool OnFilmKey(MediaPlayer& m, WPARAM key, bool repeated) {
+    if (IsKeyDown(VK_MENU)) {
+        if (key == VK_RETURN && !repeated) {
+            SetFilmFull(m, !m.full);
+            return true;
+        }
+        return false;
+    }
+    bool ctrl = IsKeyDown(VK_CONTROL);
+    m.lastMoved = GetTickCount64();
+    switch (key) {
+        case VK_LEFT:
+            PlayerSkip(m, IsKeyDown(VK_SHIFT) ? -5 : -10);
+            return true;
+        case VK_RIGHT:
+            PlayerSkip(m, IsKeyDown(VK_SHIFT) ? 5 : 30);
+            return true;
+        case VK_UP: SetPlayerVolume(m, m.volume + 0.05); return true;
+        case VK_DOWN: SetPlayerVolume(m, m.volume - 0.05); return true;
+        case VK_HOME: PlayerSeek(m, 0); return true;
+    }
+    if (repeated || ctrl) {
+        return false;
+    }
+    switch (key) {
+        case VK_SPACE:
+        case 'K': PlayerToggle(m); return true;
+        case VK_ESCAPE:
+            if (m.full) {
+                SetFilmFull(m, false);
+            } else {
+                SendMessageW(m.window, WM_CLOSE, 0, 0);
+            }
+            return true;
+        case 'F':
+        case VK_F11:
+        case VK_RETURN: SetFilmFull(m, !m.full); return true;
+        case 'M': PlayerMute(m); return true;
+        case 'R': RunPlayerButton(m, PB_REPEAT); return true;
+        case 'N':
+        case VK_NEXT: PlayerStep(m, 1); return true;
+        case 'P':
+        case VK_PRIOR: PlayerStep(m, -1); return true;
+        case 'T': RunPlayerButton(m, PB_TRIM); return true;
+        case VK_OEM_4: SetPlayerSpeed(m, m.speed - 0.25); return true;
+        case VK_OEM_6: SetPlayerSpeed(m, m.speed + 0.25); return true;
+        case 'C': {
+            // Each in turn, then off
+            int count = static_cast<int>(m.textFiles.size() +
+                                         m.about.tracks.size());
+            if (count == 0) {
+                PlayerSay(m, L"This video has no subtitles");
+            } else {
+                int next = m.textChosen + 1 < count ? m.textChosen + 1 : -1;
+                PlayerSay(m, next < 0 ? L"Subtitles off" : L"Subtitles on");
+                ChoosePlayerText(m, next);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+int PlayerHit(const MediaPlayer& m, POINT pt) {
+    if (m.film && m.shown < 0.3f) {
+        return PB_NONE;
+    }
+    for (size_t i = m.hits.size(); i-- > 0;) {
+        if (PtInRect(&m.hits[i].second, pt)) {
+            return m.hits[i].first;
+        }
+    }
+    return PB_NONE;
+}
+
+void DragPlayer(MediaPlayer& m, int x) {
+    for (const auto& [button, rc] : m.hits) {
+        if (button != m.pressed) {
+            continue;
+        }
+        double at = std::clamp((x - rc.left) /
+                                   static_cast<double>(std::max(1L, rc.right - rc.left)),
+                               0.0, 1.0);
+        if (button == PB_VOLUME) {
+            SetPlayerVolume(m, at);
+        } else if (button == PB_SEEK && m.length > 0 &&
+                   m.state == MediaPlayer::State::Ready) {
+            m.dragTo = at * m.length;
+            if (m.film && !m.player.IsSeeking()) {
+                PlayerSeek(m, m.dragTo);  // Shows it on the way
+            }
+            RedrawPlayer(m);
+        }
+        return;
+    }
+}
+
+void SavePlayerSettings(const MediaPlayer& m) {
+    if (g.iniPath.empty() || !EnsureUnicodeIni(g.iniPath)) {
+        return;
+    }
+    WriteIniInt(L"PlayerVolume", static_cast<int>(std::lround(m.volume * 100)));
+    if (!m.film) {
+        WriteIniInt(L"PlayerRepeat", m.repeat);
+        WriteIniInt(L"PlayerShuffle", m.shuffle ? 1 : 0);
+        return;
+    }
+    WINDOWPLACEMENT wp = m.before;
+    if (m.full || GetWindowPlacement(m.window, &wp)) {
+        WriteIniInt(L"PlayerLeft", wp.rcNormalPosition.left);
+        WriteIniInt(L"PlayerTop", wp.rcNormalPosition.top);
+        WriteIniInt(L"PlayerRight", wp.rcNormalPosition.right);
+        WriteIniInt(L"PlayerBottom", wp.rcNormalPosition.bottom);
+        WriteIniInt(L"PlayerMaximized", wp.showCmd == SW_SHOWMAXIMIZED);
+    }
+}
+
+void SetPlayerHot(MediaPlayer& m, int hot) {
+    if (m.hot != hot) {
+        m.hot = hot;
+        m.hotSince = GetTickCount64();
+        if (!m.film) {
+            SendMessageW(g.tooltip, TTM_POP, 0, 0);
+        }
+        RedrawPlayer(m);
+    }
+}
+
+void PlayFromOutside(MediaPlayer& m, const std::wstring& path);
+
+LRESULT CALLBACK PlayerProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (uMsg == kPlayerNews) {
+        std::unique_ptr<PlayerNews> news(reinterpret_cast<PlayerNews*>(lParam));
+        if (MediaPlayer* m = PlayerOf(hWnd)) {
+            TakePlayerNews(*m, *news);
+        }
+        return 0;
+    }
+    MediaPlayer* found = PlayerOf(hWnd);
+    if (!found) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    MediaPlayer& m = *found;
+    switch (uMsg) {
+        case WM_PAINT:
+            if (m.film) {
+                ValidateRect(hWnd, nullptr);
+                DrawFilm(m);
+            } else {
+                PaintSongBar(m);
+            }
+            return 0;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_SIZE:
+            if (m.film && wParam != SIZE_MINIMIZED) {
+                DrawFilm(m);  // Now, or it lags behind the window's edge
+            } else if (!m.film) {
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_GETMINMAXINFO:
+            if (m.film) {
+                reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {
+                    m.P(480), m.P(320)};
+                return 0;
+            }
+            break;
+
+        case WM_DPICHANGED:
+            if (m.film) {
+                m.dpi = HIWORD(wParam);
+                m.text.Reset();
+                auto* rc = reinterpret_cast<RECT*>(lParam);
+                SetWindowPos(hWnd, nullptr, rc->left, rc->top,
+                             rc->right - rc->left, rc->bottom - rc->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                return 0;
+            }
+            break;
+
+        case kPlayerEvent:
+            OnPlayerEvent(m, static_cast<DWORD>(wParam), lParam);
+            return 0;
+
+        case kPlayerBeat:
+            OnFilmBeat(m);
+            return 0;
+
+        case WM_TIMER: {
+            ULONGLONG now = GetTickCount64();
+            if (!m.message.empty() && now > m.messageUntil) {
+                m.message.clear();
+                RedrawPlayer(m);
+            }
+            if (m.length <= 0 && m.state == MediaPlayer::State::Ready) {
+                m.length = m.player.Length();
+            }
+            if (m.film) {
+                bool wanted = FilmControlsWanted(m);
+                bool tipDue = m.hot > PB_NONE && now - m.hotSince < 900;
+                if (wanted != (m.shown > 0) || tipDue ||
+                    (m.playing && m.shown > 0)) {
+                    PlayerWake(m);
+                }
+                if (m.playing && !m.lines.empty()) {
+                    m.dirty = true;
+                }
+                POINT pt;
+                GetCursorPos(&pt);
+                if (!wanted && m.shown == 0 && GetForegroundWindow() == hWnd &&
+                    WindowFromPoint(pt) == hWnd) {
+                    ScreenToClient(hWnd, &pt);
+                    RECT rc;
+                    GetClientRect(hWnd, &rc);
+                    if (PtInRect(&rc, pt)) {
+                        SetCursor(nullptr);
+                    }
+                }
+            } else if (m.playing) {
+                if (m.player.HasNewFrame()) {
+                    // A song with a moving picture waits for someone to take it.
+                    BYTE pixels[16 * 16 * 4];
+                    m.player.CopyFrame({16, 16}, pixels);
+                }
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEACTIVATE:
+            if (!m.film) {
+                return MA_NOACTIVATE;  // The keyboard stays with the pane
+            }
+            break;
+
+        case WM_MOUSEMOVE: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (pt.x == m.mouse.x && pt.y == m.mouse.y) {
+                return 0;  // Windows also sends this when nothing moved
+            }
+            m.mouse = pt;
+            m.lastMoved = GetTickCount64();
+            if (m.pressed == PB_SEEK || m.pressed == PB_VOLUME) {
+                DragPlayer(m, pt.x);
+                return 0;
+            }
+            int hit = PlayerHit(m, pt);
+            SetPlayerHot(m, hit);
+            if (m.shown < 1 || hit == PB_SEEK) {
+                PlayerWake(m);
+            }
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hWnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            m.mouse = {-1, -1};
+            SetPlayerHot(m, PB_NONE);
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(m.film && m.shown == 0 && !FilmControlsWanted(m)
+                              ? nullptr
+                              : LoadCursorW(nullptr, m.hot > PB_NONE ? IDC_HAND
+                                                                     : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            m.mouse = pt;
+            m.lastMoved = GetTickCount64();
+            int hit = PlayerHit(m, pt);
+            if (hit > PB_NONE) {
+                m.pressed = hit;
+                SetCapture(hWnd);
+                DragPlayer(m, pt.x);
+                RedrawPlayer(m);
+            } else if (m.film && hit == PB_NONE) {
+                PlayerToggle(m);  // A double-click puts this back
+                if (uMsg == WM_LBUTTONDBLCLK) {
+                    SetFilmFull(m, !m.full);
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            int pressed = m.pressed;
+            if (pressed == PB_SEEK && m.dragTo >= 0) {
+                double to = m.dragTo;
+                m.dragTo = -1;
+                PlayerSeek(m, to);
+            }
+            m.pressed = PB_NONE;
+            if (GetCapture() == hWnd) {
+                ReleaseCapture();
+            }
+            RedrawPlayer(m);
+            if (pressed > PB_NONE && PlayerHit(m, pt) == pressed) {
+                RunPlayerButton(m, pressed);
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED:
+            m.pressed = PB_NONE;
+            m.dragTo = -1;
+            return 0;
+
+        case WM_MBUTTONUP:
+            PlayerToggle(m);
+            m.lastMoved = GetTickCount64();
+            return 0;
+
+        case WM_XBUTTONUP:
+            PlayerStep(m, GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? -1 : 1);
+            return TRUE;
+
+        case WM_MOUSEWHEEL: {
+            double turns = GET_WHEEL_DELTA_WPARAM(wParam) /
+                           static_cast<double>(WHEEL_DELTA);
+            if (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) {
+                PlayerSkip(m, turns * 5);
+            } else {
+                SetPlayerVolume(m, m.volume + turns * 0.05);
+            }
+            return 0;
+        }
+
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            if (m.film && OnFilmKey(m, wParam, lParam & 0x40000000)) {
+                return 0;
+            }
+            break;
+
+        case WM_SYSCHAR:
+            if (wParam == VK_RETURN) {
+                return 0;  // No beep for Alt+Enter
+            }
+            break;
+
+        case WM_HOTKEY:
+            switch (wParam) {
+                case VK_MEDIA_PLAY_PAUSE: PlayerToggle(m); break;
+                case VK_MEDIA_NEXT_TRACK: PlayerStep(m, 1); break;
+                case VK_MEDIA_PREV_TRACK: PlayerStep(m, -1); break;
+                case VK_MEDIA_STOP: PlayerPause(m); break;
+            }
+            return 0;
+
+        case WM_NOTIFY: {
+            auto* header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->code == TTN_GETDISPINFOW) {
+                auto* info = reinterpret_cast<NMTTDISPINFOW*>(lParam);
+                std::wstring tip = PlayerTip(m).first;
+                lstrcpynW(info->szText, tip.c_str(), ARRAYSIZE(info->szText));
+                info->lpszText = info->szText;
+                return 0;
+            }
+            break;
+        }
+
+        case WM_COPYDATA: {
+            // Another DualPane was started to play this.
+            auto* data = reinterpret_cast<COPYDATASTRUCT*>(lParam);
+            if (m.alone && data->dwData == kPlayThis && data->lpData &&
+                data->cbData >= 2 && data->cbData < 100000) {
+                std::wstring path(static_cast<PCWSTR>(data->lpData),
+                                  data->cbData / sizeof(WCHAR));
+                PlayFromOutside(m, path);
+                return TRUE;
+            }
+            return FALSE;
+        }
+
+        case WM_CLOSE:
+            DestroyWindow(hWnd);
+            return 0;
+
+        case WM_DESTROY: {
+            KillTimer(hWnd, kPlayerTimer);
+            m.beat.Stop();
+            SavePlayerSettings(m);
+            PlayerLetGo(m);
+            m.screen.Close();
+            bool film = m.film, alone = m.alone;
+            bool front = GetForegroundWindow() == hWnd;
+            (film ? g_film : g_song).reset();
+            UpdatePlayerSystem();
+            if (alone) {
+                PostQuitMessage(0);
+            } else if (!film) {
+                TOOLINFOW tool = {sizeof(tool)};
+                tool.hwnd = hWnd;
+                SendMessageW(g.tooltip, TTM_DELTOOLW, 0,
+                             reinterpret_cast<LPARAM>(&tool));
+                if (g.panes[0] && g.panes[1]) {
+                    LayoutMain();
+                    PlaceConvertPanel();
+                    PlaceSortNote();
+                }
+            } else if (front) {
+                SetForegroundWindow(g.main);
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Opening files
+
+int SongBarHeight() { return g_song ? S(kPlayerBarHeight) : 0; }
+
+void PlaceSongBar(int width, int height) {
+    if (g_song) {
+        g_song->dpi = static_cast<int>(g.dpi);
+        g_song->text.Reset();
+        int bar = SongBarHeight();
+        SetWindowPos(g_song->window, nullptr, 0, height - bar, width, bar,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        TOOLINFOW tool = {sizeof(tool)};
+        tool.hwnd = g_song->window;
+        tool.rect = {0, 0, width, bar};
+        SendMessageW(g.tooltip, TTM_NEWTOOLRECTW, 0,
+                     reinterpret_cast<LPARAM>(&tool));
+        InvalidateRect(g_song->window, nullptr, FALSE);
+    }
+}
+
+bool PlayPaths(Pane* pane, std::vector<std::wstring> paths, int current,
+               bool film, bool chosen) {
+    std::unique_ptr<MediaPlayer>& slot = film ? g_film : g_song;
+    bool fresh = !slot;
+    if (fresh) {
+        static bool registered = [] {
+            WNDCLASSEXW wc = {sizeof(wc)};
+            wc.style = CS_DBLCLKS;
+            wc.lpfnWndProc = PlayerProc;
+            wc.hInstance = g.instance;
+            wc.hIcon = LoadIconW(g.instance, MAKEINTRESOURCEW(1));
+            wc.lpszClassName = kPlayerClass;
+            bool ok = RegisterClassExW(&wc) != 0;
+            wc.style = 0;
+            wc.lpszClassName = kPlayerBarClass;
+            return RegisterClassExW(&wc) != 0 && ok;
+        }();
+        if (!registered) {
+            return false;
+        }
+        auto made = std::make_unique<MediaPlayer>();
+        made->film = film;
+        made->alone = !g.main;
+        made->volume = std::clamp(ReadIniInt(L"PlayerVolume", 80), 0, 100) / 100.0;
+        if (!film) {
+            made->repeat = std::clamp(ReadIniInt(L"PlayerRepeat", 0), 0, 2);
+            made->shuffle = ReadIniInt(L"PlayerShuffle", 0) != 0;
+        }
+        if (film) {
+            HMONITOR screen =
+                g.main ? MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST)
+                       : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+            MONITORINFO monitor = {sizeof(monitor)};
+            GetMonitorInfoW(screen, &monitor);
+            const RECT& work = monitor.rcWork;
+            int width = (work.right - work.left) * 72 / 100;
+            int height = (work.bottom - work.top) * 76 / 100;
+            int x = work.left + (work.right - work.left - width) / 2;
+            int y = work.top + (work.bottom - work.top - height) / 2;
+            made->window = CreateWindowExW(
+                0, kPlayerClass, kAppName, WS_OVERLAPPEDWINDOW, x, y, width,
+                height, nullptr, nullptr, g.instance, nullptr);
+        } else {
+            made->window = CreateWindowExW(
+                0, kPlayerBarClass, kAppName, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0,
+                0, g.main, nullptr, g.instance, nullptr);
+        }
+        if (!made->window) {
+            return false;
+        }
+        made->dpi = static_cast<int>(GetDpiForWindow(made->window));
+        slot = std::move(made);
+    }
+    MediaPlayer& m = *slot;
+    m.pane = pane;
+    m.paths = std::move(paths);
+    m.current = current;
+    m.chosen = chosen;
+    if (film && !chosen && m.repeat == 1) {
+        m.repeat = 0;
+    }
+    OrderPlayer(m);
+    if (fresh) {
+        SetTimer(m.window, kPlayerTimer, 200, nullptr);
+        if (film) {
+            BOOL dark = TRUE;
+            DwmSetWindowAttribute(m.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                                  sizeof(dark));
+            AllowDarkModeForWindow(m.window, true);
+            if (m.alone) {
+                SetPropW(m.window, kPlayerAlone, reinterpret_cast<HANDLE>(1));
+            }
+            RECT saved = {ReadIniInt(L"PlayerLeft", 0), ReadIniInt(L"PlayerTop", 0),
+                          ReadIniInt(L"PlayerRight", 0),
+                          ReadIniInt(L"PlayerBottom", 0)};
+            WINDOWPLACEMENT wp = {sizeof(wp)};
+            GetWindowPlacement(m.window, &wp);
+            if (saved.right - saved.left >= 200 &&
+                saved.bottom - saved.top >= 150 &&
+                MonitorFromRect(&saved, MONITOR_DEFAULTTONULL)) {
+                wp.rcNormalPosition = saved;
+            }
+            wp.showCmd = ReadIniInt(L"PlayerMaximized", 0) ? SW_SHOWMAXIMIZED
+                                                           : SW_SHOWNORMAL;
+            m.before = wp;
+            PlayerOpen(m, true);
+            SetWindowPlacement(m.window, &wp);
+        } else {
+            TOOLINFOW tool = {sizeof(tool)};
+            tool.uFlags = TTF_SUBCLASS;
+            tool.hwnd = m.window;
+            tool.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(g.tooltip, TTM_ADDTOOLW, 0,
+                         reinterpret_cast<LPARAM>(&tool));
+            PlayerOpen(m, true);
+            LayoutMain();
+            ShowWindow(m.window, SW_SHOWNA);
+            PlaceConvertPanel();
+            PlaceSortNote();
+        }
+    } else {
+        PlayerOpen(m, true);
+    }
+    if (film) {
+        if (IsIconic(m.window)) {
+            ShowWindow(m.window, SW_RESTORE);
+        }
+        SetForegroundWindow(m.window);
+    }
+    UpdatePlayerSystem();
+    return true;
+}
+
+// Plays what's selected in the pane, and goes on with the others there. Space
+// again on the song that's playing pauses it. False if it isn't all videos or
+// music.
+bool PlaySelection(Pane* pane, bool toggles) {
+    ComPtr<IFolderView2> folderView;
+    int count = 0;
+    if (!pane || !pane->browser || pane->archive ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put()))) ||
+        FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count))) {
+        return false;
+    }
+    std::vector<std::wstring> selected = SelectedPaths(pane);
+    if (selected.empty() ||
+        !std::all_of(selected.begin(), selected.end(),
+                     [](const std::wstring& path) {
+                         return PlayableKind(path) != ConvertKind::None &&
+                                !IsFolderPath(path);
+                     })) {
+        return false;
+    }
+    ConvertKind kind = PlayableKind(selected[0]);
+    bool film = kind == ConvertKind::Video;
+    if (toggles && !film && g_song && selected.size() == 1 &&
+        g_song->Path() == selected[0]) {
+        PlayerToggle(*g_song);
+        return true;
+    }
+    bool several = selected.size() > 1;
+    std::set<std::wstring> only(selected.begin(), selected.end());
+    std::vector<std::wstring> paths;
+    int first = -1;
+    for (int i = 0; i < count; i++) {
+        ComPtr<IShellItem> item;
+        if (FAILED(folderView->GetItem(i, IID_PPV_ARGS(item.Put())))) {
+            continue;
+        }
+        std::wstring path = FileSystemPath(item.Get());
+        bool isSelected = only.count(path) != 0;
+        if (path.empty() || (several && !isSelected) ||
+            ConvertKindOf(path) != kind || PlayableKind(path) != kind ||
+            IsFolderPath(path)) {
+            continue;
+        }
+        if (isSelected && first < 0) {
+            first = static_cast<int>(paths.size());
+        }
+        paths.push_back(std::move(path));
+    }
+    return first >= 0 && PlayPaths(pane, std::move(paths), first, film, several);
+}
+
+// For double-clicking and Enter
+bool PlayInstead(Pane* pane) { return g_playHere && PlaySelection(pane, false); }
+
+bool IsPlayerWindow(HWND window) { return g_film && g_film->window == window; }
+
+void ClosePlayers() {
+    for (auto* player : {&g_film, &g_song}) {
+        if (*player) {
+            DestroyWindow((*player)->window);
+        }
+    }
+}
+
+// Before these are deleted or moved: a file that's playing can't be.
+void StopPlaying(const std::vector<std::wstring>& paths) {
+    for (auto* player : {&g_film, &g_song}) {
+        for (const std::wstring& path : paths) {
+            if (!*player || path.empty()) {
+                break;
+            }
+            const std::wstring& playing = (*player)->Path();
+            if (_wcsnicmp(playing.c_str(), path.c_str(), path.size()) == 0 &&
+                (playing.size() == path.size() || playing[path.size()] == L'\\')) {
+                DestroyWindow((*player)->window);
+            }
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Files opened from other apps
+
+// The others of its kind in the folder, in File Explorer's order of names
+void PlayFromOutside(MediaPlayer& m, const std::wstring& path);
+
+bool PlayWithNeighbors(const std::wstring& path) {
+    ConvertKind kind = PlayableKind(path);
+    if (kind == ConvertKind::None || !FileExists(path) || IsFolderPath(path)) {
+        return false;
+    }
+    std::vector<std::wstring> paths;
+    std::wstring folder = FolderOf(path);
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW((folder + L"\\*").c_str(), &found);
+    if (search != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(found.dwFileAttributes &
+                  (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN)) &&
+                ConvertKindOf(found.cFileName) == kind &&
+                PlayableKind(folder + L"\\" + found.cFileName) == kind) {
+                paths.push_back(folder + L"\\" + found.cFileName);
+            }
+        } while (FindNextFileW(search, &found));
+        FindClose(search);
+    }
+    std::sort(paths.begin(), paths.end(),
+              [](const std::wstring& a, const std::wstring& b) {
+                  return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
+              });
+    auto same = std::find_if(paths.begin(), paths.end(),
+                             [&](const std::wstring& other) {
+                                 return _wcsicmp(other.c_str(), path.c_str()) == 0;
+                             });
+    if (same == paths.end()) {
+        paths = {path};
+        same = paths.begin();
+    }
+    int current = static_cast<int>(same - paths.begin());
+    // Music goes on to the next song; a video stops at its end.
+    return PlayPaths(nullptr, std::move(paths), current, true,
+                     kind == ConvertKind::Sound);
+}
+
+void PlayFromOutside(MediaPlayer&, const std::wstring& path) {
+    PlayWithNeighbors(path);
+}
+
+// `DualPane.exe --play "file"`, or a video or song dropped on DualPane.exe:
+// plays it without showing the panes. False if that wasn't asked.
+bool RunPlayerAlone() {
+    int argc = 0;
+    PWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring path;
+    if (argv && argc >= 3 && wcscmp(argv[1], L"--play") == 0) {
+        path = argv[2];
+    } else if (argv && argc == 2 &&
+               PlayableKind(argv[1]) != ConvertKind::None &&
+               !IsFolderPath(argv[1])) {
+        path = argv[1];
+    }
+    LocalFree(argv);
+    if (path.empty()) {
+        return false;
+    }
+    WCHAR whole[4096] = {};
+    DWORD length =
+        GetFullPathNameW(path.c_str(), ARRAYSIZE(whole), whole, nullptr);
+    if (length && length < ARRAYSIZE(whole)) {
+        path = whole;
+    }
+    HWND open = FindWindowW(kPlayerClass, nullptr);
+    while (open && !GetPropW(open, kPlayerAlone)) {
+        open = FindWindowExW(nullptr, open, kPlayerClass, nullptr);
+    }
+    if (open) {
+        DWORD process = 0;
+        GetWindowThreadProcessId(open, &process);
+        AllowSetForegroundWindow(process);
+        COPYDATASTRUCT data = {
+            kPlayThis, static_cast<DWORD>(path.size() * sizeof(WCHAR)),
+            path.data()};
+        DWORD_PTR taken = FALSE;
+        if (SendMessageTimeoutW(open, WM_COPYDATA, 0,
+                                reinterpret_cast<LPARAM>(&data),
+                                SMTO_ABORTIFHUNG, 3000, &taken) &&
+            taken) {
+            return true;
+        }
+    }
+    CleanPlayerTemp();
+    if (!PlayWithNeighbors(path)) {
+        ShowMessage(L"This file can't be played",
+                    L"\"" + ShortName(FileNameOf(path), 60) +
+                        L"\" isn't there, or isn't a video or music.",
+                    {{kGlyphClose, L"Close"}});
+        return true;
+    }
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return true;
+}
+
+// Offers DualPane in Windows' settings for default apps. Only when asked: a
+// portable app doesn't leave anything in the registry otherwise.
+constexpr WCHAR kPlayerKind[] = L"Software\\Classes\\DualPane.Media";
+constexpr WCHAR kPlayerAbilities[] = L"Software\\DualPane\\Capabilities";
+constexpr WCHAR kRegisteredApps[] = L"Software\\RegisteredApplications";
+
+std::wstring ReadUserKey(const std::wstring& key, PCWSTR name) {
+    WCHAR value[2048] = {};
+    DWORD size = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_SZ,
+                        nullptr, value, &size) == ERROR_SUCCESS
+               ? value
+               : L"";
+}
+
+bool IsRegisteredPlayer() {
+    return !ReadUserKey(kRegisteredApps, kAppName).empty();
+}
+
+bool RegisterPlayer(bool on) {
+    if (!on) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegisteredApps, kAppName);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DualPane");
+        RegDeleteTreeW(HKEY_CURRENT_USER, kPlayerKind);
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+        return true;
+    }
+    bool ok = true;
+    auto write = [&](const std::wstring& key, PCWSTR name,
+                     const std::wstring& value) {
+        ok = RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_SZ,
+                             value.c_str(),
+                             static_cast<DWORD>((value.size() + 1) *
+                                                sizeof(WCHAR))) == ERROR_SUCCESS &&
+             ok;
+    };
+    std::wstring exe = ExePath();
+    std::wstring kind = kPlayerKind;
+    std::wstring abilities = kPlayerAbilities;
+    write(kind, nullptr, L"Video or music");
+    write(kind, L"FriendlyTypeName", L"Video or music");
+    write(kind + L"\\DefaultIcon", nullptr, exe + L",0");
+    write(kind + L"\\shell\\open\\command", nullptr,
+          L"\"" + exe + L"\" --play \"%1\"");
+    write(abilities, L"ApplicationName", kAppName);
+    write(abilities, L"ApplicationDescription",
+          L"Plays videos and music, and manages files in two panes");
+    for (PCWSTR type :
+         {L".mp4", L".m4v", L".mov", L".mkv", L".webm", L".avi", L".wmv",
+          L".flv", L".mpg", L".mpeg", L".mts", L".m2ts", L".3gp", L".3g2",
+          L".ogv", L".mp3", L".m4a", L".aac", L".wav", L".flac", L".ogg",
+          L".oga", L".opus", L".wma", L".aif", L".aiff"}) {
+        write(abilities + L"\\FileAssociations", type, L"DualPane.Media");
+    }
+    write(kRegisteredApps, kAppName, abilities);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return ok;
+}
+
+// If DualPane.exe was moved to another folder, Windows has to know. A second
+// copy leaves the first one's place alone.
+void KeepPlayerRegistered() {
+    if (!IsRegisteredPlayer()) {
+        return;
+    }
+    std::wstring command =
+        ReadUserKey(std::wstring(kPlayerKind) + L"\\shell\\open\\command", nullptr);
+    size_t end = command.find(L'"', 1);
+    if (end == std::wstring::npos || !FileExists(command.substr(1, end - 1))) {
+        RegisterPlayer(true);
+    }
+}
+
+void ChooseDefaultPlayer() {
+    if (IsRegisteredPlayer()) {
+        int choice = ShowMessage(
+            L"DualPane as Windows' player",
+            L"Windows offers DualPane for videos and music. In its settings, "
+            L"click \"Set default\", or choose DualPane for the kinds you want. "
+            L"If you remove DualPane from the list, Windows asks which app to "
+            L"use the next time you open one from another app.",
+            {{kGlyphPlay, L"Open Windows' settings"},
+             {kGlyphDelete, L"Remove from the list"},
+             {kGlyphClose, L"Close"}});
+        if (choice == 1) {
+            RegisterPlayer(false);
+        }
+        if (choice != 0) {
+            return;
+        }
+    } else {
+        if (ShowMessage(
+                L"Use DualPane for videos and music everywhere?",
+                L"Then they open in DualPane from File Explorer, your browser "
+                L"and other apps too. DualPane adds itself to Windows' list, and "
+                L"opens Windows' settings. Only you can choose the default there: "
+                L"click \"Set default\", or choose DualPane for the kinds you "
+                L"want.",
+                {{kGlyphPlay, L"Continue"}, {kGlyphClose, L"Not now"}}) != 0) {
+            return;
+        }
+        if (!RegisterPlayer(true)) {
+            ShowMessage(L"That didn't work",
+                        L"Windows didn't let DualPane add itself to its list.",
+                        {{kGlyphClose, L"Close"}});
+            return;
+        }
+    }
+    ShellExecuteW(g.main, L"open",
+                  L"ms-settings:defaultapps?registeredAppUser=DualPane", nullptr,
+                  nullptr, SW_SHOWNORMAL);
+}
+
 bool ActivateViewer() {
     if (!g_viewer || g_viewer->busy) {
         return false;
@@ -39296,7 +42109,7 @@ bool HandleViewerKeys(const MSG& msg) {
         (msg.hwnd != viewWindow && !IsChild(viewWindow, msg.hwnd))) {
         return false;
     }
-    return ShowViewer(pane);
+    return ShowViewer(pane) || PlaySelection(pane, true);
 }
 
 bool InFolderView(HWND window) {
@@ -39313,6 +42126,9 @@ bool InFolderView(HWND window) {
 bool HandleAppKeys(const MSG& msg) {
     if (g_viewer && msg.hwnd == g_viewer->window) {
         return false;  // It has its own
+    }
+    if (IsPlayerWindow(msg.hwnd)) {
+        return false;
     }
     if (HandleViewerKeys(msg)) {
         return true;
@@ -39391,6 +42207,9 @@ bool HandleAppKeys(const MSG& msg) {
         std::wstring file = SelectedArchive(pathPane);
         if (!file.empty()) {
             OpenArchiveLater(pathPane, file, L"", true);
+            return true;
+        }
+        if (PlayInstead(pathPane)) {
             return true;
         }
     }
@@ -39834,6 +42653,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g.menuLabels = ReadIniInt(L"MenuButtonLabels", 0) != 0;
     g.menuQuickShare = ReadIniInt(L"MenuQuickShare", 1) != 0;
     g.menuNanaZip = ReadIniInt(L"MenuNanaZip", 1) != 0;
+    g_playHere = ReadIniInt(L"PlayInDualPane", 1) != 0;
     g.showInbox = ReadIniInt(L"ShowQuickShareButton", 1) != 0;
     g.inboxFolder = ReadIniString(L"QuickShareFolder");
     g.inboxSeen = _wcstoui64(ReadIniString(L"QuickShareSeen").c_str(), nullptr, 10);
@@ -39847,6 +42667,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g.dpi = GetDpiForSystem();
     UpdateColors();
     UpdateFonts();
+    if (RunPlayerAlone()) {
+        OleUninitialize();
+        ExitProcess(0);
+    }
 
     g.main = CreateWindowExW(
         0, kMainClass, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -39980,6 +42804,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     WatchRenames();
     CleanUpAfterUpdate();
     CleanArchiveTemp();
+    CleanPlayerTemp();
+    KeepPlayerRegistered();
     if (g.autoCheckUpdates) {
         StartStartupUpdateCheck();
     }
