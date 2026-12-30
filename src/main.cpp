@@ -10362,6 +10362,78 @@ void ShowClassicMenuNow() {
     g_classicMenuOnce = false;
 }
 
+bool NamesUnderMouse(HWND view, POINT point, std::vector<std::wstring>& names);
+
+// Whether the mouse is on the one item that's selected, and DualPane opens it
+// itself.
+bool IsOnOwnFile(Pane* pane, HWND view, POINT point) {
+    ComPtr<IFolderView2> folderView;
+    ComPtr<IShellItemArray> items;
+    ComPtr<IShellItem> item;
+    DWORD count = 0;
+    if (!pane || !pane->browser || pane->archive ||
+        FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put()))) ||
+        folderView->GetSelection(FALSE, items.Put()) != S_OK || !items ||
+        FAILED(items->GetCount(&count)) || count != 1 ||
+        FAILED(items->GetItemAt(0, item.Put()))) {
+        return false;
+    }
+    std::wstring path = FileSystemPath(item.Get());
+    if (path.empty() ||
+        (SelectedArchive(pane).empty() && !(g_playHere && IsPlayable(path)))) {
+        return false;
+    }
+    PWSTR text = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &text))) {
+        return false;
+    }
+    std::wstring name = text;
+    CoTaskMemFree(text);
+    std::vector<std::wstring> under;
+    return NamesUnderMouse(view, point, under) &&
+           std::any_of(under.begin(), under.end(),
+                       [&name](const std::wstring& each) {
+                           return _wcsicmp(each.c_str(), name.c_str()) == 0;
+                       });
+}
+
+// The folder view doesn't get double-clicks as such, only two clicks. True for
+// the button going down the second time, on a file DualPane opens itself. The
+// file opens when the button comes up, so that a new window doesn't get that.
+struct OwnClicks {
+    HWND window = nullptr;
+    LONG time = 0;
+    POINT point = {};
+    bool opens = false;
+} g_ownClicks;
+
+bool IsOwnDoubleClick(Pane* pane, HWND view, UINT message, WPARAM keys,
+                      LPARAM lParam) {
+    POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    ClientToScreen(view, &point);
+    LONG time = GetMessageTime();
+    OwnClicks last = g_ownClicks;
+    g_ownClicks = {};
+    if (keys & (MK_CONTROL | MK_SHIFT | MK_RBUTTON | MK_MBUTTON)) {
+        return false;
+    }
+    bool second =
+        message == WM_LBUTTONDBLCLK ||
+        (last.window == view &&
+         static_cast<DWORD>(time - last.time) <= GetDoubleClickTime() &&
+         std::abs(point.x - last.point.x) <=
+             GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+         std::abs(point.y - last.point.y) <=
+             GetSystemMetrics(SM_CYDOUBLECLK) / 2);
+    if (!second) {
+        g_ownClicks = {view, time, point, false};
+        return false;
+    }
+    g_ownClicks.opens = !IsKeyDown(VK_MENU) && IsOnOwnFile(pane, view, point);
+    g_ownClicks.window = g_ownClicks.opens ? view : nullptr;
+    return g_ownClicks.opens;
+}
+
 LRESULT CALLBACK ViewMenuSubclassProc(HWND hWnd,
                                       UINT uMsg,
                                       WPARAM wParam,
@@ -10377,17 +10449,23 @@ LRESULT CALLBACK ViewMenuSubclassProc(HWND hWnd,
             return 0;
         }
     }
-    if (uMsg == WM_LBUTTONDBLCLK && !(wParam & (MK_CONTROL | MK_SHIFT))) {
+    if ((uMsg == WM_LBUTTONDOWN || uMsg == WM_LBUTTONDBLCLK) &&
+        IsOwnDoubleClick(reinterpret_cast<Pane*>(refData), hWnd, uMsg, wParam,
+                         lParam)) {
+        return 0;
+    }
+    if (uMsg == WM_LBUTTONUP && g_ownClicks.opens &&
+        g_ownClicks.window == hWnd) {
+        g_ownClicks = {};
         // An archive opens in the pane, whichever app Windows has for it.
         auto* pane = reinterpret_cast<Pane*>(refData);
         std::wstring file = SelectedArchive(pane);
         if (!file.empty()) {
             OpenArchiveLater(pane, file, L"", true);
-            return 0;
+        } else {
+            PlayInstead(pane);
         }
-        if (PlayInstead(pane)) {
-            return 0;
-        }
+        return 0;
     }
     if (uMsg == WM_NCDESTROY) {
         RemovePropW(hWnd, L"DualPaneDropTarget");
