@@ -39415,7 +39415,12 @@ constexpr UINT kPlayerNews = WM_APP + 3;  // LPARAM: PlayerNews*
 constexpr UINT_PTR kPlayerTimer = 1;
 constexpr ULONG_PTR kPlayThis = 0x44505031;  // For WM_COPYDATA
 constexpr WCHAR kPlayerAlone[] = L"DualPanePlaysAlone";
-constexpr int kPlayerBarHeight = 76;
+// The music bar is a card with a gap around it, wider above than below
+constexpr int kPlayerBarGap = 10;
+constexpr int kPlayerBarMargin = 8;
+constexpr int kPlayerBarCard = 68;
+constexpr int kPlayerBarHeight =
+    kPlayerBarGap + kPlayerBarCard + kPlayerBarMargin;
 
 constexpr WCHAR kGlyphSkipBack = 0xE892;
 constexpr WCHAR kGlyphSkipNext = 0xE893;
@@ -40967,6 +40972,10 @@ void OnFilmBeat(MediaPlayer& m) {
     }
 }
 
+int SongBarMiddle(const MediaPlayer& m) {
+    return m.P(kPlayerBarGap) + m.P(kPlayerBarCard) / 2;
+}
+
 void DrawSongBar(MediaPlayer& m, HDC dc) {
     if (!PreparePlayerDrawing(m)) {
         return;
@@ -41002,23 +41011,37 @@ void DrawSongBar(MediaPlayer& m, HDC dc) {
                            g.dark ? ViewerColor(0x06202E) : ViewerColor(0xFFFFFF),
                            ViewerColor(front, 0.1f),
                            ViewerColor(front, 0.24f)};
-        int w = m.width, y = m.height / 2;
+        RECT card = {m.P(kPlayerBarMargin), m.P(kPlayerBarGap),
+                     m.width - m.P(kPlayerBarMargin),
+                     m.P(kPlayerBarGap) + m.P(kPlayerBarCard)};
+        PlayerBox(m, card, m.P(12), ViewerColor(front, g.dark ? 0.06f : 0.04f));
+        D2D1_RECT_F edge = ViewerRect(card);
+        float line = static_cast<float>(std::max(1, m.P(1)));
+        edge.left += line / 2;
+        edge.top += line / 2;
+        edge.right -= line / 2;
+        edge.bottom -= line / 2;
+        m.brush->SetColor(ViewerColor(front, 0.12f));
+        m.target->DrawRoundedRectangle(
+            D2D1::RoundedRect(edge, m.P(12) - line / 2, m.P(12) - line / 2),
+            m.brush.Get(), line);
+        int w = m.width, y = SongBarMiddle(m);
         auto cell = [&](int x) {
             return RECT{x, y - m.P(17), x + m.P(34), y + m.P(17)};
         };
         bool roomy = w >= m.P(900);
         int titleWidth = roomy ? m.P(220) : m.P(130);
-        DrawPlayerArt(m, {m.P(12), y - m.P(26), m.P(64), y + m.P(26)}, look);
+        DrawPlayerArt(m, {m.P(18), y - m.P(25), m.P(68), y + m.P(25)}, look);
         std::wstring status = PlayerStatus(m);
         std::wstring below = !status.empty() ? status : m.about.artist;
-        RECT title = {m.P(76), y - m.P(21), m.P(76) + titleWidth, y};
+        RECT title = {m.P(80), y - m.P(21), m.P(80) + titleWidth, y};
         if (below.empty() || m.state == MediaPlayer::State::Failed) {
             OffsetRect(&title, 0, m.P(11));
         }
         PlayerText(m, PlayerTitle(m), m.bold.Get(), title, look.text);
         bool failed = m.state == MediaPlayer::State::Failed;
-        int x = m.P(76) + titleWidth + m.P(14);
-        int right = w - m.P(10) - m.P(34);
+        int x = m.P(80) + titleWidth + m.P(14);
+        int right = w - m.P(16) - m.P(34);
         PlayerIcon(m, PB_CLOSE, kGlyphClose, cell(right), look);
         if (failed) {
             // The room for the time says what's wrong instead.
@@ -41042,20 +41065,26 @@ void DrawSongBar(MediaPlayer& m, HDC dc) {
             PlayerIcon(m, PB_NEXT, kGlyphSkipNext, cell(x + m.P(86)), look, false,
                        wraps || PlayerNeighbor(m, 1) >= 0);
             x += m.P(130);
-            if (roomy) {
-                right -= m.P(98);
-                PlayerSlider(m, PB_VOLUME,
-                             {right, y - m.P(14), right + m.P(84), y + m.P(14)},
-                             m.muted ? 0 : m.volume, look);
-            }
-            right -= m.P(38);
-            PlayerIcon(m, PB_MUTE, PlayerVolumeGlyph(m), cell(right), look);
-            right -= m.P(38);
+            right -= m.P(40);
             PlayerIcon(m, PB_REPEAT,
                        m.repeat == 2 ? kGlyphRepeatOne : kGlyphRepeatAll,
                        cell(right), look, m.repeat != 0);
-            right -= m.P(38);
+            right -= m.P(40);
             PlayerIcon(m, PB_SHUFFLE, kGlyphShuffle, cell(right), look, m.shuffle);
+            // The volume, in a box of its own
+            int volume = roomy ? m.P(140) : m.P(34);
+            right -= volume + m.P(10);
+            if (roomy) {
+                PlayerBox(m, {right, y - m.P(18), right + volume, y + m.P(18)},
+                          m.P(8), ViewerColor(front, 0.06f));
+                PlayerSlider(m, PB_VOLUME,
+                             {right + m.P(42), y - m.P(14), right + m.P(128),
+                              y + m.P(14)},
+                             m.muted ? 0 : m.volume, look);
+            }
+            PlayerIcon(m, PB_MUTE, PlayerVolumeGlyph(m),
+                       cell(right + (roomy ? m.P(3) : 0)), look);
+            right -= m.P(4);
             int clock = m.P(m.length >= 3600 ? 60 : 42);
             double time = PlayerTime(m);
             PlayerText(m, PlayerClock(time), m.smallText.Get(),
@@ -41090,8 +41119,8 @@ void PaintSongBar(MediaPlayer& m) {
     m.height = rc.bottom;
     if (m.width > 0 && m.height > 0) {
         GlassPaint paint(dc, m.window, rc);
-        paint.picture = {m.P(12), m.height / 2 - m.P(26), m.P(64),
-                         m.height / 2 + m.P(26)};
+        int middle = SongBarMiddle(m);
+        paint.picture = {m.P(18), middle - m.P(25), m.P(68), middle + m.P(25)};
         HDC memory = CreateCompatibleDC(dc);
         HBITMAP bitmap = nullptr;
         HGDIOBJ old = nullptr;
@@ -41102,8 +41131,6 @@ void PaintSongBar(MediaPlayer& m) {
             to = memory;
         }
         FillGlass(to, m.window, rc, g.barBrush);
-        FillLine(to, m.window, {0, 0, rc.right, std::max(1, S(1))},
-                 g.colors.border);
         DrawSongBar(m, to);
         if (bitmap) {
             BitBlt(dc, 0, 0, m.width, m.height, memory, 0, 0, SRCCOPY);
