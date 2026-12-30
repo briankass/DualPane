@@ -42066,7 +42066,9 @@ bool RunPlayerAlone() {
 
 // Offers DualPane in Windows' settings for default apps. Only when asked: a
 // portable app doesn't leave anything in the registry otherwise.
+// Songs. Up to 3.39.2 also videos, so those may still be set to this one.
 constexpr WCHAR kPlayerKind[] = L"Software\\Classes\\DualPane.Media";
+constexpr WCHAR kPlayerVideoKind[] = L"Software\\Classes\\DualPane.Video";
 constexpr WCHAR kPlayerAbilities[] = L"Software\\DualPane\\Capabilities";
 constexpr WCHAR kRegisteredApps[] = L"Software\\RegisteredApplications";
 
@@ -42083,11 +42085,16 @@ bool IsRegisteredPlayer() {
     return !ReadUserKey(kRegisteredApps, kAppName).empty();
 }
 
+// These icons' numbers in dualpane.rc
+constexpr WCHAR kSongIcon[] = L",-2";
+constexpr WCHAR kVideoIcon[] = L",-3";
+
 bool RegisterPlayer(bool on) {
     if (!on) {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegisteredApps, kAppName);
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\DualPane");
         RegDeleteTreeW(HKEY_CURRENT_USER, kPlayerKind);
+        RegDeleteTreeW(HKEY_CURRENT_USER, kPlayerVideoKind);
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         return true;
     }
@@ -42101,13 +42108,16 @@ bool RegisterPlayer(bool on) {
              ok;
     };
     std::wstring exe = ExePath();
-    std::wstring kind = kPlayerKind;
     std::wstring abilities = kPlayerAbilities;
-    write(kind, nullptr, L"Video or music");
-    write(kind, L"FriendlyTypeName", L"Video or music");
-    write(kind + L"\\DefaultIcon", nullptr, exe + L",0");
-    write(kind + L"\\shell\\open\\command", nullptr,
-          L"\"" + exe + L"\" --play \"%1\"");
+    auto writeKind = [&](const std::wstring& kind, PCWSTR name, PCWSTR icon) {
+        write(kind, nullptr, name);
+        write(kind, L"FriendlyTypeName", name);
+        write(kind + L"\\DefaultIcon", nullptr, exe + icon);
+        write(kind + L"\\shell\\open\\command", nullptr,
+              L"\"" + exe + L"\" --play \"%1\"");
+    };
+    writeKind(kPlayerKind, L"Music", kSongIcon);
+    writeKind(kPlayerVideoKind, L"Video", kVideoIcon);
     write(abilities, L"ApplicationName", kAppName);
     write(abilities, L"ApplicationDescription",
           L"Plays videos and music, and manages files in two panes");
@@ -42116,15 +42126,18 @@ bool RegisterPlayer(bool on) {
           L".flv", L".mpg", L".mpeg", L".mts", L".m2ts", L".3gp", L".3g2",
           L".ogv", L".mp3", L".m4a", L".aac", L".wav", L".flac", L".ogg",
           L".oga", L".opus", L".wma", L".aif", L".aiff"}) {
-        write(abilities + L"\\FileAssociations", type, L"DualPane.Media");
+        write(abilities + L"\\FileAssociations", type,
+              ConvertKindOf(type) == ConvertKind::Video ? L"DualPane.Video"
+                                                        : L"DualPane.Media");
     }
     write(kRegisteredApps, kAppName, abilities);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return ok;
 }
 
-// If DualPane.exe was moved to another folder, Windows has to know. A second
-// copy leaves the first one's place alone.
+// If DualPane.exe was moved to another folder, Windows has to know. The same
+// when a new version has other icons. A second copy leaves the first one's place
+// alone.
 void KeepPlayerRegistered() {
     if (!IsRegisteredPlayer()) {
         return;
@@ -42132,7 +42145,16 @@ void KeepPlayerRegistered() {
     std::wstring command =
         ReadUserKey(std::wstring(kPlayerKind) + L"\\shell\\open\\command", nullptr);
     size_t end = command.find(L'"', 1);
-    if (end == std::wstring::npos || !FileExists(command.substr(1, end - 1))) {
+    std::wstring there =
+        end == std::wstring::npos ? L"" : command.substr(1, end - 1);
+    std::wstring exe = ExePath();
+    bool outdated =
+        _wcsicmp(there.c_str(), exe.c_str()) == 0 &&
+        (ReadUserKey(std::wstring(kPlayerKind) + L"\\DefaultIcon", nullptr) !=
+             exe + kSongIcon ||
+         ReadUserKey(std::wstring(kPlayerVideoKind) + L"\\DefaultIcon",
+                     nullptr) != exe + kVideoIcon);
+    if (there.empty() || !FileExists(there) || outdated) {
         RegisterPlayer(true);
     }
 }

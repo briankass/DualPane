@@ -479,6 +479,10 @@ settings, where you make the choice. The same place removes it from the list. Th
 is the only thing DualPane writes to the registry, and only if you ask. Files
 opened this way play without the panes; so does `DualPane.exe --play "video.mp4"`.
 
+The file types you chose DualPane for get its icons: a coral music note for songs
+and a purple film strip for videos. Videos you chose it for before version 3.39.3
+have the music note until you choose it once more.
+
 To keep your usual player for double-clicking and Enter, clear **⋯ > Play videos
 and music in DualPane**.
 
@@ -907,3 +911,6 @@ them.
 
 To redraw the icon (needs Python with Pillow):
 `python3 tools/make_icon.py src/dualpane.ico`
+
+To redraw the icons of songs and videos (needs Node.js with Playwright):
+`node tools/make_media_icons.js src`
