@@ -144,6 +144,7 @@ enum : UINT {
     IDM_SHOW_HIDDEN,
     IDM_SHOW_CHECKBOXES,
     IDM_KEEP_BOTH_ALWAYS,
+    IDM_FIT_NAME,
     IDM_FAVORITES_BAR,
     IDM_CHECK_UPDATES,
     IDM_GITHUB,
@@ -285,6 +286,7 @@ struct App {
     bool showNavigationPane = false;
     bool keepBothOnConflict = false;
     bool favoritesOnBar = false;  // Also as buttons, not just in the menu
+    bool fitName = true;  // The Name column fills the pane
     HWND favoritesBar = nullptr;  // The header, except for its right end
     int previewPaused = 0;  // While files have to be let go of (PreviewPause)
     double previewRatio = 0.36;
@@ -394,6 +396,11 @@ struct Pane {
     RECT titleRect = {};
     RECT titleRoom = {};          // As wide as the name may get
     bool titleHot = false;
+    // The Name column, while it fills the pane; see FitNameColumn
+    HWND nameView = nullptr;
+    UINT nameBefore = 0;  // Its own width
+    UINT nameWidth = 0;   // The one it got
+    int nameSlack = 0;
     HBITMAP picture = nullptr;    // The folder's icon, large
     HBITMAP quietPicture = nullptr;  // While the pane isn't the active one
     std::vector<BYTE> pictureMask;
@@ -577,6 +584,16 @@ extern bool g_playHere;
 bool CopyTextFromPictures(const std::vector<std::wstring>& paths);
 bool IsViewablePhoto(const std::wstring& path);
 bool ActivateViewer();
+UINT TrackMenu(HMENU menu, UINT flags, int x, int y, HWND owner,
+               TPMPARAMS* params);
+void FillMenu(const DRAWITEMSTRUCT* draw);
+void ShadeMenu(const DRAWITEMSTRUCT* draw, const RECT& rc, double amount, int round);
+void DrawMenuSeparator(const DRAWITEMSTRUCT* draw);
+COLORREF MenuSubtle();
+WCHAR GlyphForMenuText(const std::wstring& text);
+bool InHighContrast();
+void FitNameColumn(Pane* pane, bool resizing = false);
+void RestoreNameColumn(Pane* pane);
 void ShowViewMenu(HWND button);
 void ShowSavedFoldersMenu(HWND button, bool pairs);
 void ShowMoreMenu();
@@ -664,6 +681,7 @@ class BrowserEvents : public IExplorerBrowserEvents {
                     return HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 }
             }
+            RestoreNameColumn(pane_);
             OnPaneNavigationPending(pane_);
         }
         return S_OK;
@@ -1652,6 +1670,7 @@ void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     HookPaneView(pane);
     RememberFolder(pidl);
     ApplyRecentSort(pane);
+    FitNameColumn(pane);
     if (pane == ActivePane()) {
         UpdateTitle();
     }
@@ -2920,6 +2939,7 @@ void SaveSettings() {
     WriteIniInt(L"ShowNavigationPane", g.showNavigationPane ? 1 : 0);
     WriteIniInt(L"KeepBothOnConflict", g.keepBothOnConflict ? 1 : 0);
     WriteIniInt(L"FavoritesOnBar", g.favoritesOnBar ? 1 : 0);
+    WriteIniInt(L"FitNameColumn", g.fitName ? 1 : 0);
     WriteIniInt(L"ShowPreviewLeft", g.panes[0] && g.panes[0]->showPreview);
     WriteIniInt(L"ShowPreviewRight", g.panes[1] && g.panes[1]->showPreview);
     WriteIniInt(L"AutoCheckUpdates", g.autoCheckUpdates ? 1 : 0);
@@ -3403,13 +3423,9 @@ void DrawFolderMenuItem(const DRAWITEMSTRUCT* draw) {
     }
     HDC dc = draw->hDC;
     RECT rc = draw->rcItem;
-    FillRect(dc, &rc, g.barBrush);
+    FillMenu(draw);
     if (item->separator) {
-        int y = (rc.top + rc.bottom) / 2;
-        RECT line = {rc.left + S(10), y, rc.right - S(10), y + std::max(1, S(1))};
-        HBRUSH brush = CreateSolidBrush(g.colors.border);
-        FillRect(dc, &line, brush);
-        DeleteObject(brush);
+        DrawMenuSeparator(draw);
         return;
     }
 
@@ -3417,14 +3433,7 @@ void DrawFolderMenuItem(const DRAWITEMSTRUCT* draw) {
     if (selected) {
         RECT hot = rc;
         InflateRect(&hot, -S(4), -S(1));
-        HBRUSH brush = CreateSolidBrush(g.colors.hover);
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, hot.left, hot.top, hot.right + 1, hot.bottom + 1, S(6),
-                  S(6));
-        SelectObject(dc, oldPen);
-        SelectObject(dc, oldBrush);
-        DeleteObject(brush);
+        ShadeMenu(draw, hot, 0.13, S(5));
     }
 
     int x = rc.left + S(10);
@@ -3514,7 +3523,7 @@ int ShowFolderListMenu(const std::vector<MenuFolder>& folders,
     }
 
     TPMPARAMS params = {sizeof(params), anchor};
-    UINT command = TrackPopupMenuEx(
+    UINT command = TrackMenu(
         menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
         anchor.left, anchor.bottom, g.main, &params);
     DestroyMenu(menu);
@@ -4894,7 +4903,7 @@ bool ShowFavoriteContextMenu(int index,
                     MF_STRING | (g.favoritesOnBar ? MF_CHECKED : 0), kHideBar,
                     L"Show favorites on the bar");
     }
-    UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+    UINT command = TrackMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                     screenPoint.x, screenPoint.y, g.main,
                                     nullptr);
     DestroyMenu(menu);
@@ -8567,7 +8576,7 @@ void ShowMoreMenu() {
     RECT rc;
     GetWindowRect(g.moreButton, &rc);
     TPMPARAMS params = {sizeof(params), rc};
-    UINT command = TrackPopupMenuEx(
+    UINT command = TrackMenu(
         menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
         rc.right, rc.bottom, g.main, &params);
     DestroyMenu(menu);
@@ -8720,6 +8729,13 @@ enum class TopAction {
 // One item of the menu. Drawn by DualPane (see MeasureCompactItem and
 // DrawCompactItem), like the path bar's menus.
 struct CompactMenuItem {
+    // For screen readers, which look for this first in an item that's drawn by
+    // its app (MSAAMENUINFO)
+    struct {
+        DWORD signature = 0xAA0DF00D;
+        DWORD length = 0;
+        PCWSTR text = nullptr;
+    } accessible;
     std::wstring text;
     std::wstring shortcut;
     WCHAR glyph = 0;
@@ -8733,6 +8749,13 @@ struct CompactMenuItem {
     bool topRow = false;
     bool rotateRow = false;
     bool mirrored = false;  // Draws the glyph the other way round
+    bool styled = false;    // Was a plain item; see StyleMenu
+    bool column = false;    // Leaves room at the end for a check mark or arrow
+
+    void SetAccessibleName() {
+        accessible.text = text.c_str();
+        accessible.length = static_cast<DWORD>(text.size());
+    }
 };
 
 struct TopButton {
@@ -8947,6 +8970,7 @@ CompactMenuItem* AddCompactItem(HMENU menu,
                                 HMENU submenu = nullptr) {
     CompactMenuItem* raw = item.get();
     raw->submenu = submenu != nullptr;
+    raw->SetAccessibleName();
     MENUITEMINFOW mii = {sizeof(mii)};
     mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_DATA | MIIM_STATE |
                 (submenu ? MIIM_SUBMENU : 0);
@@ -9217,7 +9241,8 @@ void MeasureCompactItem(MEASUREITEMSTRUCT* measure) {
     ReleaseDC(g.main, dc);
     measure->itemWidth = S(12) + S(20) + S(12) + text.cx +
                          (shortcut.cx ? S(40) + shortcut.cx : 0) + S(36);
-    measure->itemHeight = std::max<int>(S(20), text.cy) + S(16);
+    measure->itemHeight =
+        std::max<int>(S(20), text.cy) + (item->styled ? S(11) : S(16));
 }
 
 void DrawCompactTopRow(const DRAWITEMSTRUCT* draw) {
@@ -9243,7 +9268,7 @@ void DrawCompactTopRow(const DRAWITEMSTRUCT* draw) {
         if (selected && i == g_compact.hot && !button.disabled) {
             RECT hot = cell;
             InflateRect(&hot, -S(2), 0);
-            FillRoundRect(dc, hot, g.colors.hover);
+            ShadeMenu(draw, hot, 0.13, S(5));
         }
         RECT picture = {cell.left, cell.top + S(6), cell.right,
                         cell.top + S(30)};
@@ -9294,10 +9319,7 @@ void DrawRotateRow(const DRAWITEMSTRUCT* draw) {
         const TopButton& button = g_compact.rotate[i];
         RECT cell = RotateCell(draw->rcItem, i);
         bool hot = selected && i == g_compact.rotateHot;
-        FillRoundRect(dc, cell, g.colors.border);
-        RECT inside = cell;
-        InflateRect(&inside, -std::max(1, S(1)), -std::max(1, S(1)));
-        FillRoundRect(dc, inside, hot ? g.colors.hover : g.colors.bar);
+        ShadeMenu(draw, cell, hot ? 0.2 : 0.08, S(6));
 
         HGDIOBJ old = SelectObject(dc, g.textFont);
         SIZE size = {};
@@ -9328,15 +9350,10 @@ void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
     }
     HDC dc = draw->hDC;
     RECT rc = draw->rcItem;
-    FillRect(dc, &rc, g.barBrush);
+    FillMenu(draw);
 
     if (item->separator) {
-        int y = (rc.top + rc.bottom) / 2;
-        RECT line = {rc.left + S(10), y, rc.right - S(10),
-                     y + std::max(1, S(1))};
-        HBRUSH brush = CreateSolidBrush(g.colors.border);
-        FillRect(dc, &line, brush);
-        DeleteObject(brush);
+        DrawMenuSeparator(draw);
     } else if (item->topRow) {
         DrawCompactTopRow(draw);
     } else if (item->rotateRow) {
@@ -9346,12 +9363,14 @@ void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
         if (selected) {
             RECT hot = rc;
             InflateRect(&hot, -S(4), -S(1));
-            FillRoundRect(dc, hot, g.colors.hover);
+            ShadeMenu(draw, hot, 0.13, S(5));
         }
-        COLORREF color = item->disabled || item->subtle ? g.colors.subtle
+        COLORREF color = item->disabled || item->subtle ? MenuSubtle()
                                                         : g.colors.text;
         RECT picture = {rc.left + S(12), rc.top, rc.left + S(32), rc.bottom};
-        if (item->checked) {
+        bool checkLast = item->checked && !item->submenu &&
+                         (item->glyph || item->bitmap || item->icon);
+        if (item->checked && !checkLast) {
             DrawGlyph(dc, kGlyphCheck, g.iconFont, picture, color);
         } else {
             DrawItemPicture(dc, *item, picture, color);
@@ -9363,12 +9382,17 @@ void DrawCompactItem(const DRAWITEMSTRUCT* draw) {
         if (item->submenu) {
             RECT chevron = {right - S(14), rc.top, right, rc.bottom};
             DrawGlyph(dc, kGlyphChevronRight, g.smallIconFont, chevron, color);
+        } else if (checkLast) {
+            RECT check = {right - S(16), rc.top, right + S(2), rc.bottom};
+            DrawGlyph(dc, kGlyphCheck, g.smallIconFont, check, color);
+        }
+        if (item->submenu || checkLast || item->column) {
             right -= S(22);
         }
         SelectObject(dc, g.textFont);
         if (!item->shortcut.empty()) {
             RECT shortcut = {rc.left, rc.top, right, rc.bottom};
-            SetTextColor(dc, g.colors.subtle);
+            SetTextColor(dc, MenuSubtle());
             DrawTextW(dc, item->shortcut.c_str(),
                       static_cast<int>(item->shortcut.size()), &shortcut,
                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -9772,6 +9796,842 @@ void CreateTopTip() {
                  reinterpret_cast<LPARAM>(&info));
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// How the menus look: rounded, with an icon on each row and, with the glass
+// theme, a blurred picture of what's behind them.
+
+// What a menu's window is painted on
+struct MenuBack {
+    HWND window = nullptr;
+    HMENU menu = nullptr;
+    RECT place = {};
+    POINT inset = {};  // From the window's corner to its client area
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HBRUSH brush = nullptr;
+    DWORD* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    int scrolled = 0;  // How far, if it's taller than the screen
+
+    ~MenuBack() { Clear(); }
+    void Clear() {
+        if (dc) {
+            DeleteDC(dc);
+        }
+        if (bitmap) {
+            DeleteObject(bitmap);
+        }
+        dc = nullptr;
+        bitmap = nullptr;
+        pixels = nullptr;
+    }
+};
+
+// A menu item from before DualPane draws it, to put it back afterwards
+struct PlainMenuItem {
+    HMENU menu = nullptr;
+    int index = 0;
+    UINT type = 0;
+    std::wstring text;
+};
+
+std::vector<std::unique_ptr<MenuBack>> g_menuBacks;
+std::vector<std::unique_ptr<CompactMenuItem>> g_menuItems;
+std::vector<HBRUSH> g_menuBrushes;
+HHOOK g_menuHook = nullptr;
+int g_menuDepth = 0;
+constexpr UINT_PTR kMenuSubclass = 31;
+
+MenuBack* MenuBackOf(HMENU menu) {
+    for (auto& back : g_menuBacks) {
+        if (back->menu == menu && back->pixels) {
+            return back.get();
+        }
+    }
+    return nullptr;
+}
+
+COLORREF MenuSubtle() {
+    return MixColors(g.colors.text, g.colors.bar, 0.35);
+}
+
+void FillMenu(const DRAWITEMSTRUCT* draw) {
+    const RECT& rc = draw->rcItem;
+    if (MenuBack* back = MenuBackOf(reinterpret_cast<HMENU>(draw->hwndItem))) {
+        POINT origin = {};
+        GetViewportOrgEx(draw->hDC, &origin);
+        if (back->scrolled != -origin.y) {
+            // Windows moved what was there, and the background with it.
+            back->scrolled = -origin.y;
+            InvalidateRect(back->window, nullptr, TRUE);
+        }
+        BitBlt(draw->hDC, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+               back->dc, rc.left + back->inset.x,
+               rc.top + back->inset.y - back->scrolled, SRCCOPY);
+    } else {
+        FillRect(draw->hDC, &rc, g.barBrush);
+    }
+}
+
+// Lightens a part of a menu (darkens it in light mode), with round corners.
+void ShadeMenu(const DRAWITEMSTRUCT* draw, const RECT& rc, double amount, int round) {
+    MenuBack* back = MenuBackOf(reinterpret_cast<HMENU>(draw->hwndItem));
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bitmap =
+        CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap) {
+        return;
+    }
+    GdiFlush();
+    const DWORD plain = RGB(GetBValue(g.colors.bar), GetGValue(g.colors.bar),
+                            GetRValue(g.colors.bar));
+    const int front = g.dark ? 255 : 0;
+    double radius = std::min<double>(round, std::min(width, height) / 2.0);
+    auto* out = static_cast<DWORD*>(bits);
+    for (int y = 0; y < height; y++) {
+        int fromY = rc.top + y + (back ? back->inset.y - back->scrolled : 0);
+        double down = std::min(y + 0.5, height - y - 0.5);
+        for (int x = 0; x < width; x++) {
+            int fromX = rc.left + x + (back ? back->inset.x : 0);
+            DWORD under = back && fromX >= 0 && fromX < back->width && fromY >= 0 &&
+                                  fromY < back->height
+                              ? back->pixels[static_cast<size_t>(fromY) *
+                                                 back->width +
+                                             fromX]
+                              : plain;
+            double across = std::min(x + 0.5, width - x - 0.5);
+            double covered = 1;
+            if (across < radius && down < radius) {
+                covered = std::clamp(
+                    radius - std::hypot(radius - across, radius - down) + 0.5, 0.0,
+                    1.0);
+            }
+            int part = static_cast<int>(amount * covered * 256);
+            DWORD result = 0xFF000000;
+            for (int shift = 0; shift < 24; shift += 8) {
+                int value = (under >> shift) & 255;
+                result |= static_cast<DWORD>(value + (front - value) * part / 256)
+                          << shift;
+            }
+            *out++ = result;
+        }
+    }
+    HDC memory = CreateCompatibleDC(draw->hDC);
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    BitBlt(draw->hDC, rc.left, rc.top, width, height, memory, 0, 0, SRCCOPY);
+    SelectObject(memory, old);
+    DeleteDC(memory);
+    DeleteObject(bitmap);
+}
+
+void DrawMenuSeparator(const DRAWITEMSTRUCT* draw) {
+    const RECT& rc = draw->rcItem;
+    int y = (rc.top + rc.bottom) / 2;
+    ShadeMenu(draw, {rc.left + S(10), y, rc.right - S(10), y + std::max(1, S(1))},
+              0.16, 0);
+}
+
+// Three passes of a simple blur over one color of a small picture
+void BlurChannel(std::vector<float>& values, int width, int height, int reach) {
+    std::vector<float> line;
+    auto pass = [&](size_t start, size_t step, int count) {
+        line.resize(count);
+        for (int i = 0; i < count; i++) {
+            line[i] = values[start + i * step];
+        }
+        float sum = 0;
+        auto at = [&](int i) { return line[std::clamp(i, 0, count - 1)]; };
+        for (int i = -reach; i <= reach; i++) {
+            sum += at(i);
+        }
+        for (int i = 0; i < count; i++) {
+            values[start + i * step] = sum / (2 * reach + 1);
+            sum += at(i + reach + 1) - at(i - reach);
+        }
+    };
+    for (int round = 0; round < 3; round++) {
+        for (int y = 0; y < height; y++) {
+            pass(static_cast<size_t>(y) * width, 1, width);
+        }
+        for (int x = 0; x < width; x++) {
+            pass(x, width, height);
+        }
+    }
+}
+
+// Fills what a menu is painted on, from the screen as it is before the menu
+// opens. Without the glass theme it's one color.
+bool FillMenuBack(MenuBack& back, const RECT& place) {
+    back.Clear();
+    back.scrolled = 0;
+    back.place = place;
+    back.width = place.right - place.left;
+    back.height = place.bottom - place.top;
+    if (back.width <= 0 || back.height <= 0) {
+        return false;
+    }
+    auto makeBitmap = [](int width, int height, DWORD*& pixels) {
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP bitmap =
+            CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        pixels = static_cast<DWORD*>(bits);
+        return bitmap;
+    };
+    back.bitmap = makeBitmap(back.width, back.height, back.pixels);
+    if (!back.bitmap) {
+        back.pixels = nullptr;
+        return false;
+    }
+    back.dc = CreateCompatibleDC(nullptr);
+    SelectObject(back.dc, back.bitmap);
+    size_t count = static_cast<size_t>(back.width) * back.height;
+    std::fill_n(back.pixels, count,
+                0xFF000000 | RGB(GetBValue(g.colors.bar), GetGValue(g.colors.bar),
+                                 GetRValue(g.colors.bar)));
+    if (!GlassShown()) {
+        return true;
+    }
+
+    // What's around the menu counts too, as far as there's a screen.
+    RECT area = place;
+    InflateRect(&area, S(40), S(40));
+    RECT screen = {GetSystemMetrics(SM_XVIRTUALSCREEN),
+                   GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
+    MONITORINFO monitor = {sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromRect(&place, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+        screen = monitor.rcMonitor;
+    }
+    if (!IntersectRect(&area, &area, &screen)) {
+        return true;
+    }
+    constexpr int kShrink = 8;
+    int width = std::max<int>(1, (area.right - area.left) / kShrink);
+    int height = std::max<int>(1, (area.bottom - area.top) / kShrink);
+    DWORD* small = nullptr;
+    HBITMAP smallBitmap = makeBitmap(width, height, small);
+    if (!smallBitmap) {
+        return true;
+    }
+    HDC screenDc = GetDC(nullptr);
+    HDC memory = CreateCompatibleDC(screenDc);
+    HGDIOBJ old = SelectObject(memory, smallBitmap);
+    SetStretchBltMode(memory, HALFTONE);
+    SetBrushOrgEx(memory, 0, 0, nullptr);
+    bool copied = StretchBlt(memory, 0, 0, width, height, screenDc, area.left,
+                             area.top, area.right - area.left,
+                             area.bottom - area.top, SRCCOPY);
+    GdiFlush();
+    std::vector<float> colors[3];
+    for (int c = 0; c < 3; c++) {
+        colors[c].resize(static_cast<size_t>(width) * height);
+        for (size_t i = 0; i < colors[c].size(); i++) {
+            colors[c][i] = static_cast<float>((small[i] >> (8 * c)) & 255);
+        }
+    }
+    SelectObject(memory, old);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screenDc);
+    DeleteObject(smallBitmap);
+    if (!copied) {
+        return true;
+    }
+    int reach = std::max(1, S(14) / kShrink);
+    for (auto& color : colors) {
+        BlurChannel(color, width, height, reach);
+    }
+    // Stronger colors under a shade, never so bright (or, in light mode, dark)
+    // that the text is hard to read.
+    for (size_t i = 0; i < colors[0].size(); i++) {
+        float rgb[3] = {colors[0][i], colors[1][i], colors[2][i]};
+        float gray = rgb[0] * 0.11f + rgb[1] * 0.59f + rgb[2] * 0.3f;
+        const float tint = g.dark ? 26.f : 250.f;
+        const float shade = g.dark ? 0.42f : 0.6f;
+        for (float& value : rgb) {
+            value = std::clamp(gray + (value - gray) * 1.35f, 0.f, 255.f);
+            value = value * (1 - shade) + tint * shade;
+        }
+        gray = rgb[0] * 0.11f + rgb[1] * 0.59f + rgb[2] * 0.3f;
+        if (g.dark && gray > 78) {
+            for (float& value : rgb) {
+                value *= 78 / gray;
+            }
+        } else if (!g.dark && gray < 216) {
+            float more = (216 - gray) / (255 - gray);
+            for (float& value : rgb) {
+                value += (255 - value) * more;
+            }
+        }
+        for (int c = 0; c < 3; c++) {
+            colors[c][i] = rgb[c] + (g.dark ? 5 : 0);
+        }
+    }
+    // Back to full size. The noise hides steps between dark shades.
+    static const float dither[4][4] = {{0.03f, 0.53f, 0.16f, 0.66f},
+                                       {0.78f, 0.28f, 0.91f, 0.41f},
+                                       {0.22f, 0.72f, 0.09f, 0.59f},
+                                       {0.97f, 0.47f, 0.84f, 0.34f}};
+    float stepX = static_cast<float>(width) / (area.right - area.left);
+    float stepY = static_cast<float>(height) / (area.bottom - area.top);
+    DWORD* out = back.pixels;
+    for (int y = 0; y < back.height; y++) {
+        float fromY = std::clamp((place.top + y - area.top + 0.5f) * stepY - 0.5f,
+                                 0.f, height - 1.f);
+        int y0 = static_cast<int>(fromY);
+        int y1 = std::min(y0 + 1, height - 1);
+        float partY = fromY - y0;
+        for (int x = 0; x < back.width; x++) {
+            float fromX = std::clamp(
+                (place.left + x - area.left + 0.5f) * stepX - 0.5f, 0.f, width - 1.f);
+            int x0 = static_cast<int>(fromX);
+            int x1 = std::min(x0 + 1, width - 1);
+            float partX = fromX - x0;
+            DWORD pixel = 0xFF000000;
+            for (int c = 0; c < 3; c++) {
+                const float* color = colors[c].data();
+                float top = color[y0 * width + x0] * (1 - partX) +
+                            color[y0 * width + x1] * partX;
+                float bottom = color[y1 * width + x0] * (1 - partX) +
+                               color[y1 * width + x1] * partX;
+                int value = static_cast<int>(top * (1 - partY) + bottom * partY +
+                                             dither[y & 3][x & 3]);
+                pixel |= static_cast<DWORD>(std::clamp(value, 0, 255)) << (8 * c);
+            }
+            *out++ = pixel;
+        }
+    }
+    return true;
+}
+
+// Draws the outline, and in the corners what's really behind the menu, so that
+// they look round also where Windows doesn't cut them off.
+void RoundMenuBack(MenuBack& back) {
+    int width = back.width;
+    int height = back.height;
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bitmap =
+        CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap) {
+        return;
+    }
+    HDC screen = GetDC(nullptr);
+    HDC memory = CreateCompatibleDC(screen);
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    BitBlt(memory, 0, 0, width, height, screen, back.place.left, back.place.top,
+           SRCCOPY);
+    SelectObject(memory, old);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    GdiFlush();
+    const DWORD* behind = static_cast<const DWORD*>(bits);
+    const double radius = std::min<double>(S(8), std::min(width, height) / 2.0);
+    const double line = std::max(1, S(1));
+    const double strength = g.dark ? 0.26 : 0.2;
+    const int front = g.dark ? 255 : 0;
+    const int reach = static_cast<int>(std::ceil(radius));
+    for (int y = 0; y < height; y++) {
+        bool edgeRow = y < reach || y >= height - reach;
+        double down = std::min(y + 0.5, height - y - 0.5);
+        for (int x = 0; x < width; x++) {
+            if (!edgeRow && x == static_cast<int>(line) &&
+                width > 2 * static_cast<int>(line)) {
+                x = width - static_cast<int>(line);
+            }
+            double across = std::min(x + 0.5, width - x - 0.5);
+            double inside = across < radius && down < radius
+                                ? radius - std::hypot(radius - across, radius - down)
+                                : std::min(across, down);
+            double covered = std::clamp(inside + 0.5, 0.0, 1.0);
+            double ring = covered - std::clamp(inside - line + 0.5, 0.0, 1.0);
+            if (covered >= 1 && ring <= 0) {
+                continue;
+            }
+            size_t at = static_cast<size_t>(y) * width + x;
+            DWORD result = 0xFF000000;
+            for (int shift = 0; shift < 24; shift += 8) {
+                double own = (back.pixels[at] >> shift) & 255;
+                double under = (behind[at] >> shift) & 255;
+                if (covered > 0) {
+                    own += (front - own) * strength * ring / covered;
+                }
+                int value = static_cast<int>(under + (own - under) * covered + 0.5);
+                result |= static_cast<DWORD>(std::clamp(value, 0, 255)) << shift;
+            }
+            back.pixels[at] = result;
+        }
+    }
+    DeleteObject(bitmap);
+}
+
+bool MakeMenuBack(MenuBack& back, const RECT& place) {
+    if (!FillMenuBack(back, place)) {
+        return false;
+    }
+    RoundMenuBack(back);
+    return true;
+}
+
+void PrepareMenuWindow(MenuBack& back, const RECT& place) {
+    if (back.pixels && EqualRect(&back.place, &place) &&
+        IsWindowVisible(back.window)) {
+        return;
+    }
+    back.menu = reinterpret_cast<HMENU>(
+        SendMessageW(back.window, 0x1E1 /*MN_GETHMENU*/, 0, 0));
+    if (!back.menu || !MakeMenuBack(back, place)) {
+        return;
+    }
+    // Windows fills some places itself. The brush's picture starts in the client
+    // area's corner, a few pixels off, which a blur doesn't show.
+    HBRUSH brush = CreatePatternBrush(back.bitmap);
+    MENUINFO info = {sizeof(info)};
+    info.fMask = MIM_BACKGROUND;
+    info.hbrBack = brush;
+    SetMenuInfo(back.menu, &info);
+    g_menuBrushes.push_back(brush);
+
+    // Windows 11 then also cuts the corners off and gives them a fitting shadow.
+    int corners = 2;  // DWMWCP_ROUND
+    DwmSetWindowAttribute(back.window, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/,
+                          &corners, sizeof(corners));
+    COLORREF noBorder = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(back.window, 34 /*DWMWA_BORDER_COLOR*/, &noBorder,
+                          sizeof(noBorder));
+}
+
+// The client area starts lower if the menu scrolls.
+void UpdateMenuInset(MenuBack& back) {
+    RECT window = {};
+    POINT corner = {};
+    if (GetWindowRect(back.window, &window) && ClientToScreen(back.window, &corner)) {
+        back.inset = {corner.x - window.left, corner.y - window.top};
+    }
+}
+
+void PaintMenuEdge(MenuBack& back, HDC dc) {
+    if (!back.pixels) {
+        return;
+    }
+    int saved = SaveDC(dc);
+    RECT client = {};
+    GetClientRect(back.window, &client);
+    ExcludeClipRect(dc, back.inset.x, back.inset.y, back.inset.x + client.right,
+                    back.inset.y + client.bottom);
+    BitBlt(dc, 0, 0, back.width, back.height, back.dc, 0, 0, SRCCOPY);
+    // A menu that's taller than the screen scrolls, with an arrow at each end.
+    // Those that Windows draws don't fit the rest.
+    int bottom = back.inset.y + client.bottom;
+    RECT first = {};
+    RECT last = {};
+    int count = GetMenuItemCount(back.menu);
+    if (back.inset.y > back.inset.x + 4 && count > 0 &&
+        GetMenuItemRect(back.window, back.menu, 0, &first) &&
+        GetMenuItemRect(back.window, back.menu, count - 1, &last)) {
+        SetBkMode(dc, TRANSPARENT);
+        if (back.scrolled > 0) {
+            RECT rc = {0, 0, back.width, back.inset.y};
+            DrawGlyph(dc, 0xE70E, g.smallIconFont, rc, g.colors.text);
+        }
+        if (last.bottom - first.top - back.scrolled > client.bottom) {
+            RECT rc = {0, bottom, back.width, back.height};
+            DrawGlyph(dc, kGlyphChevronDown, g.smallIconFont, rc, g.colors.text);
+        }
+    }
+    RestoreDC(dc, saved);
+}
+
+LRESULT CALLBACK MenuWindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                UINT_PTR id, DWORD_PTR data) {
+    auto* back = reinterpret_cast<MenuBack*>(data);
+    if (uMsg == WM_PAINT || uMsg == WM_NCPAINT || uMsg == WM_ERASEBKGND ||
+        uMsg == WM_PRINT) {
+        UpdateMenuInset(*back);
+    }
+    switch (uMsg) {
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hWnd, MenuWindowProc, id);
+            back->window = nullptr;
+            back->Clear();
+            break;
+
+        case WM_WINDOWPOSCHANGING: {
+            auto* pos = reinterpret_cast<const WINDOWPOS*>(lParam);
+            if (!(pos->flags & SWP_SHOWWINDOW) || IsWindowVisible(hWnd)) {
+                break;
+            }
+            RECT place = {};
+            GetWindowRect(hWnd, &place);
+            if (!(pos->flags & SWP_NOMOVE)) {
+                OffsetRect(&place, pos->x - place.left, pos->y - place.top);
+            }
+            if (!(pos->flags & SWP_NOSIZE)) {
+                place.right = place.left + pos->cx;
+                place.bottom = place.top + pos->cy;
+            }
+            PrepareMenuWindow(*back, place);
+            break;
+        }
+
+        case WM_SHOWWINDOW: {
+            RECT place = {};
+            GetWindowRect(hWnd, &place);
+            if (wParam && !IsWindowVisible(hWnd) &&
+                (!back->pixels || !EqualRect(&place, &back->place))) {
+                PrepareMenuWindow(*back, place);
+            }
+            break;
+        }
+
+        case WM_PAINT:
+        case WM_TIMER:
+        case 0x1E5:    // MN_SELECTITEM
+        case 0x1ED:    // MN_BUTTONDOWN
+        case 0x1EE: {  // MN_MOUSEMOVE
+            LRESULT result = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+            if (IsWindow(hWnd) && back->pixels && back->inset.y > back->inset.x + 4) {
+                HDC dc = GetWindowDC(hWnd);
+                PaintMenuEdge(*back, dc);
+                ReleaseDC(hWnd, dc);
+            }
+            return result;
+        }
+
+        case WM_ERASEBKGND:
+            if (back->pixels) {
+                RECT rc = {};
+                GetClientRect(hWnd, &rc);
+                BitBlt(reinterpret_cast<HDC>(wParam), 0, 0, rc.right, rc.bottom,
+                       back->dc, back->inset.x, back->inset.y, SRCCOPY);
+                return 1;
+            }
+            break;
+
+        case WM_NCPAINT:
+            if (back->pixels) {
+                HDC dc = GetWindowDC(hWnd);
+                PaintMenuEdge(*back, dc);
+                ReleaseDC(hWnd, dc);
+                return 0;
+            }
+            break;
+
+        case WM_PRINT: {
+            LRESULT result = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+            if (lParam & PRF_NONCLIENT) {
+                PaintMenuEdge(*back, reinterpret_cast<HDC>(wParam));
+            }
+            return result;
+        }
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+// Finds the menus' windows as they open. Windows makes them, and uses some of
+// them again.
+LRESULT CALLBACK MenuWindowHook(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION) {
+        HWND window = reinterpret_cast<const CWPSTRUCT*>(lParam)->hwnd;
+        UINT message = reinterpret_cast<const CWPSTRUCT*>(lParam)->message;
+        DWORD_PTR data = 0;
+        if (message != WM_NCDESTROY && message != WM_DESTROY &&
+            GetClassWord(window, GCW_ATOM) == 32768 &&
+            !GetWindowSubclass(window, MenuWindowProc, kMenuSubclass, &data)) {
+            auto back = std::make_unique<MenuBack>();
+            back->window = window;
+            if (SetWindowSubclass(window, MenuWindowProc, kMenuSubclass,
+                                  reinterpret_cast<DWORD_PTR>(back.get()))) {
+                g_menuBacks.push_back(std::move(back));
+            }
+        }
+    }
+    return CallNextHookEx(g_menuHook, code, wParam, lParam);
+}
+
+// The icon for one of DualPane's own menu items
+WCHAR GlyphForMenuText(const std::wstring& text) {
+    static const std::map<std::wstring, WCHAR> glyphs = {
+        {L"Extra large icons", 0xE91B},
+        {L"Large icons", 0xE8B9},
+        {L"Medium icons", 0xE80A},
+        {L"Small icons", 0xF0E2},
+        {L"List", 0xE8FD},
+        {L"Details", 0xEA37},
+        {L"Tiles", 0xECA5},
+        {L"Content", 0xE8A5},
+        {L"Sort by", kGlyphSort},
+        {L"Group by", kGlyphGroup},
+        {L"Name", kGlyphLetter},
+        {L"Date modified", kGlyphCalendar},
+        {L"Type", 0xE8EC},
+        {L"Size", kGlyphChart},
+        {L"Date created", 0xEC92},
+        {L"Ascending", kGlyphUp},
+        {L"Descending", 0xE74B},
+        {L"Preview and details", kGlyphPreview},
+        {L"Name column fills the pane", 0xE9A6},
+        {L"Navigation pane", 0xE90C},
+        {L"Favorites on the bar", kGlyphStar},
+        {L"Show favorites on the bar", kGlyphStar},
+        {L"Show", 0xE890},
+        {L"Item check boxes", kGlyphCheckboxChecked},
+        {L"File name extensions", 0xE8EC},
+        {L"Hidden items", 0xED1A},
+        {L"Always keep both when names match (F7/F8)", kGlyphCopy},
+        {L"Refresh", kGlyphRefresh},
+        {L"Find a folder or file", kGlyphSearch},
+        {L"Recent files", 0xE823},
+        {L"History", kGlyphHistory},
+        {L"Show the Quick Share button", kGlyphShare},
+        {L"Open in Terminal", kGlyphTerminal},
+        {L"As administrator", kGlyphAdmin},
+        {L"Find duplicate files...", kGlyphCopy},
+        {L"Find similar photos...", kGlyphPicture},
+        {L"Folder sizes", kGlyphChart},
+        {L"Sort photos by date...", kGlyphCalendar},
+        {L"Play videos and music in DualPane", 0xE768},
+        {L"DualPane as Windows' player...", 0xE8D6},
+        {L"Updates", kGlyphDownload},
+        {L"Glass theme", 0xE790},
+        {L"Use the classic right-click menu", 0xE700},
+        {L"Drag and drop report", 0xE9D5},
+        {L"DualPane on GitHub", kGlyphGlobe},
+        {L"About DualPane", 0xE946},
+        {L"Open both folders", kGlyphPair},
+        {L"Rename...", kGlyphRename},
+        {L"Change to the folders open now", kGlyphSync},
+        {L"Open in left pane", 0xE90C},
+        {L"Open in right pane", 0xE90D},
+        {L"Move up", kGlyphUp},
+        {L"Move down", 0xE74B},
+        {L"Move left", kGlyphBack},
+        {L"Move right", kGlyphForward},
+        {L"Remove from favorites", kGlyphDelete},
+        {L"Remove this pair", kGlyphDelete},
+        {L"Choose a folder...", 0xE838},
+        {L"Choose a file...", 0xE8A5},
+        {L"Fade in and out", kGlyphChart},
+    };
+    auto found = glyphs.find(text);
+    if (found != glyphs.end()) {
+        return found->second;
+    }
+    if (text.rfind(L"Undo \"", 0) == 0) {
+        return kGlyphUndo;
+    }
+    return text.rfind(L"Add \"", 0) == 0 ? kGlyphAdd : 0;
+}
+
+WCHAR GlyphForWindowCommand(UINT id) {
+    switch (id & 0xFFFFFFF0) {
+        case SC_RESTORE: return 0xE923;
+        case SC_MOVE: return 0xE7C2;
+        case SC_SIZE: return 0xE740;
+        case SC_MINIMIZE: return 0xE921;
+        case SC_MAXIMIZE: return 0xE922;
+        case SC_CLOSE: return 0xE8BB;
+    }
+    return 0;
+}
+
+// Lets DualPane draw the items of a plain menu and its submenus.
+void StyleMenu(HMENU menu, std::vector<PlainMenuItem>& plain) {
+    int count = GetMenuItemCount(menu);
+    std::vector<CompactMenuItem*> items;
+    bool column = false;
+    for (int i = 0; i < count; i++) {
+        WCHAR text[512] = L"";
+        MENUITEMINFOW mii = {sizeof(mii)};
+        mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU | MIIM_ID;
+        mii.dwTypeData = text;
+        mii.cch = ARRAYSIZE(text);
+        if (!GetMenuItemInfoW(menu, i, TRUE, &mii)) {
+            continue;
+        }
+        if (mii.hSubMenu) {
+            StyleMenu(mii.hSubMenu, plain);
+        }
+        if (mii.fType & MFT_OWNERDRAW) {
+            continue;
+        }
+        plain.push_back({menu, i, mii.fType, text});
+        auto item = std::make_unique<CompactMenuItem>();
+        item->styled = true;
+        item->separator = (mii.fType & MFT_SEPARATOR) != 0;
+        item->submenu = mii.hSubMenu != nullptr;
+        item->disabled = (mii.fState & MFS_DISABLED) != 0;
+        item->checked = (mii.fState & MFS_CHECKED) != 0;
+        bool shortcut = false;
+        for (const WCHAR* p = text; *p; p++) {
+            if (*p == L'\t' && !shortcut) {
+                shortcut = true;
+                continue;
+            }
+            if (*p == L'&') {
+                if (p[1] != L'&') {
+                    continue;
+                }
+                p++;
+            }
+            (shortcut ? item->shortcut : item->text) += *p;
+        }
+        item->glyph = GlyphForMenuText(item->text);
+        if (!item->glyph && mii.wID >= 0xF000 && mii.wID <= 0xF200) {
+            item->glyph = GlyphForWindowCommand(mii.wID);
+        }
+        column = column || item->submenu || (item->checked && item->glyph);
+        item->SetAccessibleName();
+        items.push_back(item.get());
+
+        MENUITEMINFOW change = {sizeof(change)};
+        change.fMask = MIIM_FTYPE | MIIM_DATA;
+        change.fType = (mii.fType & (MFT_SEPARATOR | MFT_MENUBREAK |
+                                     MFT_MENUBARBREAK | MFT_RADIOCHECK)) |
+                       MFT_OWNERDRAW;
+        change.dwItemData = reinterpret_cast<ULONG_PTR>(item.get());
+        SetMenuItemInfoW(menu, i, TRUE, &change);
+        g_menuItems.push_back(std::move(item));
+    }
+    for (CompactMenuItem* item : items) {
+        item->column = column;
+    }
+}
+
+bool IsStyledItem(ULONG_PTR data) {
+    return std::any_of(g_menuItems.begin(), g_menuItems.end(), [&](const auto& item) {
+        return reinterpret_cast<ULONG_PTR>(item.get()) == data;
+    });
+}
+
+// The window a menu belongs to, while it's open
+LRESULT CALLBACK MenuOwnerProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                               UINT_PTR, DWORD_PTR) {
+    if (uMsg == WM_MEASUREITEM) {
+        auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+        if (measure->CtlType == ODT_MENU && IsStyledItem(measure->itemData)) {
+            MeasureCompactItem(measure);
+            return TRUE;
+        }
+    } else if (uMsg == WM_DRAWITEM) {
+        auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (draw->CtlType == ODT_MENU && IsStyledItem(draw->itemData)) {
+            DrawCompactItem(draw);
+            return TRUE;
+        }
+    } else if (uMsg == WM_MENUCHAR) {
+        // Typing an item's first letter, as in other menus
+        HMENU menu = reinterpret_cast<HMENU>(lParam);
+        WCHAR typed = LOWORD(wParam);
+        CharLowerBuffW(&typed, 1);
+        std::vector<int> found;
+        int selected = -1;
+        for (int i = 0; i < GetMenuItemCount(menu); i++) {
+            MENUITEMINFOW mii = {sizeof(mii)};
+            mii.fMask = MIIM_DATA | MIIM_STATE;
+            if (!GetMenuItemInfoW(menu, i, TRUE, &mii) ||
+                !IsStyledItem(mii.dwItemData)) {
+                continue;
+            }
+            if (mii.fState & MFS_HILITE) {
+                selected = i;
+            }
+            auto* item = reinterpret_cast<const CompactMenuItem*>(mii.dwItemData);
+            WCHAR first = item->text.empty() ? 0 : item->text[0];
+            CharLowerBuffW(&first, 1);
+            if (first && first == typed && !item->disabled) {
+                found.push_back(i);
+            }
+        }
+        if (!found.empty()) {
+            int next = found[0];
+            for (int i : found) {
+                if (i > selected) {
+                    next = i;
+                    break;
+                }
+            }
+            return MAKELRESULT(next, found.size() == 1 ? MNC_EXECUTE : MNC_SELECT);
+        }
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows any of DualPane's menus, like TrackPopupMenuEx.
+UINT TrackMenu(HMENU menu, UINT flags, int x, int y, HWND owner, TPMPARAMS* params) {
+    if (InHighContrast()) {
+        return TrackPopupMenuEx(menu, flags, x, y, owner, params);
+    }
+    std::vector<PlainMenuItem> plain;
+    StyleMenu(menu, plain);
+    SetWindowSubclass(owner, MenuOwnerProc, kMenuSubclass, 0);
+    HHOOK before = g_menuHook;
+    if (g_menuDepth++ == 0) {
+        g_menuHook = SetWindowsHookExW(WH_CALLWNDPROC, MenuWindowHook, nullptr,
+                                       GetCurrentThreadId());
+    }
+    UINT command =
+        TrackPopupMenuEx(menu, flags | TPM_NOANIMATION, x, y, owner, params);
+    for (const PlainMenuItem& item : plain) {
+        MENUITEMINFOW mii = {sizeof(mii)};
+        mii.fMask = MIIM_FTYPE | MIIM_DATA;
+        mii.fType = item.type;
+        if (!(item.type & MFT_SEPARATOR)) {
+            mii.fMask |= MIIM_STRING;
+            mii.dwTypeData = const_cast<PWSTR>(item.text.c_str());
+        }
+        SetMenuItemInfoW(item.menu, item.index, TRUE, &mii);
+    }
+    if (--g_menuDepth == 0) {
+        if (g_menuHook) {
+            UnhookWindowsHookEx(g_menuHook);
+        }
+        g_menuHook = before;
+        if (IsWindow(owner)) {
+            RemoveWindowSubclass(owner, MenuOwnerProc, kMenuSubclass);
+        }
+        for (auto& back : g_menuBacks) {
+            if (back->menu && IsMenu(back->menu)) {
+                MENUINFO info = {sizeof(info)};
+                info.fMask = MIM_BACKGROUND;
+                SetMenuInfo(back->menu, &info);
+            }
+            if (back->window && IsWindow(back->window)) {
+                RemoveWindowSubclass(back->window, MenuWindowProc, kMenuSubclass);
+            }
+        }
+        g_menuBacks.clear();
+        g_menuItems.clear();
+        for (HBRUSH brush : g_menuBrushes) {
+            DeleteObject(brush);
+        }
+        g_menuBrushes.clear();
+    }
+    return command;
+}
+
 // Shows a menu made with the functions above. Returns the chosen command.
 // `stay` can run a command itself and return true to keep the menu open.
 UINT TrackCompactMenu(HMENU menu,
@@ -9791,7 +10651,7 @@ UINT TrackCompactMenu(HMENU menu,
         g_compact.topRowSelected = false;
         g_compact.hook = SetWindowsHookExW(WH_MSGFILTER, CompactMenuFilter,
                                            nullptr, GetCurrentThreadId());
-        command = TrackPopupMenuEx(menu,
+        command = TrackMenu(menu,
                                    TPM_RETURNCMD | TPM_RIGHTBUTTON |
                                        TPM_LEFTALIGN | TPM_TOPALIGN | animation,
                                    pt.x, pt.y, g.main, nullptr);
@@ -9884,7 +10744,8 @@ void ShowSavedFoldersMenu(HWND button, bool pairs) {
             item->shortcut = L"Ctrl+D";
             item->disabled = !folder || !CanBeFavorite(folder.Get());
             AddCompactItem(menu, kToggle, std::move(item));
-            AddCompactCommand(menu, kOnBar, L"Show favorites on the bar", 0)
+            AddCompactCommand(menu, kOnBar, L"Show favorites on the bar",
+                              kGlyphStar)
                 ->checked = g.favoritesOnBar;
         }
 
@@ -18767,7 +19628,7 @@ void ShowDuplicatesSelectMenu(DuplicatesDialog& dialog) {
     RECT rc;
     GetWindowRect(dialog.select, &rc);
     TPMPARAMS params = {sizeof(params), rc};
-    UINT command = TrackPopupMenuEx(
+    UINT command = TrackMenu(
         menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
         rc.left, rc.bottom, dialog.window, &params);
     DestroyMenu(menu);
@@ -20466,7 +21327,7 @@ int ShowPhotosMenu(HMENU menu, HWND button, HWND owner) {
     RECT rc;
     GetWindowRect(button, &rc);
     TPMPARAMS params = {sizeof(params), rc};
-    int command = TrackPopupMenuEx(
+    int command = TrackMenu(
         menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
         rc.left, rc.bottom, owner, &params);
     DestroyMenu(menu);
@@ -22461,7 +23322,7 @@ bool ChooseSortFolder(InboxSortSettings& settings, Group group, HWND owner,
     }
     AppendMenuItem(menu, 3, L"Leave them where they are", now.empty(), true);
     TPMPARAMS params = {sizeof(params), anchor};
-    int command = TrackPopupMenuEx(
+    int command = TrackMenu(
         menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
         anchor.left, anchor.bottom, owner, &params);
     DestroyMenu(menu);
@@ -30517,6 +31378,7 @@ void LayoutPane(Pane* pane) {
         pane->browser->SetRect(nullptr, view);
         UpdateViewBorder(pane);
         LayoutArchive(pane, view);
+        FitNameColumn(pane, true);
     }
     LayoutPreviewContents(pane);
     RedrawPane(pane, GlassShown());
@@ -34721,6 +35583,7 @@ Pane* CreatePane(int index) {
 }
 
 void DestroyPane(Pane* pane) {
+    RestoreNameColumn(pane);
     ClearPreview(pane);
     if (pane->filterSite) {
         pane->filterSite->SetFilter(nullptr);
@@ -34815,9 +35678,120 @@ UINT ShowMenuUnderButton(HMENU menu, HWND button) {
     RECT rc;
     GetWindowRect(button, &rc);
     TPMPARAMS params = {sizeof(params), rc};
-    return TrackPopupMenuEx(
+    return TrackMenu(
         menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
         rc.left, rc.bottom, g.main, &params);
+}
+
+// In the details view, the Name column can take the room that the others leave.
+// Windows remembers columns for each folder, so before the pane goes to another
+// folder, the column gets its own width back.
+bool GetNameColumn(Pane* pane, ComPtr<IShellView>& view, HWND& window,
+                   ComPtr<IColumnManager>& columns) {
+    return pane && pane->browser &&
+           SUCCEEDED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) &&
+           SUCCEEDED(view->GetWindow(&window)) && window &&
+           SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(columns.Put())));
+}
+
+UINT ColumnWidth(IColumnManager* columns, const PROPERTYKEY& key) {
+    CM_COLUMNINFO info = {sizeof(info)};
+    info.dwMask = CM_MASK_WIDTH | CM_MASK_DEFAULTWIDTH;
+    if (FAILED(columns->GetColumnInfo(key, &info))) {
+        return 0;
+    }
+    return static_cast<int>(info.uWidth) > 0 ? info.uWidth : info.uDefaultWidth;
+}
+
+void SetColumnWidth(IColumnManager* columns, const PROPERTYKEY& key, UINT width) {
+    CM_COLUMNINFO info = {sizeof(info)};
+    info.dwMask = CM_MASK_WIDTH;
+    info.uWidth = width;
+    columns->SetColumnInfo(key, &info);
+}
+
+void RestoreNameColumn(Pane* pane) {
+    ComPtr<IShellView> view;
+    ComPtr<IColumnManager> columns;
+    HWND window = nullptr;
+    if (pane->nameBefore && GetNameColumn(pane, view, window, columns) &&
+        window == pane->nameView) {
+        SetColumnWidth(columns.Get(), kSortFields[0].key, pane->nameBefore);
+    }
+    pane->nameView = nullptr;
+    pane->nameBefore = 0;
+    pane->nameWidth = 0;
+}
+
+void FitNameColumn(Pane* pane, bool resizing) {
+    ComPtr<IShellView> view;
+    ComPtr<IColumnManager> columns;
+    ComPtr<IFolderView2> folder;
+    HWND window = nullptr;
+    FOLDERVIEWMODE mode = FVM_AUTO;
+    int iconSize = 0;
+    // Not while the mouse drags a column's edge
+    if (!g.fitName || !pane || pane->archive || IsIconic(g.main) ||
+        (!resizing && IsKeyDown(VK_LBUTTON)) ||
+        !GetNameColumn(pane, view, window, columns) ||
+        FAILED(view->QueryInterface(IID_PPV_ARGS(folder.Put()))) ||
+        FAILED(folder->GetViewModeAndIconSize(&mode, &iconSize)) ||
+        mode != FVM_DETAILS) {
+        return;
+    }
+    UINT count = 0;
+    PROPERTYKEY keys[64];
+    if (FAILED(columns->GetColumnCount(CM_ENUM_VISIBLE, &count)) || count == 0 ||
+        count > ARRAYSIZE(keys) ||
+        FAILED(columns->GetColumns(CM_ENUM_VISIBLE, keys, count))) {
+        return;
+    }
+    bool hasName = false;
+    int others = 0;
+    for (UINT i = 0; i < count; i++) {
+        if (SameKey(keys[i], kSortFields[0].key)) {
+            hasName = true;
+        } else {
+            others += static_cast<int>(ColumnWidth(columns.Get(), keys[i]));
+        }
+    }
+    if (!hasName) {
+        return;
+    }
+    UINT now = ColumnWidth(columns.Get(), kSortFields[0].key);
+    if (pane->nameView != window) {
+        pane->nameView = window;
+        pane->nameBefore = now;
+        pane->nameWidth = 0;
+        pane->nameSlack = S(14);
+    }
+    // Too wide if there's a scroll bar at the bottom: leave a little more.
+    bool sideways = false;
+    EnumChildWindows(
+        window,
+        [](HWND child, LPARAM param) -> BOOL {
+            RECT rc;
+            if (IsWindowClass(child, L"ScrollBar") && IsWindowVisible(child) &&
+                GetClientRect(child, &rc) && rc.right > rc.bottom) {
+                *reinterpret_cast<bool*>(param) = true;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&sideways));
+    if (sideways && !resizing && now == pane->nameWidth &&
+        now > pane->nameBefore && pane->nameSlack < S(90)) {
+        pane->nameSlack += S(8);
+    }
+    RECT rc = {};
+    GetClientRect(window, &rc);
+    int wanted = static_cast<int>(rc.right) - others -
+                 GetSystemMetricsForDpi(SM_CXVSCROLL, g.dpi) - pane->nameSlack;
+    // Never narrower than it was
+    UINT width = std::max(pane->nameBefore, static_cast<UINT>(std::max(0, wanted)));
+    if (rc.right > 0 && width != now) {
+        SetColumnWidth(columns.Get(), kSortFields[0].key, width);
+        pane->nameWidth = ColumnWidth(columns.Get(), kSortFields[0].key);
+    }
 }
 
 SORTCOLUMN CurrentSort(IFolderView2* folderView) {
@@ -34985,6 +35959,16 @@ void RunViewCommand(UINT command) {
     } else if (command == IDM_KEEP_BOTH_ALWAYS) {
         g.keepBothOnConflict = !g.keepBothOnConflict;
         SaveSettings();
+    } else if (command == IDM_FIT_NAME) {
+        g.fitName = !g.fitName;
+        SaveSettings();
+        for (Pane* pane : g.panes) {
+            if (g.fitName) {
+                FitNameColumn(pane);
+            } else {
+                RestoreNameColumn(pane);
+            }
+        }
     } else if (command == IDM_NAVIGATION_PANE) {
         ToggleNavigationPane();
     } else if (command == IDM_PREVIEW) {
@@ -35016,6 +36000,10 @@ void ShowViewMenu(HWND button) {
     }
     AppendMenuItem(menu, IDM_PREVIEW, L"Preview and details\tAlt+P",
                    ActivePane()->showPreview, false);
+    if (folder) {
+        AppendMenuItem(menu, IDM_FIT_NAME, L"Name column fills the pane",
+                       g.fitName, false);
+    }
     AppendMenuItem(menu, IDM_NAVIGATION_PANE, L"Navigation pane",
                    g.showNavigationPane, false);
     AppendMenuItem(menu, IDM_FAVORITES_BAR, L"Favorites on the bar",
@@ -35065,8 +36053,8 @@ void AddFolderViewMenus(HMENU menu, IFolderView2* folderView) {
             shortcut = text.substr(tab + 1);
             text.resize(tab);
         }
-        AddCompactCommand(to, kFolderViewFirst + id - IDM_SORT_FIELD, text, 0,
-                          shortcut)
+        AddCompactCommand(to, kFolderViewFirst + id - IDM_SORT_FIELD, text,
+                          GlyphForMenuText(text), shortcut)
             ->checked = checked;
     };
     auto addMenu = [](HMENU to, PCWSTR text, WCHAR glyph, HMENU submenu) {
@@ -35082,6 +36070,7 @@ void AddFolderViewMenus(HMENU menu, IFolderView2* folderView) {
         add(view, IDM_VIEW_MODE + i, kViewModes[i].name, i == currentMode);
     }
     AddCompactSeparator(view);
+    add(view, IDM_FIT_NAME, L"Name column fills the pane", g.fitName);
     add(view, IDM_NAVIGATION_PANE, L"Navigation pane", g.showNavigationPane);
     add(view, IDM_FAVORITES_BAR, L"Favorites on the bar", g.favoritesOnBar);
     SHELLSTATEW state = {};
@@ -35094,7 +36083,7 @@ void AddFolderViewMenus(HMENU menu, IFolderView2* folderView) {
     add(show, IDM_SHOW_EXTENSIONS, L"File name extensions",
         state.fShowExtensions);
     add(show, IDM_SHOW_HIDDEN, L"Hidden items", state.fShowAllObjects);
-    addMenu(view, L"Show", 0, show);
+    addMenu(view, L"Show", GlyphForMenuText(L"Show"), show);
     addMenu(menu, L"View", kGlyphView, view);
 
     SORTCOLUMN current = CurrentSort(folderView);
@@ -35235,9 +36224,18 @@ void ShowWindowMenu(POINT at) {
     enable(SC_SIZE, !zoomed);
     enable(SC_MINIMIZE, true);
     enable(SC_MAXIMIZE, !zoomed);
-    SetMenuDefaultItem(g.windowMenu, SC_CLOSE, FALSE);
-    UINT command = TrackPopupMenu(g.windowMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                  at.x, at.y, 0, g.main, nullptr);
+    // A copy: Windows has its own pictures and sizes for the items of this one.
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < GetMenuItemCount(g.windowMenu); i++) {
+        WCHAR text[128] = L"";
+        GetMenuStringW(g.windowMenu, i, text, ARRAYSIZE(text), MF_BYPOSITION);
+        UINT state = GetMenuState(g.windowMenu, i, MF_BYPOSITION);
+        AppendMenuW(menu, state & (MF_SEPARATOR | MF_GRAYED | MF_DISABLED),
+                    GetMenuItemID(g.windowMenu, i), text);
+    }
+    UINT command = TrackMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y,
+                             g.main, nullptr);
+    DestroyMenu(menu);
     if (command) {
         PostMessageW(g.main, WM_SYSCOMMAND, command, 0);
     }
@@ -35581,6 +36579,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                         UpdateStatus(pane);
                         UpdatePreview(pane);
                         HookPaneView(pane);
+                        FitNameColumn(pane);
                         ApplyPendingSelection(pane);
                     }
                 }
@@ -41995,7 +42994,7 @@ UINT TrackPlayerMenu(MediaPlayer& m, HMENU menu, int button) {
     HWND window = m.window;
     ClientToScreen(window, &pt);
     m.busy = true;
-    UINT command = TrackPopupMenuEx(
+    UINT command = TrackMenu(
         menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, window,
         nullptr);
     DestroyMenu(menu);
@@ -43588,6 +44587,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g.showNavigationPane = ReadIniInt(L"ShowNavigationPane", 0) != 0;
     g.keepBothOnConflict = ReadIniInt(L"KeepBothOnConflict", 0) != 0;
     g.favoritesOnBar = ReadIniInt(L"FavoritesOnBar", 0) != 0;
+    g.fitName = ReadIniInt(L"FitNameColumn", 1) != 0;
     g.autoCheckUpdates = ReadIniInt(L"AutoCheckUpdates", 1) != 0;
     g.classicMenu = ReadIniInt(L"ClassicContextMenu", 0) != 0;
     g.menuLabels = ReadIniInt(L"MenuButtonLabels", 0) != 0;

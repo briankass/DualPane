@@ -44,6 +44,9 @@ its color from the icon. These are in the header too:
 
 Sort by, Group by and View are also on the right-click menu for an empty spot.
 
+In the details view, the Name column takes the room the other columns leave. To
+use your own width for it, turn off **View > Name column fills the pane**.
+
 To copy or move files to the other pane, drag them there, use the right-click
 menu, or press F7 (copy) or F8 (move). Ctrl+M shows the selected folder (or,
 with nothing selected, this folder) in the other pane.
@@ -51,7 +54,9 @@ with nothing selected, this folder) in the other pane.
 ### Glass theme
 
 **⋯ > Glass theme > Use the glass theme** shows your Windows wallpaper, softly
-blurred, behind the whole window. It's off until you turn it on.
+blurred, behind the whole window. It's off until you turn it on. The menus are
+frosted glass then too: they show a blurred picture of what was behind them when
+they opened.
 
 * **Show the windows behind DualPane** shows whatever is really behind it: your
   browser, a video or the desktop, blurred by Windows. It needs Windows 11
