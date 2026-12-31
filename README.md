@@ -29,20 +29,20 @@ isn't code-signed. Click **More info**, then **Run anyway**.
 | Quick Share | Files received from your phone | |
 | ⋯ | History (see [History](#history)), updates (see [Updates](#updates)), tools, About DualPane | Ctrl+H opens History |
 
-In a narrow window, the buttons show just their icons.
+These buttons are in the title bar. In a narrow window, they show just their
+icons. Drag the empty space between them to move the window, or double-click it
+to maximize. Click the icon at the far left for Move, Size and so on.
 
-Each pane also has its own buttons, next to its folder's path:
+Each pane is a card. Its header shows the folder's icon, name and path, and takes
+its color from the icon. These are in the header too:
 
 | Button | What it does | Shortcut |
 | --- | --- | --- |
 | ☆ | Adds this folder to your favorites, or removes it | Ctrl+D |
-| Sort | Sort by name, date modified, type, size or date created; ascending or descending; group by | |
-| View | Extra large, large, medium or small icons, list, details, tiles or content; navigation pane; show file name extensions, hidden items or item check boxes | Ctrl+Shift+1 to 8 |
-| Preview | Shows a preview and details of the selected file | Alt+P |
+| Filter | Opens the [search box](#search-box); ✕ clears and closes it | Ctrl+F |
+| View | Icon sizes, list, details, tiles or content; sort by and group by; preview; navigation pane; show file name extensions, hidden items or item check boxes; refresh | Ctrl+Shift+1 to 8, Alt+P, F5 |
 
-When a pane is too narrow for all of them, Refresh (F5), Forward (Alt+Right),
-Preview, Sort and View make room for the path, in that order. Sort and View are
-also on the right-click menu for an empty spot.
+Sort by, Group by and View are also on the right-click menu for an empty spot.
 
 To copy or move files to the other pane, drag them there, use the right-click
 menu, or press F7 (copy) or F8 (move). Ctrl+M shows the selected folder (or,
@@ -116,7 +116,7 @@ links (junctions) are left out.
 
 Click **Favorites** in the top row for a menu of your favorite folders.
 
-* **Add a folder:** click the ☆ star in a pane's bar (or press Ctrl+D) to add
+* **Add a folder:** click the ☆ star in a pane's header (or press Ctrl+D) to add
   the folder that pane shows. The star turns solid for a favorite; click it
   again to remove it. You can also drag folders from a pane, or from File
   Explorer, onto the top row. Dragging only adds a favorite; nothing is copied
@@ -129,7 +129,8 @@ Click **Favorites** in the top row for a menu of your favorite folders.
   also have your favorites and pairs as buttons in the top row. You can drag
   those to rearrange them, and middle-click opens one in the other pane. When
   there are more than fit, **»** lists the rest.
-* Your favorites are also at the top of the path bar's first **›** menu.
+* Your favorites are also in the menu that opens when you click a folder's name
+  or icon at the top of a pane.
 
 #### Saved pairs
 
@@ -237,7 +238,7 @@ If Windows' dialog shows up when it shouldn't, open **⋯ > Drag and drop report
 right after. It says why the last drop was left to Windows. Nothing is sent
 anywhere.
 
-Sort and View apply to the active pane. The **Show** options are Windows-wide
+The **Show** options in the View menu are Windows-wide
 settings, the same ones File Explorer's View > Show menu changes, so File
 Explorer follows them too.
 
@@ -246,21 +247,23 @@ Explorer follows them too.
 * **Back, Forward, Up:** Alt+Left, Alt+Right, Alt+Up (Backspace also goes back).
 * **Path bar:** click any folder in the path to go there. Click the **›** after
   a folder to pick one of its subfolders; the folder you came from is shown in
-  bold. The **›** at the far left lists the top-level places (Home, This PC,
-  Network and so on). When the path is too long to fit, **«** lists the
+  bold. When the path is too long to fit, **«** lists the
   folders that are hidden.
-* **Typing a path:** click the empty space in the path bar (or press Ctrl+L,
+* **Other places:** click the folder's name or icon for your favorites and the
+  top-level places (Home, This PC, Network and so on).
+* **Typing a path:** click the empty space after the path (or press Ctrl+L,
   Alt+D or F4), type a folder path and press Enter. Typing a file's path opens
   it. Esc goes back to the clickable path.
-* **Search box:** type to filter the current folder by name as you type. Press
+* **Filter:** click it and type to filter the current folder by name as you type. Press
   Enter to search this folder and all its subfolders with Windows Search; the
   results show in the pane. Esc clears the search and returns to the folder.
-  Ctrl+F, Ctrl+E, F3 or Ctrl+P jumps to it. Going to another folder clears the
+  Ctrl+F, Ctrl+E, F3 or Ctrl+P opens it too. Going to another folder clears the
   filter. It also suggests matching folders (see [Search box](#search-box)).
-* **Status bar:** shows how many items there are, how many are selected and
-  their total size, and the free space on the drive. Folder sizes aren't
-  counted, because adding them up can take a long time.
-* **Refresh:** F5.
+* **Status text**, beside the arrows: how many items there are and the free space
+  on the drive or, once you select something, how many are selected and their
+  total size. Folder sizes aren't counted, because adding them up can take a
+  long time.
+* **Refresh:** F5, or in the View menu.
 * The active pane has a colored outline. F6 switches panes.
 * Drag the divider to resize the panes. Double-click it to make them equal.
 
@@ -321,7 +324,7 @@ the column headings still lets you choose the columns.
 
 ## Search box
 
-Each pane has a search box (Ctrl+F, Ctrl+E, F3 or Ctrl+P).
+Click **Filter** in a pane, or press Ctrl+F, Ctrl+E, F3 or Ctrl+P.
 
 Before you type, it lists recent files and folders (see
 [Recent files](#recent-files)).

@@ -99,10 +99,12 @@ enum : int {
     ID_REFRESH,
     ID_SEARCH,
     ID_FAVORITE,
+    ID_FILTER,
 };
 
 constexpr UINT_PTR kFilterTimer = 1;   // On a pane: typing pause in the search box
-constexpr UINT_PTR kStatusTimer = 2;   // On the main window: status bar refresh
+constexpr UINT_PTR kStatusTimer = 2;   // On the main window: status text refresh
+constexpr UINT_PTR kFilterCloseTimer = 3;  // On a pane: an empty filter box closes
 
 // Segoe Fluent Icons / Segoe MDL2 Assets glyphs.
 constexpr WCHAR kGlyphBack = 0xE72B;
@@ -115,6 +117,7 @@ constexpr WCHAR kGlyphCopy = 0xE8C8;
 constexpr WCHAR kGlyphMove = 0xE8DE;
 constexpr WCHAR kGlyphSort = 0xE8CB;
 constexpr WCHAR kGlyphView = 0xE8A9;
+constexpr WCHAR kGlyphSliders = 0xE9E9;  // Sliders
 constexpr WCHAR kGlyphChevronDown = 0xE70D;
 constexpr WCHAR kGlyphStar = 0xE734;
 constexpr WCHAR kGlyphSync = 0xE895;
@@ -158,6 +161,8 @@ enum : UINT {
     IDM_UNDO_LAST,
     IDM_PLAY_HERE,
     IDM_DEFAULT_PLAYER,
+    IDM_PREVIEW,
+    IDM_REFRESH,
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -274,7 +279,6 @@ struct App {
     HWND tooltip = nullptr;
     HWND swapButton = nullptr;
     HWND syncButton = nullptr;
-    int toolbarSeparatorX = 0;
     Pane* panes[2] = {};
     int active = 0;
     double ratio = 0.5;
@@ -304,6 +308,12 @@ struct App {
     bool restartAfterExit = false;
     HFONT monoFont = nullptr;
     HFONT boldFont = nullptr;
+    HFONT titleFont = nullptr;     // The folder's name in a pane's header
+    HFONT bigIconFont = nullptr;
+    int captionHot = -1;           // Minimize, maximize or close; see CaptionRect
+    int captionPressed = -1;
+    bool captionActive = true;
+    HMENU windowMenu = nullptr;    // Restore, Move and so on
     bool draggingDivider = false;
     RECT dividerRect = {};
     HWND lastFocus = nullptr;
@@ -376,12 +386,20 @@ struct Pane {
     HWND path = nullptr;     // Text box, shown while typing a path
     HWND crumbs = nullptr;   // Clickable path bar
     HWND search = nullptr;
-    HWND refresh = nullptr;
     HWND star = nullptr;
-    HWND sort = nullptr;
+    HWND filterButton = nullptr;  // Opens the search box, and then closes it
     HWND view = nullptr;
-    HWND preview = nullptr;
-    int separatorX = 0;       // Before those three; 0 if there's no room
+    bool searchOpen = false;
+    std::wstring title;           // The folder's name, large in the header
+    RECT titleRect = {};
+    RECT titleRoom = {};          // As wide as the name may get
+    bool titleHot = false;
+    HBITMAP picture = nullptr;    // The folder's icon, large
+    std::vector<BYTE> pictureMask;
+    int pictureKey = -1;
+    int pictureSize = 0;
+    RECT pictureRect = {};
+    COLORREF wash = 0;            // The header's color, from that icon
     RECT pathBox = {};
     RECT searchBox = {};
     RECT statusRect = {};
@@ -395,8 +413,6 @@ struct Pane {
     int firstVisibleCrumb = 0;
     int folderIcon = -1;
     int hotPart = -1;
-    RECT iconRect = {};
-    RECT rootChevronRect = {};
     RECT overflowRect = {};
 
     // Filter and search
@@ -457,7 +473,7 @@ struct Pane {
     bool pendingMove = false;
     bool sortNewestFirst = false;  // Sort the Recent view once it opens
 
-    // Status bar
+    // Status text
     std::wstring statusText;
     std::wstring selectedSizeText;
     std::wstring freeSpaceText;
@@ -560,7 +576,6 @@ extern bool g_playHere;
 bool CopyTextFromPictures(const std::vector<std::wstring>& paths);
 bool IsViewablePhoto(const std::wstring& path);
 bool ActivateViewer();
-void ShowSortMenu(HWND button);
 void ShowViewMenu(HWND button);
 void ShowSavedFoldersMenu(HWND button, bool pairs);
 void ShowMoreMenu();
@@ -865,6 +880,21 @@ void UpdateFonts() {
     LOGFONTW boldLog = textLog;
     boldLog.lfWeight = FW_SEMIBOLD;
     g.boldFont = CreateFontIndirectW(&boldLog);
+    if (g.titleFont) {
+        DeleteObject(g.titleFont);
+    }
+    static const bool hasDisplayFont = FontExists(L"Segoe UI Variable Display");
+    LOGFONTW titleLog = boldLog;
+    titleLog.lfHeight = -S(21);
+    if (hasDisplayFont) {
+        wcscpy_s(titleLog.lfFaceName, L"Segoe UI Variable Display");
+    }
+    g.titleFont = CreateFontIndirectW(&titleLog);
+    if (g.bigIconFont) {
+        DeleteObject(g.bigIconFont);
+    }
+    iconFont.lfHeight = -S(30);
+    g.bigIconFont = CreateFontIndirectW(&iconFont);
     if (g.monoFont) {
         DeleteObject(g.monoFont);
     }
@@ -902,7 +932,9 @@ struct Glass {
     int sourceWidth = 0;
     int sourceHeight = 0;
 
-    // What's behind the window, as large as the window
+    // What's behind everything in the window, as large as the window: the glass
+    // or one plain color, with the panes' cards on it.
+    bool shown = false;  // It's glass
     HBITMAP bitmap = nullptr;
     HDC dc = nullptr;
     DWORD* pixels = nullptr;
@@ -911,8 +943,28 @@ struct Glass {
 };
 Glass g_glass;
 
+// A pane is a card with round corners. Its header takes some color from the
+// folder's icon.
+struct Card {
+    RECT rc = {};  // In the main window
+    bool active = false;
+    COLORREF wash = 0;
+};
+Card g_cards[2];
+constexpr int kCardRadius = 12;
+constexpr int kPaneHeader = 108;
+
+// The color of cards without the glass theme, the one Windows' file lists have.
+COLORREF CardColor() {
+    return g.dark ? g.colors.window : g.colors.editBackground;
+}
+
+HBRUSH CardBrush() {
+    return g.dark ? g.windowBrush : g.editBrush;
+}
+
 bool GlassShown() {
-    return g_glass.enabled && g_glass.pixels;
+    return g_glass.shown && g_glass.pixels;
 }
 
 // Whether the glass is behind this window: only in the main window.
@@ -920,10 +972,9 @@ bool HasGlass(HWND window) {
     return GlassShown() && GetAncestor(window, GA_ROOT) == g.main;
 }
 
-// Fills part of a window with what's behind it, or with a color if the glass
-// theme is off.
+// Fills part of a window with what's behind it. `solid` is for other windows.
 void FillGlass(HDC dc, HWND window, const RECT& rc, HBRUSH solid) {
-    if (!HasGlass(window)) {
+    if (!g_glass.pixels || GetAncestor(window, GA_ROOT) != g.main) {
         FillRect(dc, &rc, solid);
         return;
     }
@@ -988,6 +1039,12 @@ void FillLine(HDC dc, HWND window, const RECT& rc, COLORREF solid) {
 COLORREF SubtleColor(HWND window) {
     return HasGlass(window) ? MixColors(g.colors.text, g.colors.bar, 0.25)
                             : g.colors.subtle;
+}
+
+// The small text in a pane's header
+COLORREF QuietColor(HWND window) {
+    return HasGlass(window) ? SubtleColor(window)
+                            : MixColors(g.colors.text, CardColor(), 0.35);
 }
 
 // The path and search boxes. Each has one color, because Windows draws the
@@ -1061,6 +1118,8 @@ public:
     HDC dc;
     int base = GlassBase();
     RECT picture = {};  // Holds a picture that must stay solid
+    RECT icon = {};     // And an icon, of which `iconMask` tells the pixels
+    const std::vector<BYTE>* iconMask = nullptr;
 
     GlassPaint(HDC target, HWND window, const RECT& area)
         : dc(target), target_(target), area_(area) {
@@ -1116,6 +1175,18 @@ public:
                 std::copy_n(&shapes[static_cast<size_t>(y) * across], across,
                             &keep[static_cast<size_t>(found.top + y) * width +
                                   found.left]);
+            }
+        }
+        if (iconMask && IntersectRect(&found, &icon, &area_)) {
+            keep.resize(static_cast<size_t>(width) * height);
+            int across = icon.right - icon.left;
+            for (int y = found.top; y < found.bottom; y++) {
+                for (int x = found.left; x < found.right; x++) {
+                    keep[static_cast<size_t>(y - area_.top) * width + x -
+                         area_.left] |=
+                        (*iconMask)[static_cast<size_t>(y - icon.top) * across +
+                                    x - icon.left];
+                }
             }
         }
         MakeClear(pixels_, static_cast<size_t>(width) * height, base,
@@ -1184,6 +1255,7 @@ LRESULT CALLBACK ButtonHoverProc(HWND hWnd,
             RemovePropW(hWnd, L"primary");
             RemovePropW(hWnd, L"compact");
             RemovePropW(hWnd, L"filled");
+            RemovePropW(hWnd, L"onbox");
             RemoveWindowSubclass(hWnd, ButtonHoverProc, 0);
             break;
     }
@@ -1229,6 +1301,15 @@ void DrawButton(const DRAWITEMSTRUCT* dis) {
     bool hot = GetPropW(dis->hwndItem, L"hot") != nullptr;
 
     FillGlass(dc, dis->hwndItem, rc, g.barBrush);
+    if (GetPropW(dis->hwndItem, L"onbox")) {
+        // The one in the search box
+        HWND parent = GetParent(dis->hwndItem);
+        auto* pane =
+            reinterpret_cast<Pane*>(GetWindowLongPtrW(parent, GWLP_USERDATA));
+        HBRUSH back = CreateSolidBrush(BoxColor(parent, pane->searchBox));
+        FillRect(dc, &rc, back);
+        DeleteObject(back);
+    }
     bool checked = GetPropW(dis->hwndItem, L"checked") != nullptr;
     bool primary = GetPropW(dis->hwndItem, L"primary") != nullptr && !disabled;
     // Always with a background, and the text in the middle.
@@ -1430,16 +1511,23 @@ void FocusView(Pane* pane) {
     }
 }
 
-void UpdateTitle() {
-    Pidl folder = GetPaneFolder(ActivePane());
-    std::wstring name = PidlName(folder.Get(), SIGDN_NORMALDISPLAY);
-    if (const auto& view = ActivePane()->archive) {
-        name = FileNameOf(ArchivePlace(*view, view->folder));
+// The name of what a pane shows.
+std::wstring PaneName(Pane* pane) {
+    if (const auto& view = pane->archive) {
+        return FileNameOf(ArchivePlace(*view, view->folder));
     }
+    Pidl folder = GetPaneFolder(pane);
+    return PidlName(folder.Get(), SIGDN_NORMALDISPLAY);
+}
+
+void UpdateTitle() {
+    std::wstring name = PaneName(ActivePane());
     std::wstring title =
         name.empty() ? std::wstring(kAppName) : name + L" - " + kAppName;
     SetWindowTextW(g.main, title.c_str());
 }
+
+void UpdateCard(Pane* pane);
 
 void SetActivePane(int index) {
     if (g.active == index) {
@@ -1447,7 +1535,7 @@ void SetActivePane(int index) {
     }
     g.active = index;
     for (Pane* pane : g.panes) {
-        InvalidateRect(pane->hwnd, nullptr, FALSE);
+        UpdateCard(pane);
     }
     UpdateTitle();
 }
@@ -2886,16 +2974,10 @@ void LayoutCrumbs(Pane* pane) {
     RECT rc;
     GetClientRect(pane->crumbs, &rc);
     int height = rc.bottom;
-    int x = S(6);
-
-    pane->iconRect = {x, (height - g.iconSize) / 2, x + g.iconSize,
-                      (height - g.iconSize) / 2 + g.iconSize};
-    x += g.iconSize + S(2);
-    pane->rootChevronRect = {x, 0, x + S(18), height};
-    x += S(18);
+    int x = 0;
 
     int count = static_cast<int>(pane->crumbList.size());
-    int chevronWidth = S(18);
+    int chevronWidth = S(16);
     std::vector<int> widths(count);
     HDC dc = GetDC(pane->crumbs);
     HGDIOBJ oldFont = SelectObject(dc, g.textFont);
@@ -2905,7 +2987,7 @@ void LayoutCrumbs(Pane* pane) {
         const std::wstring& name = pane->crumbList[i].name;
         GetTextExtentPoint32W(dc, name.c_str(), static_cast<int>(name.size()),
                               &size);
-        widths[i] = size.cx + S(12);
+        widths[i] = size.cx + S(8);
         total += widths[i] + chevronWidth;
     }
     SelectObject(dc, oldFont);
@@ -2948,6 +3030,157 @@ void LayoutCrumbs(Pane* pane) {
     }
 }
 
+// The large icon in the header, and the color the header takes from it.
+void LoadPanePicture(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+    int size = S(44);
+    if (pane->folderIcon >= 0 && pane->folderIcon == pane->pictureKey &&
+        size == pane->pictureSize) {
+        return;
+    }
+    if (pane->picture) {
+        DeleteObject(pane->picture);
+        pane->picture = nullptr;
+    }
+    pane->pictureKey = pane->folderIcon;
+    pane->pictureSize = size;
+    pane->pictureMask.clear();
+    pane->wash = g.colors.accent;
+
+    ComPtr<IShellItemImageFactory> images;
+    HBITMAP bitmap = nullptr;
+    if (!pidl || FAILED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(images.Put()))) ||
+        FAILED(images->GetImage({size, size}, SIIGBF_ICONONLY, &bitmap)) ||
+        !bitmap) {
+        return;
+    }
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP own = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!own) {
+        DeleteObject(bitmap);
+        return;
+    }
+    DWORD* pixels = static_cast<DWORD*>(bits);
+    const size_t count = static_cast<size_t>(size) * size;
+    HDC dc = GetDC(nullptr);
+    BITMAP about = {};
+    GetObjectW(bitmap, sizeof(about), &about);
+    bool read = about.bmWidth == size && std::abs(about.bmHeight) == size &&
+                GetDIBits(dc, bitmap, 0, size, pixels, &info,
+                          DIB_RGB_COLORS) == size;
+    ReleaseDC(nullptr, dc);
+    DeleteObject(bitmap);
+    if (!read) {
+        DeleteObject(own);
+        return;
+    }
+    // Drawing needs the colors times alpha, and icons don't always come so.
+    bool plain = false;
+    for (size_t i = 0; i < count && !plain; i++) {
+        DWORD alpha = pixels[i] >> 24;
+        plain = ((pixels[i] >> 16) & 255) > alpha ||
+                ((pixels[i] >> 8) & 255) > alpha || (pixels[i] & 255) > alpha;
+    }
+    for (size_t i = 0; i < count && plain; i++) {
+        DWORD alpha = pixels[i] >> 24;
+        DWORD result = alpha << 24;
+        for (int shift = 0; shift < 24; shift += 8) {
+            result |= (((pixels[i] >> shift) & 255) * alpha + 127) / 255 << shift;
+        }
+        pixels[i] = result;
+    }
+    pane->picture = own;
+    pane->pictureMask.resize(count);
+    // Colorful pixels count most.
+    double sum[3] = {};
+    double total = 0;
+    for (size_t i = 0; i < count; i++) {
+        double part[3];
+        int alpha = pixels[i] >> 24;
+        pane->pictureMask[i] = alpha > 250;
+        for (int c = 0; c < 3; c++) {
+            part[c] = (pixels[i] >> (16 - 8 * c)) & 255;  // Already times alpha
+        }
+        double vivid = *std::max_element(part, part + 3) -
+                       *std::min_element(part, part + 3);
+        for (int c = 0; c < 3; c++) {
+            sum[c] += part[c] * vivid;
+        }
+        total += vivid;
+    }
+    if (total < count * 6.0) {
+        return;  // A gray icon
+    }
+    double brightest = std::max({sum[0], sum[1], sum[2], 1.0});
+    pane->wash = RGB(sum[0] / brightest * 215, sum[1] / brightest * 215,
+                     sum[2] / brightest * 215);
+}
+
+// The name gets the room it needs, so that only the name can be clicked.
+void PlacePaneTitle(Pane* pane) {
+    HDC dc = GetDC(pane->hwnd);
+    HGDIOBJ old = SelectObject(dc, g.titleFont);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, pane->title.c_str(),
+                          static_cast<int>(pane->title.size()), &size);
+    SelectObject(dc, old);
+    ReleaseDC(pane->hwnd, dc);
+    pane->titleRect = pane->titleRoom;
+    pane->titleRect.right =
+        std::max(pane->titleRoom.left,
+                 std::min(pane->titleRoom.right,
+                          pane->titleRoom.left + size.cx + S(28)));
+    TTTOOLINFOW ti = {};
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = pane->hwnd;
+    ti.uId = 1;
+    ti.rect = pane->titleRect;
+    SendMessageW(g.tooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+// Windows has Downloads, Music and so on right on the desktop. The path shows
+// where they really are.
+void AddParentCrumbs(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
+    auto& crumbs = pane->crumbList;
+    if (crumbs.empty()) {
+        if (!pidl) {
+            return;
+        }
+        Crumb crumb;  // The desktop itself
+        crumb.pidl = ClonePidl(pidl);
+        crumb.name = PidlName(pidl, SIGDN_NORMALDISPLAY);
+        crumbs.push_back(std::move(crumb));
+    }
+    WCHAR path[MAX_PATH] = {};
+    std::wstring first = PidlName(crumbs[0].pidl.Get(), SIGDN_FILESYSPATH);
+    if (first.empty() || first.size() >= ARRAYSIZE(path) || first[1] != L':') {
+        return;
+    }
+    wcscpy_s(path, first.c_str());
+    while (!PathIsRootW(path) && PathRemoveFileSpecW(path)) {
+        Crumb crumb;
+        if (FAILED(SHParseDisplayName(path, nullptr, crumb.pidl.Put(), 0,
+                                      nullptr))) {
+            return;
+        }
+        crumb.name = PidlName(crumb.pidl.Get(), SIGDN_NORMALDISPLAY);
+        crumbs.insert(crumbs.begin(), std::move(crumb));
+    }
+    Crumb computer;
+    computer.pidl = ClonePidl(crumbs[0].pidl.Get());
+    if (ILRemoveLastID(reinterpret_cast<PUIDLIST_RELATIVE>(
+            const_cast<PIDLIST_ABSOLUTE>(computer.pidl.Get()))) &&
+        computer.pidl.Get()->mkid.cb != 0) {
+        computer.name = PidlName(computer.pidl.Get(), SIGDN_NORMALDISPLAY);
+        crumbs.insert(crumbs.begin(), std::move(computer));
+    }
+}
+
 void RebuildCrumbs(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     pane->crumbList.clear();
     pane->hotPart = kPartNone;
@@ -2977,17 +3210,28 @@ void RebuildCrumbs(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
             break;
         }
     }
+    AddParentCrumbs(pane, pane->archive ? nullptr : pidl);
     if (pane->archive) {
         AddArchiveCrumbs(pane);
     }
-    pane->folderIcon = IconIndexForPidl(pane->archive ? file.Get() : pidl);
+    PCIDLIST_ABSOLUTE shown = pane->archive ? file.Get() : pidl;
+    pane->folderIcon = IconIndexForPidl(shown);
     LayoutCrumbs(pane);
     InvalidateRect(pane->crumbs, nullptr, FALSE);
+    pane->title = pane->archive ? PaneName(pane)
+                                : PidlName(pidl, SIGDN_NORMALDISPLAY);
+    LoadPanePicture(pane, shown);
+    PlacePaneTitle(pane);
+    UpdateCard(pane);
 }
 
 RECT CrumbPartRect(Pane* pane, int part) {
     if (part == kPartRootChevron) {
-        return pane->rootChevronRect;
+        // The folder's name in the header
+        RECT rc = pane->titleRect;
+        MapWindowPoints(pane->hwnd, pane->crumbs, reinterpret_cast<POINT*>(&rc),
+                        2);
+        return rc;
     }
     if (part == kPartOverflow) {
         return pane->overflowRect;
@@ -3001,9 +3245,6 @@ RECT CrumbPartRect(Pane* pane, int part) {
 }
 
 int CrumbHitTest(Pane* pane, POINT pt) {
-    if (PtInRect(&pane->rootChevronRect, pt)) {
-        return kPartRootChevron;
-    }
     if (PtInRect(&pane->overflowRect, pt)) {
         return kPartOverflow;
     }
@@ -3035,16 +3276,15 @@ constexpr WCHAR kGlyphSearch = 0xE721;
 void PaintCrumbs(Pane* pane, HDC dc) {
     RECT rc;
     GetClientRect(pane->crumbs, &rc);
-    HBRUSH back = CreateSolidBrush(BoxColor(pane->hwnd, pane->pathBox));
-    FillRect(dc, &rc, back);
-    DeleteObject(back);
+    FillGlass(dc, pane->crumbs, rc, g.barBrush);
     SetBkMode(dc, TRANSPARENT);
+    COLORREF quiet = QuietColor(pane->hwnd);
 
-    if (pane->hotPart != kPartNone) {
+    if (pane->hotPart != kPartNone && pane->hotPart != kPartRootChevron) {
         RECT hot = CrumbPartRect(pane, pane->hotPart);
         InflateRect(&hot, 0, -S(2));
         HBRUSH brush = CreateSolidBrush(
-            GlassColor(pane->hwnd, pane->pathBox, g.colors.hover, 0.2));
+            GlassColor(pane->hwnd, pane->pathBox, g.colors.hover, 0.12));
         HGDIOBJ oldBrush = SelectObject(dc, brush);
         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
         RoundRect(dc, hot.left, hot.top, hot.right + 1, hot.bottom + 1, S(6),
@@ -3054,17 +3294,9 @@ void PaintCrumbs(Pane* pane, HDC dc) {
         DeleteObject(brush);
     }
 
-    if (g.smallImages && pane->folderIcon >= 0) {
-        ImageList_Draw(g.smallImages, pane->folderIcon, dc,
-                       pane->iconRect.left, pane->iconRect.top,
-                       ILD_TRANSPARENT);
-    }
-    DrawGlyph(dc, kGlyphChevronRight, g.smallIconFont, pane->rootChevronRect,
-              g.colors.text);
-
     if (pane->firstVisibleCrumb > 0) {
         HGDIOBJ old = SelectObject(dc, g.textFont);
-        SetTextColor(dc, g.colors.text);
+        SetTextColor(dc, quiet);
         DrawTextW(dc, L"\u00AB", 1, &pane->overflowRect,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, old);
@@ -3075,14 +3307,18 @@ void PaintCrumbs(Pane* pane, HDC dc) {
          i < static_cast<int>(pane->crumbList.size()); i++) {
         const Crumb& crumb = pane->crumbList[i];
         SelectObject(dc, g.textFont);
-        SetTextColor(dc, g.colors.text);
+        SetTextColor(dc, pane->hotPart == 2 * i ? g.colors.text : quiet);
         RECT textRect = crumb.textRect;
         DrawTextW(dc, crumb.name.c_str(), static_cast<int>(crumb.name.size()),
                   &textRect,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                       DT_NOPREFIX);
-        DrawGlyph(dc, kGlyphChevronRight, g.smallIconFont, crumb.chevronRect,
-                  g.colors.text);
+        // The last one shows only under the mouse; it lists what's in the folder.
+        if (i + 1 < static_cast<int>(pane->crumbList.size()) ||
+            pane->hotPart >= 0) {
+            DrawGlyph(dc, kGlyphChevronRight, g.smallIconFont, crumb.chevronRect,
+                      pane->hotPart == 2 * i + 1 ? g.colors.text : quiet);
+        }
     }
     SelectObject(dc, oldFont);
 }
@@ -3521,6 +3757,7 @@ void BeginPathEdit(Pane* pane) {
     ResetPathText(pane);
     ShowWindow(pane->crumbs, SW_HIDE);
     ShowWindow(pane->path, SW_SHOW);
+    InvalidateRect(pane->hwnd, &pane->pathBox, FALSE);
     SetFocus(pane->path);
     SendMessageW(pane->path, EM_SETSEL, 0, -1);
 }
@@ -3532,6 +3769,7 @@ void EndPathEdit(Pane* pane) {
     pane->editingPath = false;
     ShowWindow(pane->path, SW_HIDE);
     ShowWindow(pane->crumbs, SW_SHOW);
+    InvalidateRect(pane->hwnd, &pane->pathBox, FALSE);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3672,6 +3910,7 @@ void OnPaneNavigationPending(Pane* pane) {
     }
     if (GetWindowTextLengthW(pane->search) > 0) {
         SetSearchTextSilently(pane, L"");
+        SetTimer(pane->hwnd, kFilterCloseTimer, 200, nullptr);
     }
 }
 
@@ -3731,8 +3970,68 @@ void SearchSubfolders(Pane* pane) {
                           PidlName(origin.Get(), SIGDN_NORMALDISPLAY));
 }
 
-// Esc in the search box: clear it, and leave search results.
+void LayoutPaneHeader(Pane* pane);
+void UpdateViewBorder(Pane* pane);
+void BuildGlass(const RECT* part = nullptr);
+
+// Redraws a pane. Windows' file list needs it only when the glass behind it has
+// changed.
+void RedrawPane(Pane* pane, bool list) {
+    if (list) {
+        RedrawWindow(pane->hwnd, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ALLCHILDREN);
+        return;
+    }
+    InvalidateRect(pane->hwnd, nullptr, FALSE);
+    for (HWND child : {pane->back, pane->forward, pane->up, pane->star,
+                       pane->filterButton, pane->view, pane->crumbs, pane->path,
+                       pane->search, pane->archiveTo, pane->archiveHere}) {
+        if (child) {
+            InvalidateRect(child, nullptr, FALSE);
+        }
+    }
+}
+
+// The search box takes the place of the status text while it's needed.
+void OpenSearchBox(Pane* pane, bool open) {
+    KillTimer(pane->hwnd, kFilterCloseTimer);
+    if (open == pane->searchOpen) {
+        return;
+    }
+    pane->searchOpen = open;
+    SetPropW(pane->filterButton, L"glyph",
+             reinterpret_cast<HANDLE>(
+                 static_cast<UINT_PTR>(open ? 0xE711 : kGlyphSearch)));
+    TTTOOLINFOW ti = {};
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = pane->hwnd;
+    ti.uId = reinterpret_cast<UINT_PTR>(pane->filterButton);
+    ti.lpszText = const_cast<PWSTR>(
+        open ? L"Clear and close (Esc)"
+             : L"Filter this folder, or search it and its subfolders (Ctrl+F)");
+    SendMessageW(g.tooltip, TTM_UPDATETIPTEXTW, 0,
+                 reinterpret_cast<LPARAM>(&ti));
+    LayoutPaneHeader(pane);
+}
+
+// An empty box closes once you're doing something else in DualPane.
+void CloseEmptySearchBox(Pane* pane) {
+    if (pane->searchOpen && GetFocus() != pane->search &&
+        GetForegroundWindow() == g.main &&
+        GetWindowTextLengthW(pane->search) == 0) {
+        OpenSearchBox(pane, false);
+    }
+}
+
+void LeaveSearch(Pane* pane);
+
+// Esc in the search box: clear it, leave search results, and close the box.
 void ClearSearch(Pane* pane) {
+    LeaveSearch(pane);
+    OpenSearchBox(pane, false);
+}
+
+void LeaveSearch(Pane* pane) {
     KillTimer(pane->hwnd, kFilterTimer);
     if (pane->archive) {
         SetSearchTextSilently(pane, L"");
@@ -3757,12 +4056,14 @@ void ClearSearch(Pane* pane) {
 
 void FocusSearchBox(Pane* pane) {
     SetActivePane(pane->index);
+    OpenSearchBox(pane, true);
     SetFocus(pane->search);
     SendMessageW(pane->search, EM_SETSEL, 0, -1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Status bar: "5 items · 1 selected (1.2 MB) · 324 GB free"
+// Status text in a pane's header: "5 items · 324 GB free" or
+// "2 selected · 5.9 MB"
 
 std::wstring FormatBytes(ULONGLONG bytes) {
     WCHAR buffer[64];
@@ -3846,20 +4147,21 @@ void UpdateStatus(Pane* pane) {
         }
     }
 
-    const std::wstring separator = L"   \u00B7   ";
-    std::wstring text = std::to_wstring(itemCount) +
-                        (itemCount == 1 ? L" item" : L" items");
-    if (pane->filterActive) {
-        text += L" match the filter";
-    }
+    const std::wstring separator = L" \u00B7 ";
+    std::wstring text;
     if (selectedCount > 0) {
-        text += separator + std::to_wstring(selectedCount) + L" selected";
+        text = std::to_wstring(selectedCount) + L" selected";
         if (!pane->selectedSizeText.empty()) {
-            text += L" (" + pane->selectedSizeText + L")";
+            text += separator + pane->selectedSizeText;
         }
-    }
-    if (!pane->freeSpaceText.empty()) {
-        text += separator + pane->freeSpaceText;
+    } else {
+        text = std::to_wstring(itemCount) +
+               (itemCount == 1 ? L" item" : L" items");
+        if (pane->filterActive) {
+            text += L" match the filter";
+        } else if (!pane->freeSpaceText.empty()) {
+            text += separator + pane->freeSpaceText;
+        }
     }
 
     if (text != pane->statusText) {
@@ -4843,10 +5145,30 @@ LRESULT CALLBACK FavoritesWndProc(HWND hWnd,
             InvalidateRect(hWnd, nullptr, FALSE);
             return 0;
 
+        case WM_NCHITTEST: {
+            // The window's top edge
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hWnd, &pt);
+            if (pt.y < S(6) && !IsZoomed(g.main)) {
+                return HTTRANSPARENT;
+            }
+            break;
+        }
+
+        case WM_LBUTTONDBLCLK:
         case WM_LBUTTONDOWN:
         case WM_MBUTTONDOWN: {
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             int index = FavoriteAt(pt);
+            if (index == -1 && uMsg != WM_MBUTTONDOWN) {
+                // It's in the title bar.
+                ClientToScreen(hWnd, &pt);
+                SendMessageW(g.main,
+                             uMsg == WM_LBUTTONDBLCLK ? WM_NCLBUTTONDBLCLK
+                                                      : WM_NCLBUTTONDOWN,
+                             HTCAPTION, MAKELPARAM(pt.x, pt.y));
+                return 0;
+            }
             if (index == -2) {
                 ShowFavoritesOverflow();
                 return 0;
@@ -6258,7 +6580,7 @@ bool TryPreviewHandler(Pane* pane,
 
     ComPtr<IPreviewHandlerVisuals> visuals;
     if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(visuals.Put())))) {
-        visuals->SetBackgroundColor(g.colors.window);
+        visuals->SetBackgroundColor(CardColor());
         visuals->SetTextColor(g.colors.text);
     }
 
@@ -6582,18 +6904,8 @@ void PaintPreview(Pane* pane, HDC dc) {
     SelectObject(dc, oldFont);
 }
 
-void UpdatePreviewButton(Pane* pane) {
-    if (pane->showPreview) {
-        SetPropW(pane->preview, L"checked", reinterpret_cast<HANDLE>(1));
-    } else {
-        RemovePropW(pane->preview, L"checked");
-    }
-    InvalidateRect(pane->preview, nullptr, FALSE);
-}
-
 void TogglePreview(Pane* pane) {
     pane->showPreview = !pane->showPreview;
-    UpdatePreviewButton(pane);
     if (!pane->showPreview) {
         ClearPreview(pane);
     }
@@ -13033,7 +13345,10 @@ void PlaceSuggestions(Pane* pane, int height) {
     RECT box = pane->searchBox;
     MapWindowPoints(pane->hwnd, nullptr, reinterpret_cast<POINT*>(&box), 2);
     int width = std::max(static_cast<int>(box.right - box.left), S(460));
-    int x = box.right - width;
+    RECT whole;
+    GetWindowRect(pane->hwnd, &whole);
+    int x = std::max(static_cast<int>(box.right) - width,
+                     static_cast<int>(whole.left) + S(8));
     MONITORINFO monitor = {sizeof(monitor)};
     if (GetMonitorInfoW(MonitorFromRect(&box, MONITOR_DEFAULTTONEAREST),
                         &monitor)) {
@@ -30066,112 +30381,96 @@ bool HandleTrimCommand(UINT command,
 ////////////////////////////////////////////////////////////////////////////////
 // Layout
 
-constexpr int kHeaderHeight = 44;
+constexpr int kHeaderHeight = 48;
+constexpr int kPaneSide = 6;    // Around the file list, for the round corners
+constexpr int kPaneBottom = 4;
+constexpr int kWindowMargin = 12;
+constexpr int kPaneGap = 10;
+constexpr int kCaptionButton = 46;  // The width of minimize, maximize and close
 
 void LayoutArchive(Pane* pane, RECT rc);
+
+// A pane's header: the folder's icon, name and path, then the buttons and the
+// status text or the search box.
+void LayoutPaneHeader(Pane* pane) {
+    RECT rc;
+    GetClientRect(pane->hwnd, &rc);
+    int width = rc.right;
+    auto place = [](HWND button, int x, int y, int w) {
+        SetWindowPos(button, nullptr, x, y, w, S(32),
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    };
+
+    pane->pictureRect = {S(16), S(14), S(16) + S(44), S(14) + S(44)};
+    int starX = width - S(12) - S(32);
+    place(pane->star, starX, S(20), S(32));
+    int left = pane->pictureRect.right + S(14);
+    int right = std::max(left, starX - S(8));
+    pane->titleRoom = {left - S(6), S(9), right, S(38)};
+    PlacePaneTitle(pane);
+    pane->pathBox = {left - S(4), S(38), right, S(62)};
+    int pathWidth = pane->pathBox.right - pane->pathBox.left;
+    SetWindowPos(pane->crumbs, nullptr, pane->pathBox.left, pane->pathBox.top,
+                 pathWidth, S(24), SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutCrumbs(pane);
+    int editHeight = g.textHeight + S(2);
+    SetWindowPos(pane->path, nullptr, pane->pathBox.left + S(8),
+                 pane->pathBox.top + (S(24) - editHeight) / 2,
+                 std::max(0, pathWidth - S(16)), editHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+
+    int top = S(70);
+    int x = S(12);
+    for (HWND button : {pane->back, pane->forward, pane->up}) {
+        place(button, x, top, S(32));
+        x += S(34);
+    }
+    bool narrow = width < S(440);
+    SetCompactButton(pane->view, narrow);
+    SetCompactButton(pane->filterButton, narrow || pane->searchOpen);
+    int viewWidth = LabelButtonWidth(pane->view);
+    int end = width - S(12) - viewWidth;
+    place(pane->view, end, top, viewWidth);
+    end -= S(4);
+    if (pane->searchOpen) {
+        int room = std::max(0, end - x - S(4));
+        pane->searchBox = {end - std::min(room, S(320)), top, end, top + S(32)};
+        SetPropW(pane->filterButton, L"onbox", reinterpret_cast<HANDLE>(1));
+        SetWindowPos(pane->filterButton, nullptr, end - S(30), top + S(3), S(27),
+                     S(26), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        end = pane->searchBox.left;
+    } else {
+        RemovePropW(pane->filterButton, L"onbox");
+        pane->searchBox = {end, top, end, top + S(32)};
+        int filterWidth = LabelButtonWidth(pane->filterButton);
+        end -= filterWidth;
+        place(pane->filterButton, end, top, filterWidth);
+    }
+    SetWindowPos(pane->search, nullptr, pane->searchBox.left + S(32),
+                 top + (S(32) - editHeight) / 2,
+                 std::max(0, static_cast<int>(pane->searchBox.right -
+                                              pane->searchBox.left) -
+                                 S(66)),
+                 editHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE |
+                     (pane->searchOpen ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    pane->statusRect = {x + S(8), top, end - S(8), top + S(32)};
+    if (pane->statusRect.right - pane->statusRect.left < S(60)) {
+        pane->statusRect = {};
+    }
+    RedrawPane(pane, false);
+}
 
 void LayoutPane(Pane* pane) {
     RECT rc;
     GetClientRect(pane->hwnd, &rc);
+    LayoutPaneHeader(pane);
 
-    // A thin frame around the pane, drawn in the accent color when it's the
-    // active pane.
-    int frame = std::max(2, S(2));
-    RECT inner = {frame, frame, std::max(frame, static_cast<int>(rc.right) - frame),
-                  std::max(frame, static_cast<int>(rc.bottom) - frame)};
-    int innerWidth = std::max(0, static_cast<int>(inner.right - inner.left));
-
-    int barHeight = S(44);
-    int buttonSize = S(32);
-    int gap = S(2);
-    int top = inner.top + (barHeight - buttonSize) / 2;
-    int x = inner.left + S(4);
-
-    // What fits. The path comes first: when it gets too short, the search box
-    // shrinks and then the buttons go that have a key or a menu too.
-    int step = buttonSize + gap;
-    int searchWidth = std::clamp(innerWidth * 28 / 100, S(110), S(280));
-    std::vector<HWND> hidden;
-    auto shown = [&](HWND button) {
-        return std::find(hidden.begin(), hidden.end(), button) == hidden.end();
-    };
-    auto pathRoom = [&] {
-        int used = S(4) + S(4) + S(4) + S(6) + searchWidth + S(6);
-        for (HWND button : {pane->back, pane->forward, pane->up, pane->star,
-                            pane->refresh, pane->sort, pane->view,
-                            pane->preview}) {
-            used += shown(button) ? step : 0;
-        }
-        return innerWidth - used - (shown(pane->view) ? S(12) : 0);
-    };
-    int wanted = S(96);
-    if (pathRoom() < wanted) {
-        searchWidth = std::max(S(110), searchWidth - (wanted - pathRoom()));
-    }
-    for (HWND button : {pane->refresh, pane->forward, pane->preview,
-                        pane->sort, pane->view}) {
-        if (pathRoom() < wanted) {
-            hidden.push_back(button);
-        }
-    }
-    if (pathRoom() < wanted) {
-        searchWidth = std::max(S(70), searchWidth - (wanted - pathRoom()));
-    }
-    auto place = [&](HWND button, int left) {
-        SetWindowPos(button, nullptr, left, top, buttonSize, buttonSize,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS |
-                         (shown(button) ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-        return shown(button);
-    };
-
-    for (HWND button : {pane->back, pane->forward, pane->up}) {
-        if (place(button, x)) {
-            x += step;
-        }
-    }
-
-    pane->searchBox = {inner.right - S(6) - searchWidth, top,
-                       inner.right - S(6), top + buttonSize};
-    int starX = pane->searchBox.left - S(6) + gap;
-    for (HWND button : {pane->preview, pane->view, pane->sort}) {
-        if (place(button, starX - step)) {
-            starX -= step;
-        }
-    }
-    pane->separatorX = 0;
-    if (shown(pane->view)) {
-        pane->separatorX = starX - S(7);
-        starX -= S(12);
-    }
-    for (HWND button : {pane->refresh, pane->star}) {
-        if (place(button, starX - step)) {
-            starX -= step;
-        }
-    }
-
-    pane->pathBox = {x + S(4), top, std::max(x + S(4), starX - S(4)),
-                     top + buttonSize};
-    int pathWidth = std::max(0, static_cast<int>(pane->pathBox.right -
-                                                 pane->pathBox.left));
-    SetWindowPos(pane->crumbs, nullptr, pane->pathBox.left + S(2),
-                 pane->pathBox.top + S(2), std::max(0, pathWidth - S(4)),
-                 buttonSize - S(4), SWP_NOZORDER | SWP_NOACTIVATE);
-    LayoutCrumbs(pane);
-
-    int editHeight = g.textHeight + S(2);
-    int editTop = top + (buttonSize - editHeight) / 2;
-    SetWindowPos(pane->path, nullptr, pane->pathBox.left + S(10), editTop,
-                 std::max(0, pathWidth - S(20)), editHeight,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(pane->search, nullptr, pane->searchBox.left + S(32), editTop,
-                 std::max(0, static_cast<int>(pane->searchBox.right -
-                                              pane->searchBox.left) -
-                                 S(40)),
-                 editHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-
-    int statusTop = std::max(static_cast<int>(inner.top) + barHeight,
-                             static_cast<int>(inner.bottom) - S(26));
-    pane->statusRect = {inner.left, statusTop, inner.right, inner.bottom};
+    int top = std::min<int>(S(kPaneHeader), rc.bottom);
+    int side = S(kPaneSide);
+    RECT inner = {side, top, std::max<int>(side, rc.right - side),
+                  std::max<int>(top, rc.bottom - S(kPaneBottom))};
+    int innerWidth = inner.right - inner.left;
     int viewRight = inner.right;
     pane->previewRect = {};
     pane->previewSplitter = {};
@@ -30179,25 +30478,29 @@ void LayoutPane(Pane* pane) {
         int previewWidth = static_cast<int>(innerWidth * g.previewRatio);
         previewWidth = std::clamp(previewWidth, S(160),
                                   std::max(S(160), innerWidth - S(220)));
-        pane->previewRect = {inner.right - previewWidth, inner.top + barHeight,
-                             inner.right, statusTop};
+        pane->previewRect = {inner.right - previewWidth, inner.top, inner.right,
+                             inner.bottom};
         pane->previewSplitter = {pane->previewRect.left - S(6),
                                  pane->previewRect.top, pane->previewRect.left,
                                  pane->previewRect.bottom};
         viewRight = pane->previewSplitter.left;
     }
     if (pane->browser) {
-        RECT view = {inner.left, inner.top + barHeight, viewRight,
-                     pane->statusRect.top};
+        RECT view = {inner.left, inner.top, viewRight, inner.bottom};
         pane->browser->SetRect(nullptr, view);
+        UpdateViewBorder(pane);
         LayoutArchive(pane, view);
     }
     LayoutPreviewContents(pane);
-    InvalidateRect(pane->hwnd, nullptr, FALSE);
-    if (GlassShown()) {
-        RedrawWindow(pane->hwnd, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_ALLCHILDREN);
-    }
+    RedrawPane(pane, GlassShown());
+}
+
+// Where minimize (0), maximize (1) and close (2) are.
+RECT CaptionRect(int index) {
+    RECT rc;
+    GetClientRect(g.main, &rc);
+    LONG right = rc.right - (2 - index) * S(kCaptionButton);
+    return {right - S(kCaptionButton), 0, right, S(kHeaderHeight)};
 }
 
 void LayoutMain() {
@@ -30211,8 +30514,10 @@ void LayoutMain() {
     int buttonHeight = S(32);
     CreateHeaderButtons();
 
-    // [Recent] [Favorites] [Pairs] ... [Swap] [Sync] | [Update to 3.x]
-    // [Basket] [Quick Share] [...]
+    // (icon) [Recent] [Favorites] [Pairs] ... [Swap] [Sync] [Update to 3.x]
+    // [Basket] [Quick Share] [...] (minimize, maximize, close)
+    const int iconRoom = S(38);
+    const int captionRoom = 3 * S(kCaptionButton);
     auto visible = [](HWND button) {
         return button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE);
     };
@@ -30220,7 +30525,7 @@ void LayoutMain() {
     HWND rightButtons[] = {g.swapButton, g.syncButton, g.basketButton,
                            g.inboxButton};
     auto rightWidth = [&] {
-        int total = S(8) + S(36) + S(12) + S(12);
+        int total = captionRoom + S(8) + S(36) + S(16);
         for (HWND button : {g.swapButton, g.syncButton, g.basketButton,
                             g.inboxButton, g.updateButton}) {
             total += visible(button) ? LabelButtonWidth(button) + S(4) : 0;
@@ -30228,7 +30533,7 @@ void LayoutMain() {
         return total;
     };
     auto leftWidthNeeded = [&] {
-        int total = S(8);
+        int total = iconRoom + S(8);
         for (HWND button : leftButtons) {
             total += LabelButtonWidth(button) + S(4);
         }
@@ -30241,6 +30546,7 @@ void LayoutMain() {
     for (HWND button : leftButtons) {
         SetCompactButton(button, false);
     }
+    SetCompactButton(g.updateButton, false);
     int favorites = g.favoritesOnBar ? S(18) + FavoriteChipsWidth() : 0;
     if (leftWidthNeeded() + favorites + rightWidth() > width) {
         for (HWND button : rightButtons) {
@@ -30252,8 +30558,11 @@ void LayoutMain() {
             SetCompactButton(button, true);
         }
     }
+    if (leftWidthNeeded() + rightWidth() > width) {
+        SetCompactButton(g.updateButton, true);
+    }
 
-    int right = width - S(8);
+    int right = width - captionRoom - S(8);
     auto placeRight = [&](HWND button, int buttonWidth) {
         if (!visible(button)) {
             return;
@@ -30268,35 +30577,51 @@ void LayoutMain() {
     placeRight(g.inboxButton, LabelButtonWidth(g.inboxButton));
     placeRight(g.basketButton, LabelButtonWidth(g.basketButton));
     placeRight(g.updateButton, LabelButtonWidth(g.updateButton));
-    right -= S(5);
-    g.toolbarSeparatorX = right;
-    right -= S(7);
     placeRight(g.syncButton, LabelButtonWidth(g.syncButton));
     placeRight(g.swapButton, LabelButtonWidth(g.swapButton));
-    SetWindowPos(g.favoritesBar, nullptr, 0, 0, std::max(0, right), topBar,
+    SetWindowPos(g.favoritesBar, nullptr, iconRoom, 0,
+                 std::max(0, right - iconRoom), topBar,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     LayoutFavoritesBar();
     InvalidateRect(g.favoritesBar, nullptr, FALSE);
 
-    int divider = S(8);
-    int available = std::max(0, width - divider);
+    // The two cards, with the music bar below them
+    int margin = S(kWindowMargin);
+    int gap = S(kPaneGap);
+    int bottom = SongBarHeight() ? height : std::max(topBar, height - margin);
+    int available = std::max(0, width - 2 * margin - gap);
     int minWidth = S(220);
     int leftWidth =
         available < 2 * minWidth
             ? available / 2
             : std::clamp(static_cast<int>(available * g.ratio + 0.5), minWidth,
                          available - minWidth);
-
-    g.dividerRect = {leftWidth, topBar, leftWidth + divider, height};
-    SetWindowPos(g.panes[0]->hwnd, nullptr, 0, topBar, leftWidth,
-                 std::max(0, height - topBar), SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(g.panes[1]->hwnd, nullptr, leftWidth + divider, topBar,
-                 std::max(0, width - leftWidth - divider),
-                 std::max(0, height - topBar), SWP_NOZORDER | SWP_NOACTIVATE);
+    int second = margin + leftWidth + gap;
+    g.dividerRect = {margin + leftWidth, topBar, second, bottom};
+    RECT places[2] = {{margin, topBar, margin + leftWidth, bottom},
+                      {second, topBar, second + available - leftWidth, bottom}};
+    bool changed = g_glass.width != rc.right || g_glass.height != rc.bottom;
+    for (int i = 0; i < 2; i++) {
+        changed = changed || !EqualRect(&g_cards[i].rc, &places[i]);
+        g_cards[i].rc = places[i];
+    }
+    if (changed) {
+        BuildGlass();
+    }
+    for (int i = 0; i < 2; i++) {
+        SetWindowPos(g.panes[i]->hwnd, nullptr, places[i].left, places[i].top,
+                     places[i].right - places[i].left,
+                     places[i].bottom - places[i].top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    }
     InvalidateRect(g.main, nullptr, FALSE);
     if (GlassShown()) {
         // The glass stays in place when things on it move.
         RedrawWindow(g.main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    } else {
+        for (Pane* pane : g.panes) {
+            RedrawPane(pane, false);
+        }
     }
 }
 
@@ -30609,26 +30934,136 @@ void RedrawForGlass() {
                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
-// Stretches the shaded picture over the window, keeping its shape.
-void BuildGlass() {
+// Draws the panes' cards on what's behind the window.
+void DrawCards(int left, int right, int top, int bottom) {
+    double radius = S(kCardRadius);
+    // Dark, soft colors would show steps between their shades.
+    static const int dither[4][4] = {
+        {8, 136, 40, 168}, {200, 72, 232, 104}, {56, 184, 24, 152}, {248, 120, 216, 88}};
+    for (const Card& card : g_cards) {
+        const RECT& box = card.rc;
+        int width = box.right - box.left;
+        int height = box.bottom - box.top;
+        if (width < 2 * radius || height < 2 * radius) {
+            continue;
+        }
+        // Only on a picture: the cards' own color. Elsewhere it's the one that
+        // Windows' file lists have.
+        COLORREF front = g.dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
+        COLORREF body = RGB(255, 255, 255);
+        double bodyAmount = 0;
+        if (!g_glass.shown) {
+            body = CardColor();
+            bodyAmount = 1;
+        } else if (!g_glass.clear) {
+            bodyAmount = g.dark ? (card.active ? 0.055 : 0.03)
+                                : (card.active ? 0.35 : 0.2);
+        }
+        bool picture = g_glass.shown && !g_glass.clear;
+        double washHeight = S(picture ? kPaneHeader + 42 : kPaneHeader);
+        double washAmount = card.active ? 0.34 : 0.17;
+        COLORREF edge = card.active ? g.colors.accent : front;
+        double edgeAmount = card.active ? 0.62 : (g.dark ? 0.11 : 0.13);
+        double line = std::max(1, S(1));
+        for (int y = std::max<int>(top, box.top); y < std::min<int>(bottom, box.bottom);
+             y++) {
+            int inY = y - box.top;
+            double wash = washAmount * std::max(0.0, 1 - inY / washHeight);
+            // Two layers in one: `add` + `keep` * what's there
+            int add[3];
+            int keep = static_cast<int>((1 - bodyAmount) * (1 - wash) * 65536);
+            const int bodies[3] = {GetBValue(body), GetGValue(body), GetRValue(body)};
+            const int washes[3] = {GetBValue(card.wash), GetGValue(card.wash),
+                                   GetRValue(card.wash)};
+            const int edges[3] = {GetBValue(edge), GetGValue(edge), GetRValue(edge)};
+            for (int c = 0; c < 3; c++) {
+                add[c] = static_cast<int>(
+                    (bodies[c] * bodyAmount * (1 - wash) + washes[c] * wash) * 65536);
+            }
+            // Without a color of its own, a pixel has to stay exactly as it is.
+            bool plain = wash <= 0;
+            double down = std::min(inY + 0.5, height - inY - 0.5);
+            DWORD* row = g_glass.pixels + static_cast<size_t>(y) * g_glass.width;
+            int from = std::max<int>(left, box.left);
+            int to = std::min<int>(right, box.right);
+            int middleFrom = box.left + static_cast<int>(radius);
+            int middleTo = box.right - static_cast<int>(radius);
+            for (int x = from; x < to; x++) {
+                if (x >= middleFrom && x < middleTo && down > line + 1) {
+                    // Most of the card
+                    int end = std::min(to, middleTo);
+                    if (plain && bodyAmount >= 1) {
+                        std::fill(row + x, row + end,
+                                  0xFF000000 | RGB(bodies[0], bodies[1], bodies[2]));
+                    } else if (!plain || bodyAmount > 0) {
+                        for (; x < end; x++) {
+                            DWORD under = row[x];
+                            int noise = plain ? 128 : dither[y & 3][x & 3];
+                            DWORD result = 0xFF000000;
+                            for (int c = 0; c < 3; c++) {
+                                int old = (under >> (8 * c)) & 255;
+                                result |= static_cast<DWORD>(std::min(
+                                              255, (add[c] + old * keep + noise * 256) >>
+                                                       16))
+                                          << (8 * c);
+                            }
+                            row[x] = result;
+                        }
+                    }
+                    x = end - 1;
+                    continue;
+                }
+                double across = std::min(x - box.left + 0.5, box.right - x - 0.5);
+                double inside = 0;  // How far from the card's edge
+                if (across < radius && down < radius) {
+                    inside = radius - std::hypot(radius - across, radius - down);
+                } else {
+                    inside = std::min(across, down);
+                }
+                double covered = std::clamp(inside + 0.5, 0.0, 1.0);
+                if (covered <= 0) {
+                    continue;
+                }
+                double ring =
+                    covered - std::clamp(inside - line + 0.5, 0.0, 1.0);
+                DWORD under = row[x];
+                DWORD result = 0xFF000000;
+                int noise = plain ? 128 : dither[y & 3][x & 3];
+                for (int c = 0; c < 3; c++) {
+                    int old = (under >> (8 * c)) & 255;
+                    int value = (add[c] + old * keep + noise * 256) >> 16;
+                    if (covered < 1 || ring > 0) {
+                        double mixed = value + (edges[c] - value) * edgeAmount * ring /
+                                                   covered;
+                        value = static_cast<int>(old + (mixed - old) * covered + 0.5);
+                    }
+                    result |= static_cast<DWORD>(std::clamp(value, 0, 255)) << (8 * c);
+                }
+                row[x] = result;
+            }
+        }
+    }
+}
+
+// Draws the shaded picture, or one plain color, and the cards on it. The picture
+// is stretched over the window, keeping its shape. `part` is what has changed.
+void BuildGlass(const RECT* part) {
     RECT rc = {};
     GetClientRect(g.main, &rc);
     if (IsIconic(g.main) || rc.right <= 0 || rc.bottom <= 0) {
         return;
     }
-    bool wanted = g_glass.enabled && !g_glass.dimmed.empty();
+    g_glass.shown = g_glass.enabled && !g_glass.dimmed.empty();
     if (g_glass.bitmap &&
-        (!wanted || g_glass.width != rc.right || g_glass.height != rc.bottom)) {
+        (g_glass.width != rc.right || g_glass.height != rc.bottom)) {
         DeleteDC(g_glass.dc);
         DeleteObject(g_glass.bitmap);
         g_glass.dc = nullptr;
         g_glass.bitmap = nullptr;
         g_glass.pixels = nullptr;
     }
-    if (!wanted) {
-        return;
-    }
     if (!g_glass.bitmap) {
+        part = nullptr;
         BITMAPINFO info = {};
         info.bmiHeader.biSize = sizeof(info.bmiHeader);
         info.bmiHeader.biWidth = rc.right;
@@ -30651,6 +31086,22 @@ void BuildGlass() {
 
     int width = g_glass.width;
     int height = g_glass.height;
+    RECT area = {0, 0, width, height};
+    if (part && !IntersectRect(&area, &area, part)) {
+        return;
+    }
+    if (!g_glass.shown || g_glass.clear) {
+        COLORREF color = g_glass.shown ? RGB(GlassBase(), GlassBase(), GlassBase())
+                                       : g.colors.bar;
+        DWORD pixel = 0xFF000000 | RGB(GetBValue(color), GetGValue(color),
+                                       GetRValue(color));
+        for (int y = area.top; y < area.bottom; y++) {
+            std::fill_n(g_glass.pixels + static_cast<size_t>(y) * width + area.left,
+                        area.right - area.left, pixel);
+        }
+        DrawCards(area.left, area.right, area.top, area.bottom);
+        return;
+    }
     double scale = std::min(g_glass.sourceWidth / static_cast<double>(width),
                             g_glass.sourceHeight / static_cast<double>(height));
     double left = (g_glass.sourceWidth - width * scale) / 2;
@@ -30688,7 +31139,7 @@ void BuildGlass() {
                 line[i] = (a[i] * (256 - part) + b[i] * part) >> 8;
             }
             DWORD* out = g_glass.pixels + static_cast<size_t>(y) * width;
-            for (int x = 0; x < width; x++) {
+            for (int x = area.left; x < area.right; x++) {
                 const int* p = &line[static_cast<size_t>(columns[x].first) * 3];
                 const int* q = &line[static_cast<size_t>(columns[x].second) * 3];
                 int f = columns[x].part;
@@ -30702,41 +31153,48 @@ void BuildGlass() {
                 out[x] = pixel;
             }
         }
+        DrawCards(area.left, area.right, from, to);
     };
     // Large windows are shared out, so that resizing stays smooth.
     int parts = static_cast<int>(
         std::clamp(std::thread::hardware_concurrency(), 1u, 6u));
-    if (width * height < 500000) {
+    int rowCount = area.bottom - area.top;
+    if ((area.right - area.left) * rowCount < 500000) {
         parts = 1;
     }
     std::vector<std::thread> helpers;
     for (int i = 1; i < parts; i++) {
-        helpers.emplace_back(build, height * i / parts, height * (i + 1) / parts);
+        helpers.emplace_back(build, area.top + rowCount * i / parts,
+                             area.top + rowCount * (i + 1) / parts);
     }
-    build(0, height / parts);
+    build(area.top, area.top + rowCount / parts);
     for (std::thread& helper : helpers) {
         helper.join();
     }
-
-    if (g_glass.clear) {
-        return;  // Windows' glass is behind the title bar too
-    }
-    // The title bar is Windows' own; give it the color of the top edge.
-    RECT edge = {0, 0, rc.right, std::max(8, S(8))};
-    COLORREF caption = GlassColor(g.main, edge, g.colors.bar, 0);
-    DwmSetWindowAttribute(g.main, 35 /*DWMWA_CAPTION_COLOR*/, &caption,
-                          sizeof(caption));
 }
 
-// Windows draws a border around its folder view that is far too bright on clear
-// glass.
+// Takes over which pane is active, and the color of its folder.
+void UpdateCard(Pane* pane) {
+    Card& card = g_cards[pane->index];
+    bool active = pane == ActivePane();
+    if (card.active == active && card.wash == pane->wash) {
+        RedrawPane(pane, false);
+        return;
+    }
+    card.active = active;
+    card.wash = pane->wash;
+    BuildGlass(&card.rc);
+    RedrawPane(pane, GlassShown() && !g_glass.clear);
+}
+
+// Windows draws a border around its folder view; the card has its own.
 void UpdateViewBorder(Pane* pane) {
     HWND view = FindWindowExW(pane->hwnd, nullptr, L"ExplorerBrowserControl", nullptr);
     if (!view) {
         return;
     }
     LONG_PTR style = GetWindowLongPtrW(view, GWL_STYLE);
-    if (((style & WS_BORDER) == 0) == g_glass.clear) {
+    if (!(style & WS_BORDER)) {
         return;
     }
     SetWindowLongPtrW(view, GWL_STYLE, style ^ WS_BORDER);
@@ -30757,9 +31215,13 @@ void SetClearGlass(bool clear) {
     int backdrop = clear ? 3 /*DWMSBT_TRANSIENTWINDOW*/ : 0 /*DWMSBT_AUTO*/;
     DwmSetWindowAttribute(g.main, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &backdrop,
                           sizeof(backdrop));
-    COLORREF standard = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
-    DwmSetWindowAttribute(g.main, 35 /*DWMWA_CAPTION_COLOR*/, &standard,
-                          sizeof(standard));
+    // Otherwise Windows' own buttons would show through behind DualPane's.
+    LONG_PTR style = GetWindowLongPtrW(g.main, GWL_STYLE);
+    SetWindowLongPtrW(g.main, GWL_STYLE,
+                      clear ? style & ~WS_SYSMENU : style | WS_SYSMENU);
+    SetWindowPos(g.main, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
     for (Pane* pane : g.panes) {
         if (pane) {
             KeepSolid(pane->previewHost);
@@ -30787,9 +31249,6 @@ void ShadeGlass() {
     if (!g_glass.enabled || InHighContrast() || g_glass.source.empty()) {
         g_glass.dimmed.clear();
         BuildGlass();
-        COLORREF standard = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
-        DwmSetWindowAttribute(g.main, 35 /*DWMWA_CAPTION_COLOR*/, &standard,
-                              sizeof(standard));
         return;
     }
     int level = static_cast<int>(g_glass.level);
@@ -31372,6 +31831,12 @@ void StyleArchiveList(Pane* pane);
 
 void ApplyTheme() {
     UpdateColors();
+    for (Pane* pane : g.panes) {
+        if (pane && !pane->picture) {
+            pane->wash = g.colors.accent;
+            g_cards[pane->index].wash = pane->wash;
+        }
+    }
 
     BOOL dark = g.dark;
     DwmSetWindowAttribute(g.main, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
@@ -32358,9 +32823,6 @@ void UpdateAroundArchive(Pane* pane) {
     UpdateStatus(pane);
     UpdateFavoriteButton(pane);
     UpdatePairButton();
-    for (HWND button : {pane->sort, pane->view}) {
-        EnableWindow(button, !pane->archive);
-    }
     if (pane == ActivePane()) {
         UpdateTitle();
     }
@@ -33052,7 +33514,7 @@ void UpdateArchiveStatus(Pane* pane) {
     UpdateArchiveButtons(pane);
     const ArchiveView& view = *pane->archive;
     const archive::Tree& tree = *view.tree;
-    const std::wstring separator = L"   \u00B7   ";
+    const std::wstring separator = L" \u00B7 ";
     std::wstring text = CountText(static_cast<int>(view.rows.size()), L"item",
                                   L"items");
     if (!view.filter.empty()) {
@@ -33064,8 +33526,8 @@ void UpdateArchiveStatus(Pane* pane) {
         size += tree[node].size;
     }
     if (!nodes.empty()) {
-        text += separator + std::to_wstring(nodes.size()) + L" selected (" +
-                FormatBytes(size) + L")";
+        text = std::to_wstring(nodes.size()) + L" selected" + separator +
+               FormatBytes(size);
     } else {
         text += separator + FormatBytes(tree[view.folder].size) + L" unpacked";
     }
@@ -33725,32 +34187,55 @@ void PaintPane(Pane* pane, const PAINTSTRUCT& ps) {
     if (pane->previewBitmap) {
         paint.picture = pane->previewArea;
     }
+    if (pane->picture) {
+        paint.icon = pane->pictureRect;
+        paint.iconMask = &pane->pictureMask;
+    }
     HDC dc = paint.dc;
-    FillGlass(dc, hWnd, rc, g.barBrush);
+    FillGlass(dc, hWnd, rc, CardBrush());  // With the card and its edge
+    SetBkMode(dc, TRANSPARENT);
 
-    if (pane == ActivePane()) {
-        // Outline the active pane in the accent color.
-        int frame = std::max(2, S(2));
-        HBRUSH accent = CreateSolidBrush(g.colors.accent);
-        RECT edges[4] = {{0, 0, rc.right, frame},
-                         {0, rc.bottom - frame, rc.right, rc.bottom},
-                         {0, 0, frame, rc.bottom},
-                         {rc.right - frame, 0, rc.right, rc.bottom}};
-        for (const RECT& edge : edges) {
-            FillRect(dc, &edge, accent);
-        }
-        DeleteObject(accent);
-    } else if (HasGlass(hWnd)) {
-        RECT edges[4] = {{0, 0, rc.right, 1},
-                         {0, rc.bottom - 1, rc.right, rc.bottom},
-                         {0, 1, 1, rc.bottom - 1},
-                         {rc.right - 1, 1, rc.right, rc.bottom - 1}};
-        for (const RECT& edge : edges) {
-            FillLine(dc, hWnd, edge, g.colors.border);
-        }
+    int size = pane->pictureRect.right - pane->pictureRect.left;
+    if (pane->picture && size == pane->pictureSize) {
+        HDC memory = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(memory, pane->picture);
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        AlphaBlend(dc, pane->pictureRect.left, pane->pictureRect.top, size, size,
+                   memory, 0, 0, size, size, blend);
+        SelectObject(memory, old);
+        DeleteDC(memory);
+    } else {
+        DrawGlyph(dc, pane->inSearchResults ? kGlyphSearch : 0xE8B7,
+                  g.bigIconFont, pane->pictureRect, g.colors.accent);
     }
 
-    for (const RECT& box : {pane->pathBox, pane->searchBox}) {
+    if (pane->titleHot) {
+        FillRoundRect(dc, pane->titleRect,
+                      GlassColor(hWnd, pane->titleRect, g.colors.hover, 0.12));
+    }
+    HGDIOBJ oldFont = SelectObject(dc, g.titleFont);
+    RECT title = pane->titleRect;
+    title.left += S(6);
+    title.right -= S(2);
+    if (pane->titleHot) {
+        title.right -= S(18);
+    }
+    SetTextColor(dc, g.colors.text);
+    DrawTextW(dc, pane->title.c_str(), static_cast<int>(pane->title.size()),
+              &title,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+    if (pane->titleHot) {
+        RECT arrow = {pane->titleRect.right - S(20), pane->titleRect.top,
+                      pane->titleRect.right - S(4), pane->titleRect.bottom};
+        DrawGlyph(dc, kGlyphChevronDown, g.smallIconFont, arrow, g.colors.text);
+    }
+
+    for (const RECT& box : {pane->editingPath ? pane->pathBox : RECT{},
+                            pane->searchOpen ? pane->searchBox : RECT{}}) {
+        if (IsRectEmpty(&box)) {
+            continue;
+        }
         HPEN pen = CreatePen(
             PS_SOLID, 1, GlassColor(hWnd, box, g.colors.border, 0.2));
         HBRUSH brush = CreateSolidBrush(BoxColor(hWnd, box));
@@ -33763,31 +34248,24 @@ void PaintPane(Pane* pane, const PAINTSTRUCT& ps) {
         DeleteObject(brush);
         DeleteObject(pen);
     }
-
-    if (pane->separatorX) {
-        RECT line = {pane->separatorX, pane->pathBox.top + S(7),
-                     pane->separatorX + std::max(1, S(1)),
-                     pane->pathBox.bottom - S(7)};
-        FillLine(dc, hWnd, line, g.colors.border);
+    if (pane->searchOpen) {
+        RECT searchIcon = {pane->searchBox.left + S(6), pane->searchBox.top,
+                           pane->searchBox.left + S(30),
+                           pane->searchBox.bottom};
+        DrawGlyph(dc, kGlyphSearch, g.smallIconFont, searchIcon,
+                  SubtleColor(hWnd));
     }
 
-    SetBkMode(dc, TRANSPARENT);
-    RECT searchIcon = {pane->searchBox.left + S(6), pane->searchBox.top,
-                       pane->searchBox.left + S(30),
-                       pane->searchBox.bottom};
-    DrawGlyph(dc, kGlyphSearch, g.smallIconFont, searchIcon,
-              SubtleColor(hWnd));
-
-    RECT status = pane->statusRect;
-    status.left += S(10);
-    status.right -= S(10);
-    HGDIOBJ oldFont = SelectObject(dc, g.textFont);
-    SetTextColor(dc, SubtleColor(hWnd));
+    SelectObject(dc, g.textFont);
+    SetTextColor(dc, QuietColor(hWnd));
     DrawTextW(dc, pane->statusText.c_str(),
-              static_cast<int>(pane->statusText.size()), &status,
+              static_cast<int>(pane->statusText.size()), &pane->statusRect,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                   DT_NOPREFIX);
     SelectObject(dc, oldFont);
+    int line = std::max(1, S(1));
+    RECT under = {line, S(kPaneHeader) - line, rc.right - line, S(kPaneHeader)};
+    FillLine(dc, hWnd, under, g.colors.border);
     PaintPreview(pane, dc);
 }
 
@@ -33836,14 +34314,33 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             }
             break;
 
+        case WM_MOUSELEAVE:
+            if (pane->titleHot) {
+                pane->titleHot = false;
+                InvalidateRect(hWnd, &pane->titleRect, FALSE);
+            }
+            return 0;
+
         case WM_MOUSEMOVE:
+            if (!pane->draggingSplitter) {
+                bool hot = PtInRect(&pane->titleRect, {GET_X_LPARAM(lParam),
+                                                       GET_Y_LPARAM(lParam)});
+                if (hot != pane->titleHot) {
+                    pane->titleHot = hot;
+                    InvalidateRect(hWnd, &pane->titleRect, FALSE);
+                    TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hWnd, 0};
+                    TrackMouseEvent(&tme);
+                }
+            }
             if (pane->draggingSplitter) {
                 RECT rc;
                 GetClientRect(hWnd, &rc);
-                int width = std::max(1, static_cast<int>(rc.right) - S(4));
+                int width = std::max(
+                    1, static_cast<int>(rc.right) - 2 * S(kPaneSide));
                 int x = GET_X_LPARAM(lParam);
                 g.previewRatio = std::clamp(
-                    (rc.right - S(2) - x) / static_cast<double>(width), 0.15,
+                    (rc.right - S(kPaneSide) - x) / static_cast<double>(width),
+                    0.15,
                     0.75);
                 LayoutPane(pane);
                 UpdateWindow(hWnd);
@@ -33905,8 +34402,8 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             if (reinterpret_cast<HWND>(lParam) == pane->previewText) {
                 HDC dc = reinterpret_cast<HDC>(wParam);
                 SetTextColor(dc, g.colors.text);
-                SetBkColor(dc, g.colors.window);
-                return reinterpret_cast<LRESULT>(g.windowBrush);
+                SetBkColor(dc, CardColor());
+                return reinterpret_cast<LRESULT>(CardBrush());
             }
             break;
 
@@ -33917,8 +34414,15 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                 SetCapture(hWnd);
                 return 0;
             }
-            if (PtInRect(&pane->pathBox,
+            if (PtInRect(&pane->titleRect,
+                         {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) ||
+                PtInRect(&pane->pictureRect,
                          {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+                SetActivePane(pane->index);
+                EndPathEdit(pane);
+                OnCrumbClick(pane, kPartRootChevron);  // Favorites and places
+            } else if (PtInRect(&pane->pathBox, {GET_X_LPARAM(lParam),
+                                                 GET_Y_LPARAM(lParam)})) {
                 BeginPathEdit(pane);
             } else if (PtInRect(&pane->searchBox,
                                 {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
@@ -33943,19 +34447,18 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                     GoUp(pane);
                     FocusView(pane);
                     return 0;
-                case ID_REFRESH:
-                    Refresh(pane);
-                    FocusView(pane);
-                    return 0;
                 case ID_FAVORITE:
                     SetActivePane(pane->index);
                     ToggleFavorite(pane);
                     FocusView(pane);
                     return 0;
-                case ID_SORT:
+                case ID_FILTER:
                     SetActivePane(pane->index);
-                    ShowSortMenu(pane->sort);
-                    FocusView(pane);
+                    if (pane->searchOpen) {
+                        ClearSearch(pane);
+                    } else {
+                        FocusSearchBox(pane);
+                    }
                     return 0;
                 case ID_VIEW:
                     SetActivePane(pane->index);
@@ -33972,11 +34475,6 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                     ExtractHere(pane);
                     FocusView(pane);
                     return 0;
-                case ID_PREVIEW:
-                    SetActivePane(pane->index);
-                    TogglePreview(pane);
-                    FocusView(pane);
-                    return 0;
                 case ID_PATH:
                     if (HIWORD(wParam) == EN_SETFOCUS) {
                         SetActivePane(pane->index);
@@ -33990,6 +34488,8 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                         UpdateSuggestions(pane);
                     } else if (HIWORD(wParam) == EN_KILLFOCUS) {
                         HideSuggestions();
+                        // Not at once, as a click on its button comes later.
+                        SetTimer(hWnd, kFilterCloseTimer, 200, nullptr);
                     } else if (HIWORD(wParam) == EN_CHANGE &&
                                !pane->suppressSearchChange) {
                         // Filter once typing pauses; suggest right away.
@@ -34004,6 +34504,13 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             if (wParam == kFilterTimer) {
                 KillTimer(hWnd, kFilterTimer);
                 ApplyFilter(pane);
+                return 0;
+            }
+            if (wParam == kFilterCloseTimer) {
+                if (!IsKeyDown(VK_LBUTTON)) {
+                    KillTimer(hWnd, kFilterCloseTimer);
+                    CloseEmptySearchBox(pane);
+                }
                 return 0;
             }
             if (wParam == kArchiveTimer) {
@@ -34046,29 +34553,32 @@ Pane* CreatePane(int index) {
                                  L"Forward (Alt+Right)");
     pane->up = CreateButton(pane->hwnd, ID_UP, kGlyphUp, L"",
                             L"Up a folder (Alt+Up)");
-    pane->refresh = CreateButton(pane->hwnd, ID_REFRESH, kGlyphRefresh, L"",
-                                 L"Refresh (F5)");
     pane->star = CreateButton(pane->hwnd, ID_FAVORITE, kGlyphStar, L"",
                               L"Add to favorites (Ctrl+D)");
-    pane->sort = CreateButton(pane->hwnd, ID_SORT, kGlyphSort, L"",
-                              L"Sort and group this pane");
-    pane->view = CreateButton(pane->hwnd, ID_VIEW, kGlyphView, L"",
-                              L"Change how this pane shows items");
-    pane->preview = CreateButton(
-        pane->hwnd, ID_PREVIEW, kGlyphPreview, L"",
-        L"Show a preview and details of the selected file (Alt+P)");
+    pane->filterButton = CreateButton(
+        pane->hwnd, ID_FILTER, kGlyphSearch, L"Filter",
+        L"Filter this folder, or search it and its subfolders (Ctrl+F)");
+    pane->view = CreateButton(pane->hwnd, ID_VIEW, kGlyphSliders, L"View",
+                              L"View, sorting, grouping and the preview");
+    TTTOOLINFOW ti = {};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_SUBCLASS;
+    ti.hwnd = pane->hwnd;
+    ti.uId = 1;
+    ti.lpszText = const_cast<PWSTR>(L"Go to a favorite or another place");
+    SendMessageW(g.tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    pane->wash = g.colors.accent;
     // Up to 3.24, one setting for both panes.
     pane->showPreview =
         ReadIniInt(index == 0 ? L"ShowPreviewLeft" : L"ShowPreviewRight",
                    ReadIniInt(L"ShowPreviewPane", 0)) != 0;
-    UpdatePreviewButton(pane);
 
     pane->crumbs = CreateWindowExW(0, kCrumbClass, L"", WS_CHILD | WS_VISIBLE, 0,
                                    0, 0, 0, pane->hwnd, nullptr, g.instance,
                                    pane);
 
     pane->search = CreateWindowExW(
-        0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0,
+        0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0,
         pane->hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_SEARCH)),
         g.instance, nullptr);
     SendMessageW(pane->search, WM_SETFONT, reinterpret_cast<WPARAM>(g.textFont),
@@ -34163,17 +34673,16 @@ const GUID kFmtidStorage = {
 struct SortField {
     PCWSTR name;
     PROPERTYKEY key;
-    bool inMoreMenu;
 };
 
 // The standard file system columns (PKEY_ItemNameDisplay, PKEY_DateModified,
 // PKEY_ItemTypeText, PKEY_Size, PKEY_DateCreated).
 const SortField kSortFields[] = {
-    {L"Name", {kFmtidStorage, 10}, false},
-    {L"Date modified", {kFmtidStorage, 14}, false},
-    {L"Type", {kFmtidStorage, 4}, false},
-    {L"Size", {kFmtidStorage, 12}, true},
-    {L"Date created", {kFmtidStorage, 15}, true},
+    {L"Name", {kFmtidStorage, 10}},
+    {L"Date modified", {kFmtidStorage, 14}},
+    {L"Type", {kFmtidStorage, 4}},
+    {L"Size", {kFmtidStorage, 12}},
+    {L"Date created", {kFmtidStorage, 15}},
 };
 
 struct ViewMode {
@@ -34270,50 +34779,30 @@ void RunSortCommand(UINT command, IFolderView2* folderView) {
     }
 }
 
-void ShowSortMenu(HWND button) {
-    ComPtr<IFolderView2> folderView;
-    if (!GetActiveFolderView(folderView)) {
-        MessageBeep(MB_ICONINFORMATION);
-        return;
-    }
-
-    SORTCOLUMN current = CurrentSort(folderView.Get());
-    PROPERTYKEY groupKey = CurrentGroup(folderView.Get());
-
-    HMENU menu = CreatePopupMenu();
-    HMENU moreMenu = CreatePopupMenu();
-    HMENU groupMenu = CreatePopupMenu();
+void AppendSortMenus(HMENU menu, IFolderView2* folderView) {
+    SORTCOLUMN current = CurrentSort(folderView);
+    PROPERTYKEY groupKey = CurrentGroup(folderView);
+    HMENU sort = CreatePopupMenu();
+    HMENU group = CreatePopupMenu();
+    AppendMenuItem(group, IDM_GROUP_NONE, L"(None)",
+                   IsEqualGUID(groupKey.fmtid, GUID_NULL));
+    AppendMenuW(group, MF_SEPARATOR, 0, nullptr);
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(kSortFields)); i++) {
         const SortField& field = kSortFields[i];
-        bool checked = SameKey(field.key, current.propkey);
-        AppendMenuItem(field.inMoreMenu ? moreMenu : menu,
-                       IDM_SORT_FIELD + i, field.name, checked);
-        AppendMenuItem(groupMenu, IDM_GROUP_FIELD + i, field.name,
+        AppendMenuItem(sort, IDM_SORT_FIELD + i, field.name,
+                       SameKey(field.key, current.propkey));
+        AppendMenuItem(group, IDM_GROUP_FIELD + i, field.name,
                        SameKey(field.key, groupKey));
     }
-    AppendMenuW(menu, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(moreMenu),
-                L"More");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuItem(menu, IDM_SORT_ASCENDING, L"Ascending",
+    AppendMenuW(sort, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(sort, IDM_SORT_ASCENDING, L"Ascending",
                    current.direction == SORT_ASCENDING);
-    AppendMenuItem(menu, IDM_SORT_DESCENDING, L"Descending",
+    AppendMenuItem(sort, IDM_SORT_DESCENDING, L"Descending",
                    current.direction == SORT_DESCENDING);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    InsertMenuW(groupMenu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
-    MENUITEMINFOW none = {sizeof(none)};
-    none.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE | MIIM_STATE;
-    none.fType = MFT_STRING | MFT_RADIOCHECK;
-    none.fState = IsEqualGUID(groupKey.fmtid, GUID_NULL) ? MFS_CHECKED : 0;
-    none.wID = IDM_GROUP_NONE;
-    none.dwTypeData = const_cast<PWSTR>(L"(None)");
-    InsertMenuItemW(groupMenu, 0, TRUE, &none);
-    AppendMenuW(menu, MF_POPUP | MF_STRING,
-                reinterpret_cast<UINT_PTR>(groupMenu), L"Group by");
-
-    UINT command = ShowMenuUnderButton(menu, button);
-    DestroyMenu(menu);  // Also destroys the submenus.
-
-    RunSortCommand(command, folderView.Get());
+    AppendMenuW(menu, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(sort),
+                L"Sort by");
+    AppendMenuW(menu, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(group),
+                L"Group by");
 }
 
 void SetViewMode(int index) {
@@ -34415,6 +34904,10 @@ void RunViewCommand(UINT command) {
         SaveSettings();
     } else if (command == IDM_NAVIGATION_PANE) {
         ToggleNavigationPane();
+    } else if (command == IDM_PREVIEW) {
+        TogglePreview(ActivePane());
+    } else if (command == IDM_REFRESH) {
+        Refresh(ActivePane());
     } else if (command == IDM_FAVORITES_BAR) {
         RunCommand(IDM_FAVORITES_BAR);
     } else if (command == IDM_SHOW_EXTENSIONS || command == IDM_SHOW_HIDDEN ||
@@ -34424,19 +34917,22 @@ void RunViewCommand(UINT command) {
 }
 
 void ShowViewMenu(HWND button) {
+    // An archive has a list of its own, always with details.
     ComPtr<IFolderView2> folderView;
-    if (!GetActiveFolderView(folderView)) {
-        MessageBeep(MB_ICONINFORMATION);
-        return;
-    }
-
-    int currentMode = CurrentViewModeIndex(folderView.Get());
+    bool folder = GetActiveFolderView(folderView);
     HMENU menu = CreatePopupMenu();
-    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kViewModes)); i++) {
-        AppendMenuItem(menu, IDM_VIEW_MODE + i, kViewModes[i].name,
-                       i == currentMode);
+    if (folder) {
+        int currentMode = CurrentViewModeIndex(folderView.Get());
+        for (int i = 0; i < static_cast<int>(ARRAYSIZE(kViewModes)); i++) {
+            AppendMenuItem(menu, IDM_VIEW_MODE + i, kViewModes[i].name,
+                           i == currentMode);
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendSortMenus(menu, folderView.Get());
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(menu, IDM_PREVIEW, L"Preview and details\tAlt+P",
+                   ActivePane()->showPreview, false);
     AppendMenuItem(menu, IDM_NAVIGATION_PANE, L"Navigation pane",
                    g.showNavigationPane, false);
     AppendMenuItem(menu, IDM_FAVORITES_BAR, L"Favorites on the bar",
@@ -34460,11 +34956,17 @@ void ShowViewMenu(HWND button) {
     AppendMenuItem(menu, IDM_KEEP_BOTH_ALWAYS,
                    L"Always keep both when names match (F7/F8)",
                    g.keepBothOnConflict, false);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuItem(menu, IDM_REFRESH, L"Refresh\tF5", false, false);
 
     UINT command = ShowMenuUnderButton(menu, button);
     DestroyMenu(menu);
 
-    RunViewCommand(command);
+    if (folder && command >= IDM_SORT_FIELD && command < IDM_VIEW_MODE) {
+        RunSortCommand(command, folderView.Get());
+    } else {
+        RunViewCommand(command);
+    }
 }
 
 // The same choices on the right-click menu for an empty spot. Their ids are
@@ -34587,16 +35089,241 @@ void RunCommand(int id) {
     }
 }
 
+// Minimize, maximize and close, at the right end of the top row
+int CaptionIndex(WPARAM hit) {
+    return hit == HTMINBUTTON ? 0 : hit == HTMAXBUTTON ? 1 : hit == HTCLOSE ? 2 : -1;
+}
+
+void RedrawCaption() {
+    RECT rc = CaptionRect(0);
+    rc.right = CaptionRect(2).right;
+    InvalidateRect(g.main, &rc, FALSE);
+}
+
+void PaintCaption(HDC dc) {
+    static HICON icon = nullptr;
+    static int iconSize = 0;
+    int size = S(20);
+    if (size != iconSize) {
+        if (icon) {
+            DestroyIcon(icon);
+        }
+        icon = static_cast<HICON>(LoadImageW(g.instance, MAKEINTRESOURCEW(1),
+                                             IMAGE_ICON, size, size, 0));
+        iconSize = size;
+    }
+    DrawIconEx(dc, S(14), (S(kHeaderHeight) - size) / 2, icon, size, size, 0,
+               nullptr, DI_NORMAL);
+
+    const WCHAR glyphs[] = {0xE921, static_cast<WCHAR>(IsZoomed(g.main) ? 0xE923 : 0xE922),
+                            0xE8BB};
+    for (int i = 0; i < 3; i++) {
+        RECT rc = CaptionRect(i);
+        bool pressed = g.captionPressed == i;
+        bool hot = g.captionHot == i;
+        COLORREF color = g.captionActive ? g.colors.text : g.colors.subtle;
+        if (i == 2 && (hot || pressed)) {
+            HBRUSH red = CreateSolidBrush(pressed ? RGB(181, 43, 30)
+                                                  : RGB(196, 43, 28));
+            FillRect(dc, &rc, red);
+            DeleteObject(red);
+            color = RGB(255, 255, 255);
+        } else if (hot || pressed) {
+            HBRUSH brush = CreateSolidBrush(
+                GlassColor(g.main, rc, pressed ? g.colors.pressed : g.colors.hover,
+                           pressed ? 0.18 : 0.12));
+            FillRect(dc, &rc, brush);
+            DeleteObject(brush);
+        }
+        DrawGlyph(dc, glyphs[i], g.smallIconFont, rc, color);
+    }
+}
+
+// Restore, Move, Size and so on: at the icon, with a right-click on the top row,
+// or with Alt+Space
+void ShowWindowMenu(POINT at) {
+    bool zoomed = IsZoomed(g.main);
+    auto enable = [](UINT id, bool on) {
+        EnableMenuItem(g.windowMenu, id,
+                       MF_BYCOMMAND | (on ? MF_ENABLED : MF_GRAYED));
+    };
+    enable(SC_RESTORE, zoomed);
+    enable(SC_MOVE, !zoomed);
+    enable(SC_SIZE, !zoomed);
+    enable(SC_MINIMIZE, true);
+    enable(SC_MAXIMIZE, !zoomed);
+    SetMenuDefaultItem(g.windowMenu, SC_CLOSE, FALSE);
+    UINT command = TrackPopupMenu(g.windowMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                  at.x, at.y, 0, g.main, nullptr);
+    if (command) {
+        PostMessageW(g.main, WM_SYSCOMMAND, command, 0);
+    }
+}
+
+void ShowWindowMenuAtIcon() {
+    POINT at = {S(10), S(kHeaderHeight) - S(6)};
+    ClientToScreen(g.main, &at);
+    ShowWindowMenu(at);
+}
+
+// A taskbar that hides itself comes back only if the mouse can reach the edge of
+// the screen.
+void KeepTaskbarReachable(HWND window, RECT& area) {
+    APPBARDATA bar = {sizeof(bar)};
+    if (!(SHAppBarMessage(ABM_GETSTATE, &bar) & ABS_AUTOHIDE)) {
+        return;
+    }
+    MONITORINFO monitor = {sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+    bar.rc = monitor.rcMonitor;
+    for (UINT edge : {ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT}) {
+        bar.uEdge = edge;
+        if (!SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &bar)) {
+            continue;
+        }
+        if (edge == ABE_BOTTOM) {
+            area.bottom -= 2;
+        } else if (edge == ABE_TOP) {
+            area.top += 2;
+        } else if (edge == ABE_LEFT) {
+            area.left += 2;
+        } else {
+            area.right -= 2;
+        }
+    }
+}
+
 LRESULT CALLBACK MainWndProc(HWND hWnd,
                              UINT uMsg,
                              WPARAM wParam,
                              LPARAM lParam) {
     switch (uMsg) {
+        case WM_NCCALCSIZE: {
+            // No title bar of Windows' own: the top row takes its place. The
+            // other edges stay as they are.
+            if (!wParam || IsIconic(hWnd)) {
+                break;
+            }
+            RECT& area = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0];
+            LONG top = area.top;
+            DefWindowProcW(hWnd, uMsg, wParam, lParam);
+            area.top = top;
+            if (IsZoomed(hWnd)) {
+                UINT dpi = GetDpiForWindow(hWnd);
+                area.top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
+                            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                KeepTaskbarReachable(hWnd, area);
+            }
+            return 0;
+        }
+
+        case WM_NCHITTEST: {
+            LRESULT hit = DefWindowProcW(hWnd, uMsg, wParam, lParam);
+            if (hit != HTCLIENT) {
+                return hit;
+            }
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hWnd, &pt);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            if (pt.y < S(6) && !IsZoomed(hWnd)) {
+                return pt.x < S(12)              ? HTTOPLEFT
+                       : pt.x >= rc.right - S(12) ? HTTOPRIGHT
+                                                  : HTTOP;
+            }
+            static const int buttons[] = {HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
+            for (int i = 0; i < 3; i++) {
+                RECT button = CaptionRect(i);
+                if (PtInRect(&button, pt)) {
+                    return buttons[i];  // Windows shows its layouts at HTMAXBUTTON
+                }
+            }
+            return pt.y >= S(kHeaderHeight) ? HTCLIENT
+                   : pt.x < S(38)           ? HTSYSMENU
+                                            : HTCAPTION;
+        }
+
+        case WM_NCMOUSEMOVE: {
+            int hot = CaptionIndex(wParam);
+            if (hot != g.captionHot) {
+                g.captionHot = hot;
+                RedrawCaption();
+            }
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE | TME_NONCLIENT, hWnd, 0};
+            TrackMouseEvent(&tme);
+            if (hot >= 0) {
+                return 0;
+            }
+            break;
+        }
+
+        case WM_NCMOUSELEAVE:
+            g.captionHot = -1;
+            g.captionPressed = -1;
+            RedrawCaption();
+            break;
+
+        case WM_SYSCOMMAND:
+            if ((wParam & 0xFFF0) == SC_CLOSE) {
+                PostMessageW(hWnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
+            if ((wParam & 0xFFF0) == SC_KEYMENU && lParam == L' ') {
+                ShowWindowMenuAtIcon();
+                return 0;
+            }
+            break;
+
+        case WM_NCRBUTTONUP:
+            if (wParam == HTCAPTION || wParam == HTSYSMENU) {
+                ShowWindowMenu({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+                return 0;
+            }
+            break;
+
+        case WM_NCLBUTTONDOWN:
+        case WM_NCLBUTTONDBLCLK:
+            if (wParam == HTSYSMENU) {
+                if (uMsg == WM_NCLBUTTONDBLCLK) {
+                    PostMessageW(hWnd, WM_CLOSE, 0, 0);
+                } else {
+                    ShowWindowMenuAtIcon();
+                }
+                return 0;
+            }
+            if (CaptionIndex(wParam) >= 0) {
+                g.captionPressed = CaptionIndex(wParam);
+                RedrawCaption();
+                return 0;
+            }
+            break;
+
+        case WM_NCLBUTTONUP: {
+            int index = CaptionIndex(wParam);
+            int pressed = g.captionPressed;
+            g.captionPressed = -1;
+            RedrawCaption();
+            if (index < 0) {
+                break;
+            }
+            if (index == pressed) {
+                g.captionHot = -1;
+                PostMessageW(hWnd, WM_SYSCOMMAND,
+                             index == 0           ? SC_MINIMIZE
+                             : index == 2         ? SC_CLOSE
+                             : IsZoomed(hWnd)     ? SC_RESTORE
+                                                  : SC_MAXIMIZE,
+                             lParam);
+            }
+            return 0;
+        }
+
         case WM_SIZE:
             HideSuggestions();
-            BuildGlass();
             if (g.panes[0] && g.panes[1]) {
                 LayoutMain();
+            } else {
+                BuildGlass();
             }
             PlaceConvertPanel();
             PlaceSortNote();
@@ -34627,6 +35354,8 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             return 0;
 
         case WM_NCACTIVATE:
+            g.captionActive = wParam || BasketPanelShown();
+            RedrawCaption();
             // The basket's panel belongs to the window, so it stays active.
             // And Windows shows its blur only behind an active window.
             if (!wParam && (BasketPanelShown() || g_glass.clear)) {
@@ -34644,23 +35373,14 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             GetClientRect(hWnd, &rc);
             {
                 GlassPaint paint(dc, hWnd, ps.rcPaint);
-                RECT topBar = {0, 0, rc.right, S(kHeaderHeight)};
-                FillGlass(paint.dc, hWnd, topBar, g.barBrush);
-                if (g.toolbarSeparatorX) {
-                    RECT separator = {g.toolbarSeparatorX, S(12),
-                                      g.toolbarSeparatorX + std::max(1, S(1)),
-                                      S(32)};
-                    FillLine(paint.dc, hWnd, separator, g.colors.border);
-                }
-                FillGlass(paint.dc, hWnd, g.dividerRect, g.windowBrush);
-                RECT line = g.dividerRect;
-                line.left = (g.dividerRect.left + g.dividerRect.right) / 2;
-                line.right = line.left + 1;
-                // On glass, the panes have their own edges.
-                if (!GlassShown() || g.draggingDivider) {
-                    FillLine(paint.dc, hWnd, line,
-                             g.draggingDivider ? g.colors.accent
-                                               : g.colors.border);
+                FillGlass(paint.dc, hWnd, rc, g.barBrush);
+                PaintCaption(paint.dc);
+                if (g.draggingDivider) {
+                    RECT line = g.dividerRect;
+                    line.left = (line.left + line.right) / 2 - S(1);
+                    line.right = line.left + std::max(2, S(2));
+                    InflateRect(&line, 0, -S(kCardRadius));
+                    FillLine(paint.dc, hWnd, line, g.colors.accent);
                 }
             }
             EndPaint(hWnd, &ps);
@@ -34701,11 +35421,12 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             if (g.draggingDivider) {
                 RECT rc;
                 GetClientRect(hWnd, &rc);
-                int divider = S(8);
-                int available = rc.right - divider;
+                int divider = S(kPaneGap);
+                int margin = S(kWindowMargin);
+                int available = rc.right - 2 * margin - divider;
                 if (available > 0) {
                     g.ratio = std::clamp(
-                        (GET_X_LPARAM(lParam) - divider / 2) /
+                        (GET_X_LPARAM(lParam) - margin - divider / 2) /
                             static_cast<double>(available),
                         0.1, 0.9);
                     LayoutMain();
@@ -34850,6 +35571,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                          suggested->right - suggested->left,
                          suggested->bottom - suggested->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
+            for (Pane* pane : g.panes) {
+                Pidl folder = GetPaneFolder(pane);
+                RebuildCrumbs(pane, folder.Get());  // The icon in its new size
+            }
             LayoutMain();
             LayoutFavoritesBar();
             return 0;
@@ -39417,7 +40142,7 @@ constexpr ULONG_PTR kPlayThis = 0x44505031;  // For WM_COPYDATA
 constexpr WCHAR kPlayerAlone[] = L"DualPanePlaysAlone";
 // The music bar is a card with a gap around it, wider above than below
 constexpr int kPlayerBarGap = 10;
-constexpr int kPlayerBarMargin = 8;
+constexpr int kPlayerBarMargin = 12;
 constexpr int kPlayerBarCard = 68;
 constexpr int kPlayerBarHeight =
     kPlayerBarGap + kPlayerBarCard + kPlayerBarMargin;
@@ -41031,17 +41756,17 @@ void DrawSongBar(MediaPlayer& m, HDC dc) {
         };
         bool roomy = w >= m.P(900);
         int titleWidth = roomy ? m.P(220) : m.P(130);
-        DrawPlayerArt(m, {m.P(18), y - m.P(25), m.P(68), y + m.P(25)}, look);
+        DrawPlayerArt(m, {m.P(22), y - m.P(25), m.P(72), y + m.P(25)}, look);
         std::wstring status = PlayerStatus(m);
         std::wstring below = !status.empty() ? status : m.about.artist;
-        RECT title = {m.P(80), y - m.P(21), m.P(80) + titleWidth, y};
+        RECT title = {m.P(86), y - m.P(21), m.P(86) + titleWidth, y};
         if (below.empty() || m.state == MediaPlayer::State::Failed) {
             OffsetRect(&title, 0, m.P(11));
         }
         PlayerText(m, PlayerTitle(m), m.bold.Get(), title, look.text);
         bool failed = m.state == MediaPlayer::State::Failed;
-        int x = m.P(80) + titleWidth + m.P(14);
-        int right = w - m.P(16) - m.P(34);
+        int x = m.P(86) + titleWidth + m.P(14);
+        int right = w - m.P(20) - m.P(34);
         PlayerIcon(m, PB_CLOSE, kGlyphClose, cell(right), look);
         if (failed) {
             // The room for the time says what's wrong instead.
@@ -41120,7 +41845,7 @@ void PaintSongBar(MediaPlayer& m) {
     if (m.width > 0 && m.height > 0) {
         GlassPaint paint(dc, m.window, rc);
         int middle = SongBarMiddle(m);
-        paint.picture = {m.P(18), middle - m.P(25), m.P(68), middle + m.P(25)};
+        paint.picture = {m.P(22), middle - m.P(25), m.P(72), middle + m.P(25)};
         HDC memory = CreateCompatibleDC(dc);
         HBITMAP bitmap = nullptr;
         HGDIOBJ old = nullptr;
@@ -42346,6 +43071,10 @@ bool HandleAppKeys(const MSG& msg) {
         return true;
     }
 
+    if (key == VK_SPACE && alt && !ctrl && !shift) {
+        ShowWindowMenuAtIcon();
+        return true;
+    }
     if (key == VK_F6 && !ctrl && !alt) {
         int next = 1 - g.active;
         SetActivePane(next);
@@ -42559,6 +43288,7 @@ bool RegisterClasses() {
     }
 
     WNDCLASSEXW favorites = {sizeof(favorites)};
+    favorites.style = CS_DBLCLKS;
     favorites.lpfnWndProc = FavoritesWndProc;
     favorites.hInstance = g.instance;
     favorites.hCursor = LoadCursor(nullptr, IDC_ARROW);
@@ -42806,6 +43536,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (!g.main) {
         return 1;
     }
+
+    g.windowMenu = GetSystemMenu(g.main, FALSE);
+    // For WM_NCCALCSIZE to take the title bar away
+    SetWindowPos(g.main, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
 
     // The window may have opened on a monitor with a different scale.
     UINT windowDpi = GetDpiForWindow(g.main);
