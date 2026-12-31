@@ -395,6 +395,7 @@ struct Pane {
     RECT titleRoom = {};          // As wide as the name may get
     bool titleHot = false;
     HBITMAP picture = nullptr;    // The folder's icon, large
+    HBITMAP quietPicture = nullptr;  // While the pane isn't the active one
     std::vector<BYTE> pictureMask;
     int pictureKey = -1;
     int pictureSize = 0;
@@ -3030,6 +3031,21 @@ void LayoutCrumbs(Pane* pane) {
     }
 }
 
+// How much of its color the inactive pane keeps, of 256: 30% less
+constexpr int kQuietColor = 179;
+
+// The same brightness with less color. The pixel may be premultiplied.
+DWORD QuietPixel(DWORD pixel) {
+    int blue = pixel & 255;
+    int green = (pixel >> 8) & 255;
+    int red = (pixel >> 16) & 255;
+    int gray = (blue * 29 + green * 150 + red * 77) >> 8;
+    auto mix = [gray](int value) {
+        return static_cast<DWORD>(gray * 256 + (value - gray) * kQuietColor + 128) >> 8;
+    };
+    return (pixel & 0xFF000000) | mix(red) << 16 | mix(green) << 8 | mix(blue);
+}
+
 // The large icon in the header, and the color the header takes from it.
 void LoadPanePicture(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     int size = S(44);
@@ -3039,7 +3055,9 @@ void LoadPanePicture(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     }
     if (pane->picture) {
         DeleteObject(pane->picture);
+        DeleteObject(pane->quietPicture);
         pane->picture = nullptr;
+        pane->quietPicture = nullptr;
     }
     pane->pictureKey = pane->folderIcon;
     pane->pictureSize = size;
@@ -3094,7 +3112,16 @@ void LoadPanePicture(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
         }
         pixels[i] = result;
     }
+    void* quietBits = nullptr;
+    HBITMAP quiet =
+        CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &quietBits, nullptr, 0);
+    if (!quiet) {
+        DeleteObject(own);
+        return;
+    }
+    std::transform(pixels, pixels + count, static_cast<DWORD*>(quietBits), QuietPixel);
     pane->picture = own;
+    pane->quietPicture = quiet;
     pane->pictureMask.resize(count);
     // Colorful pixels count most.
     double sum[3] = {};
@@ -30934,7 +30961,8 @@ void RedrawForGlass() {
                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
-// Draws the panes' cards on what's behind the window.
+// Draws the panes' cards on what's behind the window. The inactive one has less
+// color, so that the eye goes to the other.
 void DrawCards(int left, int right, int top, int bottom) {
     double radius = S(kCardRadius);
     // Dark, soft colors would show steps between their shades.
@@ -31007,7 +31035,7 @@ void DrawCards(int left, int right, int top, int bottom) {
                                                        16))
                                           << (8 * c);
                             }
-                            row[x] = result;
+                            row[x] = card.active ? result : QuietPixel(result);
                         }
                     }
                     x = end - 1;
@@ -31027,11 +31055,20 @@ void DrawCards(int left, int right, int top, int bottom) {
                 double ring =
                     covered - std::clamp(inside - line + 0.5, 0.0, 1.0);
                 DWORD under = row[x];
+                DWORD own = 0xFF000000;
                 DWORD result = 0xFF000000;
                 int noise = plain ? 128 : dither[y & 3][x & 3];
                 for (int c = 0; c < 3; c++) {
                     int old = (under >> (8 * c)) & 255;
                     int value = (add[c] + old * keep + noise * 256) >> 16;
+                    own |= static_cast<DWORD>(std::clamp(value, 0, 255)) << (8 * c);
+                }
+                if (!card.active) {
+                    own = QuietPixel(own);
+                }
+                for (int c = 0; c < 3; c++) {
+                    int old = (under >> (8 * c)) & 255;
+                    int value = (own >> (8 * c)) & 255;
                     if (covered < 1 || ring > 0) {
                         double mixed = value + (edges[c] - value) * edgeAmount * ring /
                                                    covered;
@@ -31440,14 +31477,46 @@ void BlendOnGlass(DWORD* pixels, int width, int height, POINT origin, int base,
 }
 
 constexpr UINT_PTR kGlassListSubclass = 9;
+constexpr UINT_PTR kGlassBarTimer = 0xD9A5;  // On a scroll bar
+constexpr UINT kGlassBarTick = 15;
+constexpr int kGlassBarTicks = 200;
+
+// Windows fades its scroll bars when the mouse gets there or leaves. It draws
+// those steps right on the screen, on a plain background, and the last one would
+// stay. So on glass there's no fading. It can also start a while after the mouse
+// has left, so this goes on for some seconds.
+void SettleScrollBar(HWND bar) {
+    BufferedPaintStopAllAnimations(bar);
+    RedrawWindow(bar, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    SetPropW(bar, L"DualPaneTicks",
+             reinterpret_cast<HANDLE>(static_cast<INT_PTR>(kGlassBarTicks)));
+    SetTimer(bar, kGlassBarTimer, kGlassBarTick, nullptr);
+}
+
+void OnGlassBarTimer(HWND bar) {
+    INT_PTR left = reinterpret_cast<INT_PTR>(GetPropW(bar, L"DualPaneTicks")) - 1;
+    if (left <= 0) {
+        KillTimer(bar, kGlassBarTimer);
+        RemovePropW(bar, L"DualPaneTicks");
+    } else {
+        SetPropW(bar, L"DualPaneTicks", reinterpret_cast<HANDLE>(left));
+    }
+    BufferedPaintStopAllAnimations(bar);
+    RedrawWindow(bar, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+}
 
 // A file list or its scroll bar. They're Windows' own and always draw a plain
 // background, so let them draw into memory first.
 LRESULT CALLBACK GlassListProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                                LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
     if (uMsg == WM_NCDESTROY) {
+        RemovePropW(hWnd, L"DualPaneTicks");
         RemoveWindowSubclass(hWnd, GlassListProc, id);
         return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+    if (uMsg == WM_TIMER && wParam == kGlassBarTimer) {
+        OnGlassBarTimer(hWnd);
+        return 0;
     }
     if (!GlassShown()) {
         return DefSubclassProc(hWnd, uMsg, wParam, lParam);
@@ -31505,6 +31574,9 @@ LRESULT CALLBACK GlassListProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             DefSubclassProc(hWnd, WM_PRINTCLIENT,
                             reinterpret_cast<WPARAM>(memory),
                             PRF_CLIENT | PRF_ERASEBKGND);
+            if (scrollBar) {
+                BufferedPaintStopAllAnimations(hWnd);
+            }
             SetViewportOrgEx(memory, 0, 0, nullptr);
             GdiFlush();
             POINT origin = {rc.left, rc.top};
@@ -31545,12 +31617,14 @@ LRESULT CALLBACK GlassListProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             case WM_TIMER:
             case WM_LBUTTONDOWN:
             case WM_LBUTTONUP:
+            case WM_CAPTURECHANGED:
+            case WM_MOUSEHOVER:
             case WM_ENABLE:
             case SBM_SETSCROLLINFO:
             case SBM_SETPOS:
             case SBM_SETRANGE:
             case SBM_SETRANGEREDRAW:
-                InvalidateRect(hWnd, nullptr, FALSE);
+                SettleScrollBar(hWnd);
                 break;
         }
     }
@@ -34198,7 +34272,8 @@ void PaintPane(Pane* pane, const PAINTSTRUCT& ps) {
     int size = pane->pictureRect.right - pane->pictureRect.left;
     if (pane->picture && size == pane->pictureSize) {
         HDC memory = CreateCompatibleDC(dc);
-        HGDIOBJ old = SelectObject(memory, pane->picture);
+        HGDIOBJ old = SelectObject(
+            memory, pane == ActivePane() ? pane->picture : pane->quietPicture);
         BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
         AlphaBlend(dc, pane->pictureRect.left, pane->pictureRect.top, size, size,
                    memory, 0, 0, size, size, blend);
