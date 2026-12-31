@@ -70,8 +70,9 @@ they opened.
 * **More see-through**, **Balanced** and **Easier to read** set how much you see
   of it. Bright pictures are dimmed more, so names stay clear.
 
-It works in dark and light mode. Menus, dialogs, documents in the preview and
-the navigation pane stay solid. It's off while Windows uses a contrast theme.
+It works in dark and light mode. Menus and the floating preview
+are always blurred. Dialogs, documents in the preview and the navigation pane
+stay solid. It's off while Windows uses a contrast theme.
 
 ### Preview
 

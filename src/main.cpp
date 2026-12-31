@@ -51,6 +51,7 @@
 #include "inbox_sort.h"
 #include "photo_dates.h"
 #include "picture_text.h"
+#include "share_files.h"
 #include "similar_photos.h"
 #include "subtitles.h"
 #include "video_player.h"
@@ -551,6 +552,7 @@ Pane* OtherPane() {
 
 // The preview in a window that floats over DualPane, for both panes.
 struct PreviewCard {
+    bool clear = false;  // Windows blurs what's behind it
     HWND window = nullptr;
     bool open = false;
     Pane* pane = nullptr;  // Whose file it shows
@@ -645,6 +647,7 @@ bool IsOnlineOnly(const std::wstring& path);
 HBITMAP ReadPhotoBitmap(const std::wstring& path, int maxSide);
 std::wstring CountLarge(uint64_t count, PCWSTR one, PCWSTR many);
 constexpr UINT kPreviewButton = WM_APP + 83;  // wParam: its id
+constexpr UINT kShareReady = WM_APP + 84;     // lParam: ShareWork*
 void LayoutPane(Pane* pane);
 void PaintPreview(Pane* pane, HDC dc);
 void OnPreviewReady(Pane* pane, LPARAM result);
@@ -1169,12 +1172,14 @@ int GlassBase() {
 }
 
 // `base` is the brightness of the plain color these pixels were drawn on. Those
-// marked in `keep`, if any, become solid.
-void MakeClear(DWORD* pixels, size_t count, int base, const BYTE* keep = nullptr) {
+// marked in `keep`, if any, become solid. The shade over what's behind is at
+// least `least`.
+void MakeClear(DWORD* pixels, size_t count, int base, const BYTE* keep = nullptr,
+               int least = 0) {
     static const int darkShade[] = {0, 64, 128};
     static const int lightShade[] = {38, 90, 140};
     int level = static_cast<int>(g_glass.level);
-    const int shade = g.dark ? darkShade[level] : lightShade[level];
+    const int shade = std::max(least, g.dark ? darkShade[level] : lightShade[level]);
     const int tint = (g.dark ? 18 : 250) * shade / 255;
     const DWORD plain = static_cast<DWORD>(base) * 0x010101;
     const DWORD empty = static_cast<DWORD>(shade) << 24 |
@@ -6993,9 +6998,7 @@ bool TryPreviewHandler(Pane* pane,
         pane->previewHost = CreateWindowExW(
             0, kPreviewHostClass, L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0,
             PreviewWindow(pane), nullptr, g.instance, nullptr);
-        if (!g.previewFloats) {
-            KeepSolid(pane->previewHost);
-        }
+        KeepSolid(pane->previewHost);
     }
     RECT area = pane->previewArea;
     SetWindowPos(pane->previewHost, nullptr, area.left, area.top,
@@ -7184,9 +7187,7 @@ void OnPreviewReady(Pane* pane, LPARAM lParam) {
                 WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
                     ES_AUTOVSCROLL | ES_NOHIDESEL,
                 0, 0, 0, 0, PreviewWindow(pane), nullptr, g.instance, nullptr);
-            if (!g.previewFloats) {
-                KeepSolid(pane->previewText);
-            }
+            KeepSolid(pane->previewText);
             SendMessageW(pane->previewText, EM_SETLIMITTEXT, 0, 0);
             SetWindowTheme(pane->previewText,
                            g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
@@ -11743,6 +11744,50 @@ bool ShowFolderMenu(Pane* pane,
 // Shows DualPane's menu for the selected items, or for the folder when
 // nothing is selected. Returns false to let the folder view show its own
 // menu instead.
+// Files on their way to Windows' Share window.
+struct ShareWork {
+    sharefiles::Files files;
+    std::wstring title;
+    HRESULT error = S_OK;
+};
+
+void ShareFiles(Pane* pane, const std::vector<std::wstring>& paths) {
+    if (paths.empty()) {
+        return;
+    }
+    std::thread([paths, window = pane->hwnd] {
+        auto work = std::make_unique<ShareWork>();
+        work->title = paths.size() == 1 ? PathFindFileNameW(paths[0].c_str())
+                                        : std::to_wstring(paths.size()) + L" files";
+        HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        work->error = sharefiles::Find(paths, work->files);
+        if (PostMessageW(window, kShareReady, 0,
+                         reinterpret_cast<LPARAM>(work.get()))) {
+            work.release();
+        } else {
+            work.reset();
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+    }).detach();
+}
+
+void OnShareReady(std::unique_ptr<ShareWork> work) {
+    HRESULT hr = work->error;
+    if (SUCCEEDED(hr)) {
+        hr = sharefiles::Show(g.main, work->files, work->title);
+    }
+    if (FAILED(hr)) {
+        WCHAR code[16];
+        swprintf(code, ARRAYSIZE(code), L"0x%08X", static_cast<unsigned>(hr));
+        ShowMessage(L"This can't be shared from here",
+                    L"Windows didn't open its Share window (" + std::wstring(code) +
+                        L").",
+                    {{kGlyphClose, L"Close"}});
+    }
+}
+
 bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     ComPtr<IShellView> view;
     ComPtr<IFolderView2> folderView;
@@ -12183,6 +12228,9 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         } else if (button.action == TopAction::Delete && !IsKeyDown(VK_SHIFT) &&
                    DeleteSelection(pane)) {
             // Done
+        } else if (button.action == TopAction::Share &&
+                   filePaths.size() == count) {
+            ShareFiles(pane, filePaths);
         } else if (button.classicId) {
             InvokeClassicCommand(contextMenu.Get(), owner, button.classicId,
                                  pt);
@@ -32834,14 +32882,13 @@ void SetClearGlass(bool clear) {
                      SWP_FRAMECHANGED);
     for (Pane* pane : g.panes) {
         if (pane) {
-            if (!g.previewFloats) {
-                KeepSolid(pane->previewHost);
-                KeepSolid(pane->previewText);
-            }
+            KeepSolid(pane->previewHost);
+            KeepSolid(pane->previewText);
             KeepSolid(pane->archiveList);
             UpdateViewBorder(pane);
         }
     }
+    StylePreviewCard();
 }
 
 // Lays the theme's shade over the picture. Bright pictures get more of it, so
@@ -36033,6 +36080,11 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             OnPreviewReady(pane, lParam);
             return 0;
 
+        case kShareReady:
+            OnShareReady(std::unique_ptr<ShareWork>(
+                reinterpret_cast<ShareWork*>(lParam)));
+            return 0;
+
         case kPreviewButton:
             RunPreviewButton(pane, static_cast<int>(wParam));
             return 0;
@@ -37480,7 +37532,8 @@ bool UpdatePreviewFrost() {
     GetWindowRect(g_previewCard.window, &place);
     ScreenCopy copy;
     PreviewFrost& frost = g_previewFrost;
-    // A see-through window has no colors of its own to go by.
+    // A see-through window has no colors of its own to go by. The card is
+    // see-through itself then.
     bool glass = GlassShown() && !g_glass.clear && !InHighContrast();
     if (glass) {
         CopyBehind(place, g.main, copy);
@@ -37506,9 +37559,18 @@ void PaintPreviewCard(HDC target) {
     RECT rc;
     GetClientRect(window, &rc);
     HDC dc = CreateCompatibleDC(target);
-    HBITMAP bitmap = CreateCompatibleBitmap(target, rc.right, rc.bottom);
+    DWORD* pixels = nullptr;
+    HBITMAP bitmap = MakePixels(rc.right, rc.bottom, pixels);
+    if (!bitmap) {
+        DeleteDC(dc);
+        return;
+    }
     HGDIOBJ old = SelectObject(dc, bitmap);
-    if (g_previewFrost.back.dc && g_previewFrost.back.width == rc.right &&
+    size_t count = static_cast<size_t>(rc.right) * rc.bottom;
+    bool clear = g_previewCard.clear;
+    if (clear) {
+        std::fill_n(pixels, count, static_cast<DWORD>(GlassBase()) * 0x010101);
+    } else if (g_previewFrost.back.dc && g_previewFrost.back.width == rc.right &&
         g_previewFrost.back.height == rc.bottom) {
         BitBlt(dc, 0, 0, rc.right, rc.bottom, g_previewFrost.back.dc, 0, 0,
                SRCCOPY);
@@ -37536,6 +37598,36 @@ void PaintPreviewCard(HDC target) {
         HBRUSH line = CreateSolidBrush(MixColors(g.colors.text, g.colors.bar, 0.75));
         FrameRect(dc, &rc, line);
         DeleteObject(line);
+    }
+    if (clear) {
+        GdiFlush();
+        // Pictures stay solid.
+        std::vector<BYTE> keep;
+        RECT area = {};
+        Pane* pane = g_previewCard.pane;
+        if (pane && pane->previewBitmap && pane->previewMessage.empty() &&
+            pane->previewList.empty() &&
+            IntersectRect(&area, &pane->previewArea, &rc)) {
+            int width = area.right - area.left;
+            int height = area.bottom - area.top;
+            std::vector<DWORD> part(static_cast<size_t>(width) * height);
+            for (int y = 0; y < height; y++) {
+                std::copy_n(pixels + static_cast<size_t>(area.top + y) * rc.right +
+                                area.left,
+                            width, &part[static_cast<size_t>(y) * width]);
+            }
+            std::vector<BYTE> shapes =
+                FindPictures(part.data(), width, height, GlassBase());
+            keep.resize(count);
+            for (int y = 0; y < height; y++) {
+                std::copy_n(&shapes[static_cast<size_t>(y) * width], width,
+                            &keep[static_cast<size_t>(area.top + y) * rc.right +
+                                  area.left]);
+            }
+        }
+        // There can be text behind it, so it gets more shade than the panes.
+        MakeClear(pixels, count, GlassBase(), keep.empty() ? nullptr : keep.data(),
+                  g.dark ? 77 : 120);
     }
     BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
@@ -37640,6 +37732,17 @@ void StylePreviewCard() {
                           sizeof(corner));
     COLORREF line = MixColors(g.colors.text, g.colors.bar, 0.75);
     DwmSetWindowAttribute(window, 34 /*DWMWA_BORDER_COLOR*/, &line, sizeof(line));
+    if (g_previewCard.clear != g_glass.clear) {
+        bool clear = g_previewCard.clear = g_glass.clear;
+        int all = clear ? -1 : 0;
+        MARGINS margins = {all, all, all, all};
+        DwmExtendFrameIntoClientArea(window, &margins);
+        int backdrop = clear ? 3 /*DWMSBT_TRANSIENTWINDOW*/ : 0 /*DWMSBT_AUTO*/;
+        DwmSetWindowAttribute(window, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &backdrop,
+                              sizeof(backdrop));
+        SendMessageW(window, WM_NCACTIVATE,
+                     clear || GetForegroundWindow() == window, 0);
+    }
     UpdatePreviewFrost();
     InvalidateRect(window, nullptr, FALSE);
 }
@@ -37696,7 +37799,9 @@ LRESULT CALLBACK PreviewCardProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
             return 0;  // No frame: DualPane draws all of it
 
         case WM_NCACTIVATE:
-            return DefWindowProcW(hWnd, uMsg, wParam, -1);  // Don't draw it either
+            // Don't draw it either. Windows blurs only behind windows it thinks
+            // are active.
+            return DefWindowProcW(hWnd, uMsg, card.clear ? TRUE : wParam, -1);
 
         case WM_NCHITTEST: {
             POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -38003,43 +38108,6 @@ std::vector<int> PreviewActionsFor(const std::wstring& path, bool folder) {
     }
 }
 
-// Runs one of Windows' commands for the selected file, as its right-click menu
-// does. False if there's no such command.
-bool RunShellVerb(Pane* pane, PCWSTR verb, PCWSTR text) {
-    ComPtr<IShellView> view;
-    ComPtr<IContextMenu> contextMenu;
-    HWND owner = nullptr;
-    if (FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
-        FAILED(view->GetItemObject(SVGIO_SELECTION,
-                                   IID_PPV_ARGS(contextMenu.Put()))) ||
-        !contextMenu) {
-        return false;
-    }
-    view->GetWindow(&owner);
-    HMENU menu = CreatePopupMenu();
-    UINT found = 0;
-    if (SUCCEEDED(contextMenu->QueryContextMenu(menu, 0, kClassicFirst,
-                                                kClassicLast, CMF_NORMAL))) {
-        for (const ClassicEntry& entry : ReadClassicMenu(contextMenu.Get(), menu)) {
-            if (!entry.separator && !entry.submenu && !entry.disabled &&
-                (entry.verb == verb || (!found && LowerText(entry.text) == text))) {
-                found = entry.id;
-                if (entry.verb == verb) {
-                    break;
-                }
-            }
-        }
-    }
-    if (found) {
-        POINT point;
-        GetCursorPos(&point);
-        InvokeClassicCommand(contextMenu.Get(), owner ? owner : g.main, found,
-                             point);
-    }
-    DestroyMenu(menu);
-    return found != 0;
-}
-
 void RotateFromPreview(Pane* pane, const std::wstring& path) {
     WatchPreviewFile(pane, path);
     std::thread([path, right = !IsKeyDown(VK_SHIFT), window = pane->hwnd,
@@ -38134,11 +38202,7 @@ void RunPreviewButton(Pane* pane, int id) {
             RotateFromPreview(pane, path);
             break;
         case PV_SHARE:
-            if (!RunShellVerb(pane, L"modernshare", L"share")) {
-                ShowMessage(L"This can't be shared from here",
-                            L"Windows has no Share command for this file.",
-                            {{kGlyphClose, L"Close"}});
-            }
+            ShareFiles(pane, {path});
             break;
         case PV_OPEN:
             if (IsArchiveFile(path)) {
