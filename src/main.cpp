@@ -30990,9 +30990,16 @@ void DrawCards(int left, int right, int top, int bottom) {
         bool picture = g_glass.shown && !g_glass.clear;
         double washHeight = S(picture ? kPaneHeader + 42 : kPaneHeader);
         double washAmount = card.active ? 0.34 : 0.17;
-        COLORREF edge = card.active ? g.colors.accent : front;
-        double edgeAmount = card.active ? 0.62 : (g.dark ? 0.11 : 0.13);
-        double line = std::max(1, S(1));
+        // The active one's outline has the header's color, a bit stronger.
+        auto stronger = [](int value) {
+            return g.dark ? value + (255 - value) / 6 : value * 4 / 5;
+        };
+        COLORREF edge = card.active ? RGB(stronger(GetRValue(card.wash)),
+                                          stronger(GetGValue(card.wash)),
+                                          stronger(GetBValue(card.wash)))
+                                    : front;
+        double edgeAmount = card.active ? 0.85 : (g.dark ? 0.11 : 0.13);
+        double line = std::max(1, S(card.active ? 2 : 1));
         for (int y = std::max<int>(top, box.top); y < std::min<int>(bottom, box.bottom);
              y++) {
             int inY = y - box.top;
@@ -34339,7 +34346,8 @@ void PaintPane(Pane* pane, const PAINTSTRUCT& ps) {
                   DT_NOPREFIX);
     SelectObject(dc, oldFont);
     int line = std::max(1, S(1));
-    RECT under = {line, S(kPaneHeader) - line, rc.right - line, S(kPaneHeader)};
+    int edge = pane == ActivePane() ? S(2) : line;
+    RECT under = {edge, S(kPaneHeader) - line, rc.right - edge, S(kPaneHeader)};
     FillLine(dc, hWnd, under, g.colors.border);
     PaintPreview(pane, dc);
 }

@@ -264,7 +264,8 @@ Explorer follows them too.
   total size. Folder sizes aren't counted, because adding them up can take a
   long time.
 * **Refresh:** F5, or in the View menu.
-* The active pane has a colored outline and stronger colors. F6 switches panes.
+* The active pane has an outline in its folder's color and stronger colors. F6
+  switches panes.
 * Drag the divider to resize the panes. Double-click it to make them equal.
 
 Everything else works as in File Explorer: Ctrl+C, Ctrl+V, Delete, F2,
