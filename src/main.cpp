@@ -290,6 +290,7 @@ struct App {
     HWND favoritesBar = nullptr;  // The header, except for its right end
     int previewPaused = 0;  // While files have to be let go of (PreviewPause)
     double previewRatio = 0.36;
+    bool previewFloats = true;  // In a window of its own; see PreviewCard
     HWND moreButton = nullptr;
     HWND updateButton = nullptr;
     bool autoCheckUpdates = true;
@@ -379,6 +380,21 @@ struct Crumb {
     int node = 0;
 };
 
+struct PreviewButton {
+    int id = 0;
+    WCHAR glyph = 0;
+    std::wstring label;
+    RECT rect = {};
+    bool compact = false;  // Only the icon
+};
+
+// A file or folder in an archive, for the preview
+struct PreviewLine {
+    std::wstring name;
+    std::wstring size;
+    bool folder = false;
+};
+
 struct Pane {
     int index = 0;
     HWND hwnd = nullptr;
@@ -442,6 +458,7 @@ struct Pane {
     HWND archiveList = nullptr;
     HWND archiveTo = nullptr;    // Extract to the other pane
     HWND archiveHere = nullptr;  // Extract here
+    HWND previewButton = nullptr;
     int archiveListWidth = 0;
     int archivePreviewNode = -1;
     std::wstring archiveToOpen;  // As soon as possible; see OpenArchiveLater
@@ -472,6 +489,21 @@ struct Pane {
     std::wstring previewName;
     std::wstring previewMessage;
     std::vector<std::pair<std::wstring, std::wstring>> previewDetails;
+    std::wstring previewPath;
+    std::wstring previewAbout;  // The kind of file and its size
+    ULONGLONG previewLoadingSince = 0;
+    std::vector<PreviewLine> previewList;  // What's in an archive
+    size_t previewListMore = 0;            // How many didn't fit in that
+    RECT previewHead = {};
+    RECT previewNameRect = {};
+    RECT previewRows = {};
+    std::vector<int> previewActions;
+    std::vector<PreviewButton> previewButtons;
+    int previewHot = 0;      // Their ids
+    int previewPressed = 0;
+    int previewDone = 0;     // One that says it's done, for a moment
+    ULONGLONG previewDoneUntil = 0;
+    std::shared_ptr<std::atomic<bool>> previewCancel;
 
     // Files to select once the folder has listed them (Quick Share button)
     std::vector<std::wstring> pendingSelect;
@@ -515,6 +547,40 @@ Pane* ActivePane() {
 
 Pane* OtherPane() {
     return g.panes[1 - g.active];
+}
+
+// The preview in a window that floats over DualPane, for both panes.
+struct PreviewCard {
+    HWND window = nullptr;
+    bool open = false;
+    Pane* pane = nullptr;  // Whose file it shows
+    UINT dpi = 0;          // It can be on another screen than the main window
+    HFONT fonts[7] = {};   // For that; else the main window's are used
+    int textHeight = 0;
+    int fontsFor = 0;
+    RECT placed = {};      // Where it was when it closed
+} g_previewCard;
+
+bool PreviewShown(const Pane* pane) {
+    return g.previewFloats ? g_previewCard.open && g_previewCard.pane == pane
+                           : pane->showPreview;
+}
+
+// Whether the preview is on, for the button in the pane and the menus.
+bool PreviewOn(const Pane* pane) {
+    return g.previewFloats ? g_previewCard.open : pane->showPreview;
+}
+
+HWND PreviewWindow(const Pane* pane) {
+    return g.previewFloats ? g_previewCard.window : pane->hwnd;
+}
+
+void InvalidatePreview(const Pane* pane) {
+    if (!g.previewFloats) {
+        InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+    } else if (g_previewCard.window && g_previewCard.pane == pane) {
+        InvalidateRect(g_previewCard.window, nullptr, FALSE);
+    }
 }
 
 void OnPaneNavigated(Pane* pane, PCIDLIST_ABSOLUTE pidl);
@@ -563,6 +629,22 @@ void UpdatePreview(Pane* pane);
 void ClearPreview(Pane* pane);
 void WatchPreviewFile(Pane* pane, const std::wstring& path);
 void LayoutPreviewContents(Pane* pane);
+void ShowPreviewCard(bool show);
+void SavePreviewCard();
+void StylePreviewCard();
+void UpdatePreviewCard();
+void UpdatePreviewButtons();
+void MovePreviewCard();
+void LiftPreviewCard(HWND bar);
+std::vector<int> PreviewActionsFor(const std::wstring& path, bool folder);
+void RunPreviewButton(Pane* pane, int id);
+const std::pair<int, std::wstring>& KindOfName(const std::wstring& name,
+                                               bool folder);
+std::wstring ArchiveTempFolder();
+bool IsOnlineOnly(const std::wstring& path);
+HBITMAP ReadPhotoBitmap(const std::wstring& path, int maxSide);
+std::wstring CountLarge(uint64_t count, PCWSTR one, PCWSTR many);
+constexpr UINT kPreviewButton = WM_APP + 83;  // wParam: its id
 void LayoutPane(Pane* pane);
 void PaintPreview(Pane* pane, HDC dc);
 void OnPreviewReady(Pane* pane, LPARAM result);
@@ -2940,6 +3022,7 @@ void SaveSettings() {
     WriteIniInt(L"KeepBothOnConflict", g.keepBothOnConflict ? 1 : 0);
     WriteIniInt(L"FavoritesOnBar", g.favoritesOnBar ? 1 : 0);
     WriteIniInt(L"FitNameColumn", g.fitName ? 1 : 0);
+    SavePreviewCard();
     WriteIniInt(L"ShowPreviewLeft", g.panes[0] && g.panes[0]->showPreview);
     WriteIniInt(L"ShowPreviewRight", g.panes[1] && g.panes[1]->showPreview);
     WriteIniInt(L"AutoCheckUpdates", g.autoCheckUpdates ? 1 : 0);
@@ -6296,6 +6379,10 @@ struct PreviewResult {
     std::vector<std::pair<std::wstring, std::wstring>> details;
     bool hasText = false;
     std::wstring text;
+    std::wstring about;
+    std::vector<PreviewLine> list;
+    size_t listMore = 0;
+    std::wstring message;
 };
 
 bool LooksLikeTextFile(PCWSTR extension) {
@@ -6408,20 +6495,31 @@ void FixBitmapAlpha(HBITMAP bitmap) {
     auto* pixels = static_cast<BYTE*>(dib.dsBm.bmBits);
     size_t count = static_cast<size_t>(dib.dsBm.bmWidth) *
                    std::abs(dib.dsBm.bmHeight);
+    bool empty = true;
+    bool straight = false;  // Colors not yet multiplied with it
     for (size_t i = 0; i < count; i++) {
-        if (pixels[i * 4 + 3] != 0) {
-            return;
-        }
+        const BYTE* pixel = pixels + i * 4;
+        empty &= pixel[3] == 0;
+        straight |= std::max({pixel[0], pixel[1], pixel[2]}) > pixel[3];
     }
-    for (size_t i = 0; i < count; i++) {
-        pixels[i * 4 + 3] = 255;
+    for (size_t i = 0; i < count && (empty || straight); i++) {
+        BYTE* pixel = pixels + i * 4;
+        if (empty) {
+            pixel[3] = 255;
+            continue;
+        }
+        for (int c = 0; c < 3; c++) {
+            pixel[c] = static_cast<BYTE>(pixel[c] * pixel[3] / 255);
+        }
     }
 }
 
-// `basics` are the type, size and dates, which every file has.
+// The basics are the type, size and dates, which every file has.
+constexpr size_t kPreviewBasics = 4;
 void ReadPreviewDetails(IShellItem2* item,
                         std::vector<std::pair<std::wstring, std::wstring>>& out,
-                        bool basics = true) {
+                        size_t first,
+                        size_t end = SIZE_MAX) {
     ComPtr<IPropertyStore> store;
     if (FAILED(item->GetPropertyStore(GPS_BESTEFFORT,
                                       IID_PPV_ARGS(store.Put())))) {
@@ -6437,8 +6535,7 @@ void ReadPreviewDetails(IShellItem2* item,
         L"System.Audio.EncodingBitrate", L"System.Title",
         L"System.Author",           L"System.Document.PageCount",
     };
-    constexpr size_t kBasics = 4;
-    for (size_t i = basics ? 0 : kBasics; i < ARRAYSIZE(kProperties); i++) {
+    for (size_t i = first; i < std::min(end, ARRAYSIZE(kProperties)); i++) {
         PCWSTR name = kProperties[i];
         if (wcscmp(name, L"*VideoDimensions") == 0) {
             PROPERTYKEY widthKey;
@@ -6502,8 +6599,179 @@ void ReadPreviewDetails(IShellItem2* item,
     }
 }
 
+// While the preview floats on a screen with another scale than the main window's,
+// everything is measured and drawn for that one until this goes away.
+struct PreviewScale {
+    PreviewScale() {
+        PreviewCard& card = g_previewCard;
+        if (active_ || !g.previewFloats || !card.window || !card.dpi ||
+            card.dpi == g.dpi) {
+            return;
+        }
+        active_ = true;
+        if (card.fontsFor != static_cast<int>(card.dpi)) {
+            for (HFONT& font : card.fonts) {
+                if (font) {
+                    DeleteObject(font);
+                }
+                font = nullptr;
+            }
+            Swap();  // So that UpdateFonts doesn't delete the main window's
+            UpdateFonts();
+            card.fontsFor = g.dpi;
+            swapped_ = true;
+            return;
+        }
+        Swap();
+        swapped_ = true;
+    }
+    ~PreviewScale() {
+        if (swapped_) {
+            Swap();
+            active_ = false;
+        }
+    }
+    PreviewScale(const PreviewScale&) = delete;
+    PreviewScale& operator=(const PreviewScale&) = delete;
+
+private:
+    void Swap() {
+        PreviewCard& card = g_previewCard;
+        std::swap(g.dpi, card.dpi);
+        std::swap(g.textHeight, card.textHeight);
+        int i = 0;
+        for (HFONT* font : {&g.textFont, &g.iconFont, &g.smallIconFont, &g.boldFont,
+                            &g.titleFont, &g.bigIconFont, &g.monoFont}) {
+            std::swap(*font, card.fonts[i++]);
+        }
+    }
+    bool swapped_ = false;
+    static inline bool active_ = false;
+};
+
+constexpr ULONGLONG kPreviewPatience = 400;  // Before it says "Loading"
+
+enum : int {
+    PV_VIEW = 1,
+    PV_PLAY,
+    PV_QUEUE,
+    PV_EXTRACT,
+    PV_OPEN,
+    PV_TRIM,
+    PV_ROTATE,
+    PV_SHARE,
+    PV_PIN,
+    PV_CLOSE,
+    PV_ROTATE_FAILED,
+};
+
+PreviewButton PreviewButtonFor(int id) {
+    switch (id) {
+        case PV_VIEW: return {id, 0xE91B, L"View"};
+        case PV_PLAY: return {id, 0xE768, L"Play"};
+        case PV_QUEUE: return {id, 0xE710, L"Queue"};
+        case PV_EXTRACT: return {id, 0xE8E5, L"Extract"};
+        case PV_OPEN: return {id, 0xE8A7, L"Open"};
+        case PV_TRIM: return {id, 0xE8C6, L"Trim"};
+        case PV_ROTATE: return {id, 0xE7AD, L"Rotate"};
+        case PV_SHARE: return {id, 0xE72D, L"Share"};
+        case PV_PIN:
+            return g.previewFloats
+                       ? PreviewButton{id, 0xE718, L"Pin it inside the pane"}
+                       : PreviewButton{id, 0xE77A, L"Let it float over the window"};
+        case PV_CLOSE: return {id, 0xE8BB, L"Close the preview (Alt+P)"};
+    }
+    return {id};
+}
+
+// "JPG File · 2.8 MB"
+std::wstring PreviewAbout(IShellItem2* item) {
+    std::wstring about;
+    PROPERTYKEY key;
+    PWSTR text = nullptr;
+    if (SUCCEEDED(PSGetPropertyKeyFromName(L"System.ItemTypeText", &key)) &&
+        SUCCEEDED(item->GetString(key, &text)) && text) {
+        about = text;
+    }
+    CoTaskMemFree(text);
+    ULONGLONG size = 0;
+    if (SUCCEEDED(PSGetPropertyKeyFromName(L"System.Size", &key)) &&
+        SUCCEEDED(item->GetUInt64(key, &size))) {
+        about += (about.empty() ? L"" : L" \u00B7 ") + FormatBytes(size);
+    }
+    return about;
+}
+
+// Windows' names for these are long for a small window.
+std::wstring ShortPreviewLabel(const std::wstring& label) {
+    static const std::pair<PCWSTR, PCWSTR> kShort[] = {
+        {L"Date modified", L"Modified"}, {L"Date created", L"Created"},
+        {L"Date taken", L"Taken"},       {L"Camera model", L"Camera"},
+        {L"Contributing artists", L"Artist"},
+    };
+    for (const auto& [name, shorter] : kShort) {
+        if (label == name) {
+            return shorter;
+        }
+    }
+    return label;
+}
+
+// The first files and folders in an archive. False if there's nothing to say
+// about it. Runs in the background.
+bool ReadPreviewList(const std::wstring& path,
+                     const std::wstring& scratch,
+                     const std::atomic<bool>& cancel,
+                     PreviewResult& result,
+                     std::wstring& holds) {
+    std::unique_ptr<archive::Reader> reader;
+    ULONGLONG until = GetTickCount64() + 8000;
+    archive::Status status =
+        archive::Open(path, L"", scratch,
+                      [&](uint64_t, uint64_t) {
+                          return !cancel && GetTickCount64() < until;
+                      },
+                      reader);
+    if (status == archive::Status::NeedPassword ||
+        status == archive::Status::WrongPassword) {
+        result.message = L"Protected with a password. Open it to see what's in it.";
+        return true;
+    }
+    if (status != archive::Status::Ok || !reader) {
+        return false;
+    }
+    archive::Tree tree(reader->Entries());
+    std::vector<int> nodes = tree[0].children;
+    if (nodes.empty()) {
+        result.message = L"There's nothing in it.";
+        return true;
+    }
+    std::sort(nodes.begin(), nodes.end(), [&tree](int a, int b) {
+        return tree[a].folder != tree[b].folder
+                   ? tree[a].folder
+                   : StrCmpLogicalW(tree[a].name.c_str(), tree[b].name.c_str()) < 0;
+    });
+    constexpr size_t kMost = 60;
+    for (size_t i = 0; i < std::min(nodes.size(), kMost); i++) {
+        const archive::Tree::Node& node = tree[nodes[i]];
+        result.list.push_back(
+            {node.name,
+             node.folder ? CountLarge(node.files, L"file", L"files")
+                         : FormatBytes(node.size),
+             node.folder});
+    }
+    result.listMore = nodes.size() - result.list.size();
+    holds = CountLarge(nodes.size(), L"item", L"items") + L" \u00B7 " +
+            FormatBytes(tree[0].size);
+    return true;
+}
+
 void ClearPreview(Pane* pane) {
     pane->previewGeneration++;  // Ignore anything still loading
+    if (pane->previewCancel) {
+        *pane->previewCancel = true;
+        pane->previewCancel.reset();
+    }
     if (pane->previewHandler) {
         pane->previewHandler->Unload();
         pane->previewHandler.Reset();
@@ -6526,25 +6794,125 @@ void ClearPreview(Pane* pane) {
     pane->previewName.clear();
     pane->previewMessage.clear();
     pane->previewDetails.clear();
-    InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+    pane->previewPath.clear();
+    pane->previewAbout.clear();
+    pane->previewList.clear();
+    pane->previewListMore = 0;
+    pane->previewActions.clear();
+    pane->previewHot = pane->previewPressed = pane->previewDone = 0;
+    LayoutPreviewContents(pane);
+}
+
+// Tooltips for the buttons that show only an icon
+void SetPreviewTips(Pane* pane, HWND window) {
+    constexpr UINT_PTR kFirst = 100;
+    TOOLINFOW tool = {sizeof(tool)};
+    tool.hwnd = window;
+    for (int id = PV_VIEW; id <= PV_CLOSE; id++) {
+        tool.uId = kFirst + id;
+        SendMessageW(g.tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+    }
+    tool.uFlags = TTF_SUBCLASS;
+    for (const PreviewButton& button : pane->previewButtons) {
+        if (button.compact) {
+            tool.uId = kFirst + button.id;
+            tool.rect = button.rect;
+            tool.lpszText = const_cast<PWSTR>(button.label.c_str());
+            SendMessageW(g.tooltip, TTM_ADDTOOLW, 0,
+                         reinterpret_cast<LPARAM>(&tool));
+        }
+    }
 }
 
 void LayoutPreviewContents(Pane* pane) {
+    HWND window = PreviewWindow(pane);
+    pane->previewButtons.clear();
+    if (!PreviewShown(pane) || !window) {
+        pane->previewArea = {};
+        return;
+    }
+    PreviewScale scale;
+    if (g.previewFloats) {
+        GetClientRect(window, &pane->previewRect);
+    }
     RECT column = pane->previewRect;
     if (IsRectEmpty(&column)) {
         pane->previewArea = {};
         return;
     }
-    int pad = S(12);
+    int pad = S(g.previewFloats ? 14 : 12);
+    LONG left = column.left + pad;
+    LONG right = std::max<LONG>(left, column.right - pad);
+    pane->previewHead = {column.left, column.top, column.right,
+                         column.top + S(g.previewFloats ? 44 : 40)};
+    int x = column.right - S(8) - S(30);
+    int y = pane->previewHead.top + (pane->previewHead.bottom -
+                                     pane->previewHead.top - S(28)) / 2;
+    for (int id : {PV_CLOSE, PV_PIN}) {
+        PreviewButton button = PreviewButtonFor(id);
+        button.compact = true;
+        button.rect = {x, y, x + S(30), y + S(28)};
+        pane->previewButtons.push_back(std::move(button));
+        x -= S(32);
+    }
+
+    HDC dc = GetDC(window);
+    LONG bottom = column.bottom - pad;
+    if (!pane->previewActions.empty()) {
+        HGDIOBJ old = SelectObject(dc, g.textFont);
+        int count = static_cast<int>(pane->previewActions.size());
+        int gap = S(6);
+        int cell = std::max(1, static_cast<int>(right - left - gap * (count - 1)) /
+                                   count);
+        std::vector<PreviewButton> row;
+        bool fits = true;
+        for (int id : pane->previewActions) {
+            PreviewButton button = PreviewButtonFor(id);
+            if (id == pane->previewDone) {
+                button.glyph = 0xE73E;
+                button.label = L"Queued";
+            }
+            SIZE size = {};
+            GetTextExtentPoint32W(dc, button.label.c_str(),
+                                  static_cast<int>(button.label.size()), &size);
+            fits &= S(16) + S(8) + size.cx + S(12) <= cell;
+            row.push_back(std::move(button));
+        }
+        // Few of them don't have to be that wide.
+        cell = std::min(cell, S(150));
+        for (int i = 0; i < count; i++) {
+            LONG at = left + i * (cell + gap);
+            row[i].rect = {at, bottom - S(34), at + cell, bottom};
+            row[i].compact = !fits;
+            pane->previewButtons.push_back(std::move(row[i]));
+        }
+        SelectObject(dc, old);
+        bottom -= S(34) + S(12);
+    }
+
     int rowHeight = g.textHeight + S(6);
-    int details = static_cast<int>(pane->previewDetails.size()) * rowHeight;
-    int name = pane->previewName.empty() ? 0 : 2 * g.textHeight + S(10);
-    int bottom = column.bottom - pad - details - name;
-    int minimum = column.top + pad + S(80);
-    pane->previewArea = {column.left + pad, column.top + pad,
-                         column.right - pad, std::max(bottom, minimum)};
-    pane->previewArea.bottom = std::min(static_cast<LONG>(pane->previewArea.bottom),
-                                        static_cast<LONG>(column.bottom - pad));
+    int name = 0;
+    if (!pane->previewName.empty()) {
+        HGDIOBJ old = SelectObject(dc, g.boldFont);
+        RECT measure = {0, 0, right - left, 0};
+        DrawTextW(dc, pane->previewName.c_str(), -1, &measure,
+                  DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL |
+                      DT_CALCRECT);
+        name = std::clamp<int>(measure.bottom, g.textHeight, 2 * g.textHeight + S(4));
+        SelectObject(dc, old);
+    }
+    ReleaseDC(window, dc);
+    int top = pane->previewHead.bottom;
+    int about = name ? g.textHeight + S(4) : 0;
+    // The picture always gets a good part of the room.
+    int most = static_cast<int>(bottom - top) * 6 / 10 - name - about - S(18);
+    int rows = std::clamp(most / rowHeight, 0,
+                          static_cast<int>(pane->previewDetails.size()));
+    pane->previewRows = {left, bottom - rows * rowHeight, right, bottom};
+    int textTop = pane->previewRows.top - (rows ? S(8) : 0) - about - name;
+    pane->previewNameRect = {left, textTop, right, textTop + name};
+    pane->previewArea = {left, top, right,
+                         std::max<LONG>(top, name ? textTop - S(10) : bottom)};
 
     RECT area = pane->previewArea;
     if (pane->previewHost) {
@@ -6561,7 +6929,8 @@ void LayoutPreviewContents(Pane* pane) {
                      area.right - area.left, area.bottom - area.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+    SetPreviewTips(pane, window);
+    InvalidatePreview(pane);
 }
 
 // Tries the preview handler Windows has for this kind of file (PDFs, Office
@@ -6623,8 +6992,10 @@ bool TryPreviewHandler(Pane* pane,
     if (!pane->previewHost) {
         pane->previewHost = CreateWindowExW(
             0, kPreviewHostClass, L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0,
-            pane->hwnd, nullptr, g.instance, nullptr);
-        KeepSolid(pane->previewHost);
+            PreviewWindow(pane), nullptr, g.instance, nullptr);
+        if (!g.previewFloats) {
+            KeepSolid(pane->previewHost);
+        }
     }
     RECT area = pane->previewArea;
     SetWindowPos(pane->previewHost, nullptr, area.left, area.top,
@@ -6671,12 +7042,30 @@ void LoadPreview(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
     if (*extension) {
         AssocGetPerceivedType(extension, &perceived, &perceivedFlags, nullptr);
     }
+    pane->previewPath = path;
+    if (!pane->archive) {
+        pane->previewActions = PreviewActionsFor(path, isFolder);
+    }
     LayoutPreviewContents(pane);
 
     bool wantImage = true;
     bool wantText = false;
-    if (!isFolder && perceived != PERCEIVED_TYPE_IMAGE) {
-        if (TryPreviewHandler(pane, item.Get(), extension, path)) {
+    // The names in it say more than an icon.
+    bool wantList = !isFolder && !pane->archive && IsArchiveFile(path) &&
+                    !IsOnlineOnly(path);
+    // Windows' own previews of these are small players, and white pages for text
+    // also in dark mode.
+    bool playable = !isFolder && !path.empty() && IsPlayable(path);
+    bool plainText = false;
+    for (PCWSTR text : {L".txt", L".log", L".ini", L".nfo", L".md", L".csv"}) {
+        plainText |= !path.empty() && _wcsicmp(extension, text) == 0;
+    }
+    if (!wantList && !playable && !isFolder &&
+        perceived != PERCEIVED_TYPE_IMAGE) {
+        if (plainText) {
+            wantText = true;
+            wantImage = false;
+        } else if (TryPreviewHandler(pane, item.Get(), extension, path)) {
             wantImage = false;
         } else if (!path.empty() && LooksLikeTextFile(extension)) {
             wantText = true;
@@ -6684,6 +7073,10 @@ void LoadPreview(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
         }
     }
     pane->previewLoading = wantImage || wantText;
+    pane->previewLoadingSince = GetTickCount64();
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    pane->previewCancel = cancel;
+    std::wstring scratch = wantList ? ArchiveTempFolder() : std::wstring();
 
     int size = std::clamp(
         static_cast<int>(std::max(pane->previewArea.right - pane->previewArea.left,
@@ -6691,27 +7084,68 @@ void LoadPreview(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
         S(96), 1600);
     PIDLIST_ABSOLUTE copy = ILCloneFull(pidl);
     HWND window = pane->hwnd;
-    std::thread([copy, window, generation, size, wantImage, wantText, path]() {
+    std::thread([copy, window, generation, size, wantImage, wantText, wantList,
+                 path, cancel, scratch,
+                 photo = !path.empty() && IsViewablePhoto(path)]() {
         HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         auto* result = new PreviewResult();
         result->generation = generation;
         ComPtr<IShellItem2> item;
         if (SUCCEEDED(SHCreateItemFromIDList(copy, IID_PPV_ARGS(item.Put())))) {
             bool image = wantImage;
+            std::wstring holds;
+            if (wantList) {
+                image = !ReadPreviewList(path, scratch, *cancel, *result, holds);
+            }
             if (wantText) {
                 result->hasText = ReadTextPreview(path, result->text);
                 image = !result->hasText;
             }
-            if (image) {
-                ComPtr<IShellItemImageFactory> factory;
-                if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(factory.Put()))) &&
-                    SUCCEEDED(factory->GetImage(
-                        {size, size}, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+            ComPtr<IShellItemImageFactory> factory;
+            if (image &&
+                SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(factory.Put())))) {
+                int flags = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK;
+                // Where Windows only shows icons, the photo itself
+                if (photo &&
+                    FAILED(factory->GetImage(
+                        {size, size}, static_cast<SIIGBF>(flags | SIIGBF_THUMBNAILONLY),
                         &result->bitmap))) {
+                    result->bitmap = nullptr;
+                    if (!IsOnlineOnly(path)) {
+                        result->bitmap = ReadPhotoBitmap(path, size);
+                    }
+                }
+                if (!result->bitmap &&
+                    FAILED(factory->GetImage({size, size},
+                                             static_cast<SIIGBF>(flags),
+                                             &result->bitmap))) {
+                    result->bitmap = nullptr;
+                }
+                if (result->bitmap) {
                     FixBitmapAlpha(result->bitmap);
                 }
             }
-            ReadPreviewDetails(item.Get(), result->details);
+            result->about = PreviewAbout(item.Get());
+            if (!holds.empty()) {
+                result->details.emplace_back(L"Holds", holds);
+            }
+            if (!wantList) {
+                ReadPreviewDetails(item.Get(), result->details, kPreviewBasics);
+                // A song's author is its artist, and a title is often the name.
+                auto& details = result->details;
+                for (size_t i = details.size(); i-- > 0;) {
+                    for (size_t j = 0; j < i; j++) {
+                        if (details[i].second == details[j].second) {
+                            details.erase(details.begin() + i);
+                            break;
+                        }
+                    }
+                }
+            }
+            ReadPreviewDetails(item.Get(), result->details, 2, kPreviewBasics);
+            for (auto& [label, value] : result->details) {
+                label = ShortPreviewLabel(label);
+            }
         }
         CoTaskMemFree(copy);
         if (!PostMessageW(window, kPreviewReady, 0,
@@ -6730,7 +7164,7 @@ void LoadPreview(Pane* pane, PCIDLIST_ABSOLUTE pidl) {
 void OnPreviewReady(Pane* pane, LPARAM lParam) {
     std::unique_ptr<PreviewResult> result(
         reinterpret_cast<PreviewResult*>(lParam));
-    if (result->generation != pane->previewGeneration || !pane->showPreview) {
+    if (result->generation != pane->previewGeneration || !PreviewShown(pane)) {
         if (result->bitmap) {
             DeleteObject(result->bitmap);
         }
@@ -6739,21 +7173,31 @@ void OnPreviewReady(Pane* pane, LPARAM lParam) {
     pane->previewLoading = false;
     pane->previewBitmap = result->bitmap;
     pane->previewDetails = std::move(result->details);
+    pane->previewAbout = std::move(result->about);
+    pane->previewList = std::move(result->list);
+    pane->previewListMore = result->listMore;
+    pane->previewMessage = std::move(result->message);
     if (result->hasText) {
         if (!pane->previewText) {
             pane->previewText = CreateWindowExW(
                 0, L"EDIT", L"",
-                WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
-                    ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
-                    ES_NOHIDESEL,
-                0, 0, 0, 0, pane->hwnd, nullptr, g.instance, nullptr);
-            KeepSolid(pane->previewText);
+                WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
+                    ES_AUTOVSCROLL | ES_NOHIDESEL,
+                0, 0, 0, 0, PreviewWindow(pane), nullptr, g.instance, nullptr);
+            if (!g.previewFloats) {
+                KeepSolid(pane->previewText);
+            }
             SendMessageW(pane->previewText, EM_SETLIMITTEXT, 0, 0);
             SetWindowTheme(pane->previewText,
                            g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
         }
-        SendMessageW(pane->previewText, WM_SETFONT,
-                     reinterpret_cast<WPARAM>(g.monoFont), FALSE);
+        {
+            PreviewScale scale;
+            SendMessageW(pane->previewText, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(g.monoFont), FALSE);
+            SendMessageW(pane->previewText, EM_SETMARGINS,
+                         EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(6), S(4)));
+        }
         SetWindowTextW(pane->previewText, result->text.c_str());
         ShowWindow(pane->previewText, SW_SHOWNA);
     }
@@ -6772,8 +7216,16 @@ void WatchPreviewFile(Pane* pane, const std::wstring& path) {
 }
 
 void UpdatePreview(Pane* pane) {
-    if (!pane->showPreview || g.previewPaused || !pane->browser) {
+    if (!PreviewShown(pane) || g.previewPaused || !pane->browser) {
         return;
+    }
+    if (pane->previewLoading &&
+        GetTickCount64() - pane->previewLoadingSince > kPreviewPatience) {
+        InvalidatePreview(pane);  // To say so
+    }
+    if (pane->previewDone && GetTickCount64() > pane->previewDoneUntil) {
+        pane->previewDone = 0;
+        LayoutPreviewContents(pane);
     }
     if (pane->archive) {
         UpdateArchivePreview(pane);
@@ -6837,50 +7289,178 @@ void UpdatePreview(Pane* pane) {
         }
         if (message != pane->previewMessage) {
             pane->previewMessage = message;
-            InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+            InvalidatePreview(pane);
         }
     }
 }
 
-void PaintPreview(Pane* pane, HDC dc) {
-    RECT column = pane->previewRect;
-    if (IsRectEmpty(&column)) {
+// Makes part of a picture a little lighter (darker in light mode).
+void ShadeRound(HDC dc, const RECT& rc, double amount, int round) {
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0) {
         return;
     }
-    FillGlass(dc, pane->hwnd, pane->previewSplitter, g.barBrush);
-    RECT line = {pane->previewSplitter.left + S(3), column.top,
-                 pane->previewSplitter.left + S(3) + std::max(1, S(1)),
-                 column.bottom};
-    FillLine(dc, pane->hwnd, line,
-             pane->draggingSplitter ? g.colors.accent : g.colors.border);
-    FillGlass(dc, pane->hwnd, column, g.windowBrush);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bitmap =
+        CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap) {
+        return;
+    }
+    double radius = std::min<double>(round, std::min(width, height) / 2.0);
+    auto* out = static_cast<DWORD*>(bits);
+    for (int y = 0; y < height; y++) {
+        double down = std::min(y + 0.5, height - y - 0.5);
+        for (int x = 0; x < width; x++) {
+            double across = std::min(x + 0.5, width - x - 0.5);
+            double covered = 1;
+            if (across < radius && down < radius) {
+                covered = std::clamp(
+                    radius - std::hypot(radius - across, radius - down) + 0.5, 0.0,
+                    1.0);
+            }
+            DWORD alpha = static_cast<DWORD>(amount * covered * 255 + 0.5);
+            *out++ = (alpha << 24) | (g.dark ? alpha * 0x010101 : 0);
+        }
+    }
+    HDC memory = CreateCompatibleDC(dc);
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    AlphaBlend(dc, rc.left, rc.top, width, height, memory, 0, 0, width, height,
+               blend);
+    SelectObject(memory, old);
+    DeleteDC(memory);
+    DeleteObject(bitmap);
+}
+
+void PaintPreviewButton(Pane* pane, HDC dc, const PreviewButton& button) {
+    bool corner = button.id == PV_PIN || button.id == PV_CLOSE;
+    bool hot = pane->previewHot == button.id;
+    bool pressed = pane->previewPressed == button.id;
+    double amount = pressed && hot ? 0.2 : hot ? 0.15 : corner ? 0 : 0.08;
+    if (InHighContrast()) {
+        if (hot || !corner) {
+            HBRUSH brush =
+                CreateSolidBrush(hot ? g.colors.accent : g.colors.text);
+            FrameRect(dc, &button.rect, brush);
+            DeleteObject(brush);
+        }
+    } else if (amount > 0) {
+        ShadeRound(dc, button.rect, amount, S(6));
+    }
+    RECT rc = button.rect;
+    COLORREF color =
+        pane->previewDone == button.id ? g.colors.accent : g.colors.text;
+    if (button.compact) {
+        DrawGlyph(dc, button.glyph,
+                  button.id == PV_CLOSE ? g.smallIconFont : g.iconFont, rc, color);
+        return;
+    }
+    HGDIOBJ old = SelectObject(dc, g.textFont);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, button.label.c_str(),
+                          static_cast<int>(button.label.size()), &size);
+    int whole = S(16) + S(8) + size.cx;
+    rc.left += (rc.right - rc.left - whole) / 2;
+    RECT icon = {rc.left, rc.top, rc.left + S(16), rc.bottom};
+    DrawGlyph(dc, button.glyph, g.iconFont, icon, color);
+    rc.left = icon.right + S(8);
+    SetTextColor(dc, g.colors.text);
+    DrawTextW(dc, button.label.c_str(), -1, &rc,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+// What's in an archive, as far as there's room
+void PaintPreviewList(Pane* pane, HDC dc, COLORREF subtle) {
+    RECT area = pane->previewArea;
+    int rowHeight = std::max(g.textHeight, g.iconSize) + S(8);
+    size_t room = std::max<int>(0, area.bottom - area.top) / rowHeight;
+    size_t total = pane->previewList.size() + pane->previewListMore;
+    size_t shown = std::min(pane->previewList.size(),
+                            total > room && room > 0 ? room - 1 : room);
+    int y = area.top;
+    for (size_t i = 0; i < shown; i++) {
+        const PreviewLine& line = pane->previewList[i];
+        ImageList_Draw(g.smallImages, KindOfName(line.name, line.folder).first, dc,
+                       area.left, y + (rowHeight - g.iconSize) / 2,
+                       ILD_TRANSPARENT);
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, line.size.c_str(),
+                              static_cast<int>(line.size.size()), &size);
+        RECT right = {area.right - size.cx, y, area.right, y + rowHeight};
+        SetTextColor(dc, subtle);
+        DrawTextW(dc, line.size.c_str(), -1, &right,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT name = {area.left + g.iconSize + S(8), y, right.left - S(10),
+                     y + rowHeight};
+        SetTextColor(dc, g.colors.text);
+        DrawTextW(dc, line.name.c_str(), -1, &name,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        y += rowHeight;
+    }
+    if (total > shown && room > 0) {
+        RECT more = {area.left + g.iconSize + S(8), y, area.right, y + rowHeight};
+        std::wstring text = (shown ? L"+ " : L"") +
+                            std::to_wstring(total - shown) +
+                            (shown ? L" more" : L" items");
+        SetTextColor(dc, subtle);
+        DrawTextW(dc, text.c_str(), -1, &more,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+// The same in the pane and in a window of its own; the background is there.
+void PaintPreviewContents(Pane* pane, HDC dc, HWND window) {
     SetBkMode(dc, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+    COLORREF subtle = g.previewFloats ? MenuSubtle() : SubtleColor(window);
 
-    int pad = S(12);
-    if (!pane->previewMessage.empty() && !pane->previewItem) {
-        RECT text = column;
-        InflateRect(&text, -pad, -pad);
-        SetTextColor(dc, SubtleColor(pane->hwnd));
-        RECT measure = text;
-        DrawTextW(dc, pane->previewMessage.c_str(), -1, &measure,
-                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-        int height = measure.bottom - measure.top;
-        text.top = column.top + (column.bottom - column.top - height) / 2;
-        DrawTextW(dc, pane->previewMessage.c_str(), -1, &text,
-                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
-        SelectObject(dc, oldFont);
-        return;
+    RECT head = pane->previewHead;
+    int left = pane->previewArea.left;
+    RECT icon = {left, head.top, left + S(18), head.bottom};
+    DrawGlyph(dc, kGlyphPreview, g.iconFont, icon, g.colors.accent);
+    LONG end = head.right;
+    for (const PreviewButton& button : pane->previewButtons) {
+        PaintPreviewButton(pane, dc, button);
+        if (button.id == PV_PIN) {
+            end = button.rect.left;
+        }
     }
+    RECT title = {icon.right + S(8), head.top, end - S(4), head.bottom};
+    SelectObject(dc, g.boldFont);
+    SetTextColor(dc, g.colors.text);
+    DrawTextW(dc, L"Preview", -1, &title,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, g.textFont);
 
     RECT area = pane->previewArea;
-    if (pane->previewBitmap) {
+    int areaWidth = area.right - area.left;
+    int areaHeight = area.bottom - area.top;
+    if (!pane->previewMessage.empty()) {
+        SetTextColor(dc, subtle);
+        RECT text = area;
+        DrawTextW(dc, pane->previewMessage.c_str(), -1, &text,
+                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        int height = text.bottom - text.top;
+        text = area;
+        text.top += std::max(0, (areaHeight - height) / 2);
+        DrawTextW(dc, pane->previewMessage.c_str(), -1, &text,
+                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+    } else if (!pane->previewList.empty()) {
+        PaintPreviewList(pane, dc, subtle);
+    } else if (pane->previewBitmap) {
         BITMAP info = {};
         GetObjectW(pane->previewBitmap, sizeof(info), &info);
         int width = info.bmWidth;
         int height = std::abs(info.bmHeight);
-        int areaWidth = area.right - area.left;
-        int areaHeight = area.bottom - area.top;
         if (width > 0 && height > 0 && areaWidth > 0 && areaHeight > 0) {
             double scale = std::min({1.0, areaWidth / static_cast<double>(width),
                                      areaHeight / static_cast<double>(height)});
@@ -6897,37 +7477,45 @@ void PaintPreview(Pane* pane, HDC dc) {
             SelectObject(memory, old);
             DeleteDC(memory);
         }
-    } else if (pane->previewLoading) {
-        SetTextColor(dc, SubtleColor(pane->hwnd));
+    } else if (pane->previewLoading &&
+               GetTickCount64() - pane->previewLoadingSince > kPreviewPatience) {
+        SetTextColor(dc, subtle);
         DrawTextW(dc, L"Loading preview...", -1, &area,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    int y = area.bottom + S(10);
     if (!pane->previewName.empty()) {
-        RECT name = {column.left + pad, y, column.right - pad,
-                     y + 2 * g.textHeight + S(2)};
+        RECT name = pane->previewNameRect;
         SelectObject(dc, g.boldFont);
         SetTextColor(dc, g.colors.text);
         DrawTextW(dc, pane->previewName.c_str(), -1, &name,
                   DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX |
                       DT_EDITCONTROL);
-        y = name.bottom + S(8);
+        SelectObject(dc, g.textFont);
+        RECT about = {name.left, name.bottom + S(2), name.right,
+                      name.bottom + S(4) + g.textHeight};
+        SetTextColor(dc, subtle);
+        DrawTextW(dc, pane->previewAbout.c_str(), -1, &about,
+                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    SelectObject(dc, g.textFont);
     int rowHeight = g.textHeight + S(6);
-    int labelWidth =
-        std::min(S(120), static_cast<int>(column.right - column.left) * 2 / 5);
+    int labelWidth = 0;
     for (const auto& [label, value] : pane->previewDetails) {
-        if (y + rowHeight > column.bottom) {
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()),
+                              &size);
+        labelWidth = std::max<int>(labelWidth, size.cx);
+    }
+    labelWidth = std::min(labelWidth + S(6), areaWidth * 45 / 100);
+    int y = pane->previewRows.top;
+    for (const auto& [label, value] : pane->previewDetails) {
+        if (y + rowHeight > pane->previewRows.bottom) {
             break;
         }
-        RECT labelRect = {column.left + pad, y, column.left + pad + labelWidth,
-                          y + rowHeight};
-        RECT valueRect = {labelRect.right + S(8), y, column.right - pad,
-                          y + rowHeight};
-        SetTextColor(dc, SubtleColor(pane->hwnd));
+        RECT labelRect = {area.left, y, area.left + labelWidth, y + rowHeight};
+        RECT valueRect = {labelRect.right + S(8), y, area.right, y + rowHeight};
+        SetTextColor(dc, subtle);
         DrawTextW(dc, label.c_str(), -1, &labelRect,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                       DT_NOPREFIX);
@@ -6940,15 +7528,86 @@ void PaintPreview(Pane* pane, HDC dc) {
     SelectObject(dc, oldFont);
 }
 
+// The one inside the pane
+void PaintPreview(Pane* pane, HDC dc) {
+    RECT column = pane->previewRect;
+    if (!pane->showPreview || IsRectEmpty(&column)) {
+        return;
+    }
+    FillGlass(dc, pane->hwnd, pane->previewSplitter, g.barBrush);
+    RECT line = {pane->previewSplitter.left + S(3), column.top,
+                 pane->previewSplitter.left + S(3) + std::max(1, S(1)),
+                 column.bottom};
+    FillLine(dc, pane->hwnd, line,
+             pane->draggingSplitter ? g.colors.accent : g.colors.border);
+    FillGlass(dc, pane->hwnd, column, CardBrush());
+    PaintPreviewContents(pane, dc, pane->hwnd);
+}
+
+// The mouse on the preview's buttons. True if that's what it's for.
+bool OnPreviewMouse(Pane* pane, HWND window, UINT message, LPARAM lParam) {
+    POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    int over = 0;
+    if (message != WM_MOUSELEAVE && message != WM_CAPTURECHANGED) {
+        for (const PreviewButton& button : pane->previewButtons) {
+            if (PtInRect(&button.rect, point)) {
+                over = button.id;
+            }
+        }
+    }
+    int pressed = pane->previewPressed;
+    if (message == WM_LBUTTONDOWN) {
+        if (!over || !IsWindowEnabled(g.main)) {
+            return false;
+        }
+        pane->previewPressed = pane->previewHot = over;
+        SetCapture(window);
+        InvalidatePreview(pane);
+        return true;
+    }
+    if (message == WM_LBUTTONUP) {
+        if (!pressed) {
+            return false;
+        }
+        ReleaseCapture();
+        pane->previewPressed = 0;
+        InvalidatePreview(pane);
+        if (over == pressed) {
+            // Later, as it can take this window away.
+            PostMessageW(pane->hwnd, kPreviewButton, over, 0);
+        }
+        return true;
+    }
+    if (message == WM_CAPTURECHANGED) {
+        pane->previewPressed = 0;
+        if (pressed) {
+            InvalidatePreview(pane);
+        }
+        return pressed != 0;
+    }
+    if (over != pane->previewHot) {
+        pane->previewHot = over;
+        if (over) {
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, window, 0};
+            TrackMouseEvent(&track);
+        }
+        InvalidatePreview(pane);
+    }
+    return pressed != 0;
+}
+
 void TogglePreview(Pane* pane) {
-    pane->showPreview = !pane->showPreview;
-    if (!pane->showPreview) {
+    if (g.previewFloats) {
+        ShowPreviewCard(!g_previewCard.open);
+    } else {
+        pane->showPreview = !pane->showPreview;
         ClearPreview(pane);
+        LayoutPane(pane);
+        if (pane->showPreview) {
+            UpdatePreview(pane);
+        }
     }
-    LayoutPane(pane);
-    if (pane->showPreview) {
-        UpdatePreview(pane);
-    }
+    UpdatePreviewButtons();
     SaveSettings();
 }
 
@@ -7272,7 +7931,7 @@ void ShowClash(CompareDialog& dialog, size_t index) {
                         FixBitmapAlpha(result->bitmap);
                     }
                     if (!work->cancel) {
-                        ReadPreviewDetails(item.Get(), result->details, false);
+                        ReadPreviewDetails(item.Get(), result->details, kPreviewBasics);
                     }
                 }
             }
@@ -9971,9 +10630,87 @@ void BlurChannel(std::vector<float>& values, int width, int height, int reach) {
     }
 }
 
+HBITMAP MakePixels(int width, int height, DWORD*& pixels) {
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bitmap =
+        CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    pixels = static_cast<DWORD*>(bits);
+    return bitmap;
+}
+
+// Part of the screen, a lot smaller. Empty if it couldn't be copied.
+struct ScreenCopy {
+    RECT area = {};
+    int width = 0;
+    int height = 0;
+    std::vector<DWORD> pixels;
+};
+
+// Copies what's at a place on the screen, or what the window `source` shows
+// there, also where other windows cover it.
+void CopyBehind(const RECT& place, HWND source, ScreenCopy& copy) {
+    copy = {};
+    // What's around it counts too, as far as there's a screen.
+    RECT area = place;
+    InflateRect(&area, S(40), S(40));
+    RECT screen = {GetSystemMetrics(SM_XVIRTUALSCREEN),
+                   GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
+    MONITORINFO monitor = {sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromRect(&place, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+        screen = monitor.rcMonitor;
+    }
+    POINT origin = {};
+    if (source) {
+        GetClientRect(source, &screen);
+        ClientToScreen(source, &origin);
+        OffsetRect(&screen, origin.x, origin.y);
+    }
+    if (!IntersectRect(&area, &area, &screen)) {
+        return;
+    }
+    constexpr int kShrink = 8;
+    int width = std::max<int>(1, (area.right - area.left) / kShrink);
+    int height = std::max<int>(1, (area.bottom - area.top) / kShrink);
+    DWORD* small = nullptr;
+    HBITMAP bitmap = MakePixels(width, height, small);
+    if (!bitmap) {
+        return;
+    }
+    // Not the usual one of a window, which leaves out the windows inside it
+    HDC from = source ? GetDCEx(source, nullptr, DCX_CACHE) : GetDC(nullptr);
+    HDC memory = CreateCompatibleDC(from);
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    SetStretchBltMode(memory, HALFTONE);
+    SetBrushOrgEx(memory, 0, 0, nullptr);
+    bool copied = StretchBlt(memory, 0, 0, width, height, from,
+                             area.left - origin.x, area.top - origin.y,
+                             area.right - area.left, area.bottom - area.top,
+                             SRCCOPY);
+    GdiFlush();
+    if (copied) {
+        copy.area = area;
+        copy.width = width;
+        copy.height = height;
+        copy.pixels.assign(small, small + static_cast<size_t>(width) * height);
+    }
+    SelectObject(memory, old);
+    DeleteDC(memory);
+    ReleaseDC(source, from);
+    DeleteObject(bitmap);
+}
+
 // Fills what a menu is painted on, from the screen as it is before the menu
-// opens. Without the glass theme it's one color.
-bool FillMenuBack(MenuBack& back, const RECT& place) {
+// opens (or from the copy that's `ready`). Without the glass theme it's one
+// color.
+bool FillMenuBack(MenuBack& back, const RECT& place,
+                  const ScreenCopy* ready = nullptr) {
     back.Clear();
     back.scrolled = 0;
     back.place = place;
@@ -9982,20 +10719,7 @@ bool FillMenuBack(MenuBack& back, const RECT& place) {
     if (back.width <= 0 || back.height <= 0) {
         return false;
     }
-    auto makeBitmap = [](int width, int height, DWORD*& pixels) {
-        BITMAPINFO info = {};
-        info.bmiHeader.biSize = sizeof(info.bmiHeader);
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        void* bits = nullptr;
-        HBITMAP bitmap =
-            CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        pixels = static_cast<DWORD*>(bits);
-        return bitmap;
-    };
-    back.bitmap = makeBitmap(back.width, back.height, back.pixels);
+    back.bitmap = MakePixels(back.width, back.height, back.pixels);
     if (!back.bitmap) {
         back.pixels = nullptr;
         return false;
@@ -10010,49 +10734,25 @@ bool FillMenuBack(MenuBack& back, const RECT& place) {
         return true;
     }
 
-    // What's around the menu counts too, as far as there's a screen.
-    RECT area = place;
-    InflateRect(&area, S(40), S(40));
-    RECT screen = {GetSystemMetrics(SM_XVIRTUALSCREEN),
-                   GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
-    MONITORINFO monitor = {sizeof(monitor)};
-    if (GetMonitorInfoW(MonitorFromRect(&place, MONITOR_DEFAULTTONEAREST),
-                        &monitor)) {
-        screen = monitor.rcMonitor;
+    ScreenCopy own;
+    if (!ready) {
+        CopyBehind(place, nullptr, own);
+        ready = &own;
     }
-    if (!IntersectRect(&area, &area, &screen)) {
+    if (ready->pixels.empty()) {
         return true;
     }
+    const RECT& area = ready->area;
+    const std::vector<DWORD>& small = ready->pixels;
+    int width = ready->width;
+    int height = ready->height;
     constexpr int kShrink = 8;
-    int width = std::max<int>(1, (area.right - area.left) / kShrink);
-    int height = std::max<int>(1, (area.bottom - area.top) / kShrink);
-    DWORD* small = nullptr;
-    HBITMAP smallBitmap = makeBitmap(width, height, small);
-    if (!smallBitmap) {
-        return true;
-    }
-    HDC screenDc = GetDC(nullptr);
-    HDC memory = CreateCompatibleDC(screenDc);
-    HGDIOBJ old = SelectObject(memory, smallBitmap);
-    SetStretchBltMode(memory, HALFTONE);
-    SetBrushOrgEx(memory, 0, 0, nullptr);
-    bool copied = StretchBlt(memory, 0, 0, width, height, screenDc, area.left,
-                             area.top, area.right - area.left,
-                             area.bottom - area.top, SRCCOPY);
-    GdiFlush();
     std::vector<float> colors[3];
     for (int c = 0; c < 3; c++) {
         colors[c].resize(static_cast<size_t>(width) * height);
         for (size_t i = 0; i < colors[c].size(); i++) {
             colors[c][i] = static_cast<float>((small[i] >> (8 * c)) & 255);
         }
-    }
-    SelectObject(memory, old);
-    DeleteDC(memory);
-    ReleaseDC(nullptr, screenDc);
-    DeleteObject(smallBitmap);
-    if (!copied) {
-        return true;
     }
     int reach = std::max(1, S(14) / kShrink);
     for (auto& color : colors) {
@@ -31316,8 +32016,12 @@ void LayoutPaneHeader(Pane* pane) {
     bool narrow = width < S(440);
     SetCompactButton(pane->view, narrow);
     SetCompactButton(pane->filterButton, narrow || pane->searchOpen);
+    SetCompactButton(pane->previewButton, width < S(560));
+    int previewWidth = LabelButtonWidth(pane->previewButton);
+    int end = width - S(12) - previewWidth;
+    place(pane->previewButton, end, top, previewWidth);
     int viewWidth = LabelButtonWidth(pane->view);
-    int end = width - S(12) - viewWidth;
+    end -= S(4) + viewWidth;
     place(pane->view, end, top, viewWidth);
     end -= S(4);
     if (pane->searchOpen) {
@@ -32130,8 +32834,10 @@ void SetClearGlass(bool clear) {
                      SWP_FRAMECHANGED);
     for (Pane* pane : g.panes) {
         if (pane) {
-            KeepSolid(pane->previewHost);
-            KeepSolid(pane->previewText);
+            if (!g.previewFloats) {
+                KeepSolid(pane->previewHost);
+                KeepSolid(pane->previewText);
+            }
             KeepSolid(pane->archiveList);
             UpdateViewBorder(pane);
         }
@@ -32804,6 +33510,7 @@ void ApplyTheme() {
     ShadeGlass();
     RedrawWindow(g.main, nullptr, nullptr,
                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    StylePreviewCard();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -34570,12 +35277,12 @@ void UpdateArchivePreview(Pane* pane) {
 void OnArchiveUnpacked(Pane* pane, WPARAM generation, LPARAM lParam) {
     std::unique_ptr<std::wstring> path(reinterpret_cast<std::wstring*>(lParam));
     if (generation != pane->previewGeneration || !pane->archive ||
-        !pane->showPreview) {
+        !PreviewShown(pane)) {
         return;
     }
     if (path->empty()) {
         pane->previewMessage = L"There's no preview: the file is damaged.";
-        InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+        InvalidatePreview(pane);
         return;
     }
     pane->archive->unpacked[pane->archivePreviewNode] = *path;
@@ -34584,7 +35291,7 @@ void OnArchiveUnpacked(Pane* pane, WPARAM generation, LPARAM lParam) {
                                      nullptr))) {
         pane->previewMessage.clear();
         LoadPreview(pane, pidl.Get());
-        InvalidateRect(pane->hwnd, &pane->previewRect, FALSE);
+        InvalidatePreview(pane);
     }
 }
 
@@ -35126,8 +35833,9 @@ void PaintPane(Pane* pane, const PAINTSTRUCT& ps) {
     RECT rc;
     GetClientRect(hWnd, &rc);
     // A part of a picture is hard to recognize, so all of the pane at once then.
-    GlassPaint paint(ps.hdc, hWnd, pane->previewBitmap ? rc : ps.rcPaint);
-    if (pane->previewBitmap) {
+    GlassPaint paint(ps.hdc, hWnd,
+                     pane->showPreview && pane->previewBitmap ? rc : ps.rcPaint);
+    if (pane->showPreview && pane->previewBitmap) {
         paint.picture = pane->previewArea;
     }
     if (pane->picture) {
@@ -35260,6 +35968,9 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             break;
 
         case WM_MOUSELEAVE:
+            if (pane->showPreview) {
+                OnPreviewMouse(pane, hWnd, uMsg, lParam);
+            }
             if (pane->titleHot) {
                 pane->titleHot = false;
                 InvalidateRect(hWnd, &pane->titleRect, FALSE);
@@ -35267,6 +35978,9 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             return 0;
 
         case WM_MOUSEMOVE:
+            if (pane->showPreview && !pane->draggingSplitter) {
+                OnPreviewMouse(pane, hWnd, uMsg, lParam);
+            }
             if (!pane->draggingSplitter) {
                 bool hot = PtInRect(&pane->titleRect, {GET_X_LPARAM(lParam),
                                                        GET_Y_LPARAM(lParam)});
@@ -35293,12 +36007,18 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             return 0;
 
         case WM_LBUTTONUP:
+            if (pane->showPreview && OnPreviewMouse(pane, hWnd, uMsg, lParam)) {
+                return 0;
+            }
             if (pane->draggingSplitter) {
                 ReleaseCapture();
             }
             return 0;
 
         case WM_CAPTURECHANGED:
+            if (pane->showPreview) {
+                OnPreviewMouse(pane, hWnd, uMsg, lParam);
+            }
             if (pane->draggingSplitter) {
                 pane->draggingSplitter = false;
                 for (Pane* other : g.panes) {
@@ -35311,6 +36031,10 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
 
         case kPreviewReady:
             OnPreviewReady(pane, lParam);
+            return 0;
+
+        case kPreviewButton:
+            RunPreviewButton(pane, static_cast<int>(wParam));
             return 0;
 
         case kOpenArchive:
@@ -35353,6 +36077,9 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
             break;
 
         case WM_LBUTTONDOWN:
+            if (pane->showPreview && OnPreviewMouse(pane, hWnd, uMsg, lParam)) {
+                return 0;
+            }
             if (PtInRect(&pane->previewSplitter,
                          {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
                 pane->draggingSplitter = true;
@@ -35408,6 +36135,11 @@ LRESULT CALLBACK PaneWndProc(HWND hWnd,
                 case ID_VIEW:
                     SetActivePane(pane->index);
                     ShowViewMenu(pane->view);
+                    FocusView(pane);
+                    return 0;
+                case ID_PREVIEW:
+                    SetActivePane(pane->index);
+                    TogglePreview(pane);
                     FocusView(pane);
                     return 0;
                 case ID_ARCHIVE_TO:
@@ -35504,7 +36236,10 @@ Pane* CreatePane(int index) {
         pane->hwnd, ID_FILTER, kGlyphSearch, L"Filter",
         L"Filter this folder, or search it and its subfolders (Ctrl+F)");
     pane->view = CreateButton(pane->hwnd, ID_VIEW, kGlyphSliders, L"View",
-                              L"View, sorting, grouping and the preview");
+                              L"View, sorting and grouping");
+    pane->previewButton =
+        CreateButton(pane->hwnd, ID_PREVIEW, kGlyphPreview, L"Preview",
+                     L"Preview and details of the selected file (Alt+P)");
     TTTOOLINFOW ti = {};
     ti.cbSize = sizeof(ti);
     ti.uFlags = TTF_SUBCLASS;
@@ -35515,6 +36250,7 @@ Pane* CreatePane(int index) {
     pane->wash = g.colors.accent;
     // Up to 3.24, one setting for both panes.
     pane->showPreview =
+        !g.previewFloats &&
         ReadIniInt(index == 0 ? L"ShowPreviewLeft" : L"ShowPreviewRight",
                    ReadIniInt(L"ShowPreviewPane", 0)) != 0;
 
@@ -35999,7 +36735,7 @@ void ShowViewMenu(HWND button) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuItem(menu, IDM_PREVIEW, L"Preview and details\tAlt+P",
-                   ActivePane()->showPreview, false);
+                   PreviewOn(ActivePane()), false);
     if (folder) {
         AppendMenuItem(menu, IDM_FIT_NAME, L"Name column fills the pane",
                        g.fitName, false);
@@ -36408,10 +37144,12 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
             }
             PlaceConvertPanel();
             PlaceSortNote();
+            MovePreviewCard();
             return 0;
 
         case WM_MOVE:
             HideSuggestions();
+            MovePreviewCard();
             PlaceConvertPanel();
             PlaceSortNote();
             break;
@@ -36574,6 +37312,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
                 CheckInbox();
                 AutoSortInbox();
                 CheckWallpaper();
+                UpdatePreviewCard();
                 for (Pane* pane : g.panes) {
                     if (pane) {
                         UpdateStatus(pane);
@@ -36711,6 +37450,723 @@ LRESULT CALLBACK MainWndProc(HWND hWnd,
     }
 
     return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// The preview in a window that floats over DualPane, for both panes. Pinning it
+// puts it into the pane instead.
+
+ConvertKind PlayableKind(const std::wstring& path);
+bool PlaySelection(Pane* pane, bool toggles);
+bool QueueSong(Pane* pane, const std::wstring& path);
+bool RotatePhotoFile(const std::wstring& path, bool right);
+extern std::mutex g_rotating;
+
+constexpr WCHAR kPreviewCardClass[] = L"DualPanePreviewCard";
+constexpr int kPreviewCardWidth = 330;
+constexpr int kPreviewCardHeight = 440;
+
+struct PreviewFrost {
+    MenuBack back;
+    ScreenCopy copy;
+    COLORREF color = 0;
+    bool glass = false;
+} g_previewFrost;
+
+// What the card is painted on: the main window behind it, blurred. True if that
+// has changed.
+bool UpdatePreviewFrost() {
+    RECT place;
+    GetWindowRect(g_previewCard.window, &place);
+    ScreenCopy copy;
+    PreviewFrost& frost = g_previewFrost;
+    // A see-through window has no colors of its own to go by.
+    bool glass = GlassShown() && !g_glass.clear && !InHighContrast();
+    if (glass) {
+        CopyBehind(place, g.main, copy);
+    }
+    bool sized = frost.back.width == place.right - place.left &&
+                 frost.back.height == place.bottom - place.top;
+    if (sized && frost.back.pixels && frost.glass == glass &&
+        frost.color == g.colors.bar && copy.pixels == frost.copy.pixels &&
+        (copy.pixels.empty() ||
+         EqualRect(&copy.area, &frost.copy.area) == TRUE)) {
+        return false;
+    }
+    frost.copy = std::move(copy);
+    frost.glass = glass;
+    frost.color = g.colors.bar;
+    FillMenuBack(frost.back, place, &frost.copy);
+    return true;
+}
+
+void PaintPreviewCard(HDC target) {
+    PreviewScale scale;
+    HWND window = g_previewCard.window;
+    RECT rc;
+    GetClientRect(window, &rc);
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, rc.right, rc.bottom);
+    HGDIOBJ old = SelectObject(dc, bitmap);
+    if (g_previewFrost.back.dc && g_previewFrost.back.width == rc.right &&
+        g_previewFrost.back.height == rc.bottom) {
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, g_previewFrost.back.dc, 0, 0,
+               SRCCOPY);
+    } else {
+        FillRect(dc, &rc, g.barBrush);
+    }
+    if (g_previewCard.pane) {
+        PaintPreviewContents(g_previewCard.pane, dc, window);
+    }
+    // Something to hold on to, for the size
+    COLORREF dot = MenuSubtle();
+    HBRUSH brush = CreateSolidBrush(dot);
+    int side = std::max(1, S(2));
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; i + j < 3; j++) {
+            int x = rc.right - S(6) - i * S(4);
+            int y = rc.bottom - S(6) - j * S(4);
+            RECT square = {x - side, y - side, x, y};
+            FillRect(dc, &square, brush);
+        }
+    }
+    DeleteObject(brush);
+    {
+        // Where Windows draws an outline, it's in the same place.
+        HBRUSH line = CreateSolidBrush(MixColors(g.colors.text, g.colors.bar, 0.75));
+        FrameRect(dc, &rc, line);
+        DeleteObject(line);
+    }
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+// Text and Windows' own previews are in windows inside the pane or the card, so
+// they can't come along.
+void DropPreviewWindows(Pane* pane) {
+    ClearPreview(pane);
+    for (HWND* window : {&pane->previewHost, &pane->previewText}) {
+        if (*window) {
+            DestroyWindow(*window);
+            *window = nullptr;
+        }
+    }
+}
+
+void UpdatePreviewButtons() {
+    for (Pane* pane : g.panes) {
+        if (!pane || !pane->previewButton) {
+            continue;
+        }
+        bool on = PreviewOn(pane);
+        if (on != (GetPropW(pane->previewButton, L"checked") != nullptr)) {
+            if (on) {
+                SetPropW(pane->previewButton, L"checked",
+                         reinterpret_cast<HANDLE>(1));
+            } else {
+                RemovePropW(pane->previewButton, L"checked");
+            }
+            InvalidateRect(pane->previewButton, nullptr, FALSE);
+        }
+    }
+}
+
+int PreviewSelection(Pane* pane) {
+    ComPtr<IFolderView2> folderView;
+    int count = 0;
+    if (pane->archive) {
+        return ListView_GetSelectedCount(pane->archiveList);
+    }
+    if (pane->browser &&
+        SUCCEEDED(pane->browser->GetCurrentView(IID_PPV_ARGS(folderView.Put())))) {
+        folderView->ItemCount(SVGIO_SELECTION, &count);
+    }
+    return count;
+}
+
+void SetPreviewCardPane(Pane* pane) {
+    PreviewCard& card = g_previewCard;
+    if (card.pane == pane) {
+        return;
+    }
+    if (card.pane) {
+        ClearPreview(card.pane);
+    }
+    card.pane = pane;
+    ClearPreview(pane);
+}
+
+// The card follows the active pane. While nothing is selected there, it goes on
+// showing the other pane's file.
+void UpdatePreviewCard() {
+    PreviewCard& card = g_previewCard;
+    if (!g.previewFloats || !card.open || !card.window) {
+        return;
+    }
+    bool show = IsWindowVisible(g.main) && !IsIconic(g.main) && !ViewerIsOpen();
+    if (show != (IsWindowVisible(card.window) != FALSE)) {
+        if (show) {
+            UpdatePreviewFrost();
+        }
+        ShowWindow(card.window, show ? SW_SHOWNA : SW_HIDE);
+    }
+    if (!show) {
+        return;
+    }
+    Pane* wanted = ActivePane();
+    if (card.pane && card.pane != wanted && PreviewSelection(wanted) == 0 &&
+        PreviewSelection(card.pane) > 0) {
+        wanted = card.pane;
+    }
+    SetPreviewCardPane(wanted);
+    if (UpdatePreviewFrost()) {
+        InvalidateRect(card.window, nullptr, FALSE);
+    }
+}
+
+void StylePreviewCard() {
+    HWND window = g_previewCard.window;
+    if (!window) {
+        return;
+    }
+    BOOL dark = g.dark;
+    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+    AllowDarkModeForWindow(window, g.dark);
+    int corner = 2 /*DWMWCP_ROUND*/;
+    DwmSetWindowAttribute(window, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner,
+                          sizeof(corner));
+    COLORREF line = MixColors(g.colors.text, g.colors.bar, 0.75);
+    DwmSetWindowAttribute(window, 34 /*DWMWA_BORDER_COLOR*/, &line, sizeof(line));
+    UpdatePreviewFrost();
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+// Where it was last time, or in the lower right corner of the main window.
+RECT PreviewCardPlace() {
+    PreviewCard& card = g_previewCard;
+    RECT main;
+    GetWindowRect(g.main, &main);
+    int width = std::clamp(S(ReadIniInt(L"PreviewCardWidth", kPreviewCardWidth)),
+                           S(240), S(2000));
+    int height = std::clamp(
+        S(ReadIniInt(L"PreviewCardHeight", kPreviewCardHeight)), S(260), S(2000));
+    RECT place = {ReadIniInt(L"PreviewCardLeft", 0),
+                  ReadIniInt(L"PreviewCardTop", 0), 0, 0};
+    bool known = !ReadIniString(L"PreviewCardLeft").empty();
+    if (card.placed.right > card.placed.left) {
+        return card.placed;
+    }
+    if (known) {
+        place.right = place.left + width;
+        place.bottom = place.top + height;
+    }
+    if (!known || !MonitorFromRect(&place, MONITOR_DEFAULTTONULL)) {
+        height = std::min<int>(height, main.bottom - main.top - S(kPaneHeader) -
+                                           S(kHeaderHeight) - S(40));
+        height = std::max(height, S(260));
+        place.right = main.right - S(34);
+        place.bottom = main.bottom - S(30) - SongBarHeight();
+        place.left = place.right - width;
+        place.top = place.bottom - height;
+    }
+    MONITORINFO monitor = {sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromRect(&place, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+        const RECT& work = monitor.rcWork;
+        OffsetRect(&place,
+                   std::max<LONG>(work.left,
+                                  std::min(place.left, work.right - width)) -
+                       place.left,
+                   std::max<LONG>(work.top,
+                                  std::min(place.top,
+                                           work.bottom -
+                                               (place.bottom - place.top))) -
+                       place.top);
+    }
+    return place;
+}
+
+LRESULT CALLBACK PreviewCardProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    PreviewCard& card = g_previewCard;
+    switch (uMsg) {
+        case WM_NCCALCSIZE:
+            return 0;  // No frame: DualPane draws all of it
+
+        case WM_NCACTIVATE:
+            return DefWindowProcW(hWnd, uMsg, wParam, -1);  // Don't draw it either
+
+        case WM_NCHITTEST: {
+            POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hWnd, &point);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            PreviewScale scale;
+            int edge = S(6);
+            int corner = S(18);
+            bool left = point.x < edge;
+            bool right = point.x >= rc.right - edge;
+            bool top = point.y < edge;
+            bool bottom = point.y >= rc.bottom - edge;
+            if (point.x >= rc.right - corner && point.y >= rc.bottom - corner &&
+                (right || bottom ||
+                 point.x + point.y >= rc.right + rc.bottom - corner)) {
+                return HTBOTTOMRIGHT;
+            }
+            if (top || bottom) {
+                bool west = point.x < corner;
+                bool east = point.x >= rc.right - corner;
+                return top ? (west ? HTTOPLEFT : east ? HTTOPRIGHT : HTTOP)
+                           : (west ? HTBOTTOMLEFT : HTBOTTOM);
+            }
+            if (left || right) {
+                return left ? HTLEFT : HTRIGHT;
+            }
+            if (card.pane && point.y < card.pane->previewHead.bottom) {
+                for (const PreviewButton& button : card.pane->previewButtons) {
+                    if (PtInRect(&button.rect, point)) {
+                        return HTCLIENT;
+                    }
+                }
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+
+        case WM_MOUSEACTIVATE: {
+            // The keyboard stays with the files, except for reading in a text
+            // or document.
+            POINT point;
+            GetCursorPos(&point);
+            ScreenToClient(hWnd, &point);
+            HWND child = ChildWindowFromPointEx(hWnd, point, CWP_SKIPINVISIBLE);
+            return child && child != hWnd ? MA_ACTIVATE : MA_NOACTIVATE;
+        }
+
+        case WM_GETMINMAXINFO: {
+            PreviewScale scale;
+            reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {S(240),
+                                                                     S(260)};
+            return 0;
+        }
+
+        case WM_SIZE:
+        case WM_MOVE:
+            if (IsWindowVisible(hWnd)) {
+                if (UpdatePreviewFrost()) {
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
+                if (uMsg == WM_SIZE && card.pane) {
+                    LayoutPreviewContents(card.pane);
+                }
+                UpdateWindow(hWnd);
+            }
+            return 0;
+
+        case WM_EXITSIZEMOVE:
+            if (GetForegroundWindow() == hWnd) {
+                SetForegroundWindow(g.main);
+            }
+            return 0;
+
+        case WM_DPICHANGED: {
+            card.dpi = HIWORD(wParam);
+            auto* rc = reinterpret_cast<RECT*>(lParam);
+            SetWindowPos(hWnd, nullptr, rc->left, rc->top, rc->right - rc->left,
+                         rc->bottom - rc->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (card.pane) {
+                if (card.pane->previewText) {
+                    PreviewScale scale;
+                    SendMessageW(card.pane->previewText, WM_SETFONT,
+                                 reinterpret_cast<WPARAM>(g.monoFont), TRUE);
+                }
+                LayoutPreviewContents(card.pane);
+            }
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(hWnd, &ps);
+            PaintPreviewCard(ps.hdc);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE:
+        case WM_MOUSELEAVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED:
+            if (card.pane) {
+                OnPreviewMouse(card.pane, hWnd, uMsg, lParam);
+            }
+            return 0;
+
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, g.colors.text);
+            SetBkColor(dc, CardColor());
+            return reinterpret_cast<LRESULT>(CardBrush());
+        }
+
+        case WM_CLOSE:
+            ShowPreviewCard(false);
+            return 0;
+
+        case WM_DESTROY:
+            card.open = false;
+            card.window = nullptr;
+            card.pane = nullptr;
+            for (Pane* pane : g.panes) {
+                if (pane && g.previewFloats) {
+                    ClearPreview(pane);
+                    pane->previewHost = pane->previewText = nullptr;
+                }
+            }
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+void ShowPreviewCard(bool show) {
+    PreviewCard& card = g_previewCard;
+    if (!show) {
+        card.open = false;
+        if (card.window) {
+            bool active = GetForegroundWindow() == card.window;
+            GetWindowRect(card.window, &card.placed);
+            ShowWindow(card.window, SW_HIDE);
+            if (active) {
+                SetForegroundWindow(g.main);
+                FocusView(ActivePane());
+            }
+        }
+        if (card.pane) {
+            ClearPreview(card.pane);
+        }
+        card.pane = nullptr;
+        UpdatePreviewButtons();
+        return;
+    }
+    if (!card.window) {
+        static bool registered = [] {
+            WNDCLASSEXW wc = {sizeof(wc)};
+            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.lpfnWndProc = PreviewCardProc;
+            wc.hInstance = g.instance;
+            wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+            wc.lpszClassName = kPreviewCardClass;
+            return RegisterClassExW(&wc) != 0;
+        }();
+        RECT place = PreviewCardPlace();
+        if (!registered ||
+            !(card.window = CreateWindowExW(
+                  WS_EX_TOOLWINDOW, kPreviewCardClass, L"Preview",
+                  WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN, place.left, place.top,
+                  place.right - place.left, place.bottom - place.top, g.main,
+                  nullptr, g.instance, nullptr))) {
+            return;
+        }
+        card.dpi = GetDpiForWindow(card.window);
+        if (card.dpi != g.dpi) {
+            SetWindowPos(card.window, nullptr, 0, 0,
+                         MulDiv(place.right - place.left, card.dpi, g.dpi),
+                         MulDiv(place.bottom - place.top, card.dpi, g.dpi),
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        SetWindowPos(card.window, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                         SWP_FRAMECHANGED);
+    }
+    card.open = true;
+    StylePreviewCard();
+    UpdatePreviewCard();
+    if (card.pane) {
+        LayoutPreviewContents(card.pane);
+        UpdatePreview(card.pane);
+    }
+    UpdatePreviewButtons();
+}
+
+void SavePreviewCard() {
+    WriteIniInt(L"PreviewFloats", g.previewFloats ? 1 : 0);
+    WriteIniInt(L"PreviewOpen", g_previewCard.open ? 1 : 0);
+    if (g_previewCard.window) {
+        RECT rc;
+        GetWindowRect(g_previewCard.window, &rc);
+        int dpi = std::max<int>(1, g_previewCard.dpi);
+        WriteIniInt(L"PreviewCardLeft", rc.left);
+        WriteIniInt(L"PreviewCardTop", rc.top);
+        WriteIniInt(L"PreviewCardWidth", MulDiv(rc.right - rc.left, 96, dpi));
+        WriteIniInt(L"PreviewCardHeight", MulDiv(rc.bottom - rc.top, 96, dpi));
+    }
+}
+
+// A card that lies over the main window goes along with it. When that one's size
+// changes, it keeps its distance to the nearest corner.
+void MovePreviewCard() {
+    static RECT before = {};
+    RECT now;
+    if (IsIconic(g.main) || !GetWindowRect(g.main, &now)) {
+        return;
+    }
+    RECT last = before;
+    before = now;
+    PreviewCard& card = g_previewCard;
+    if (!card.window || EqualRect(&last, &now) || IsRectEmpty(&last)) {
+        return;
+    }
+    RECT rc;
+    GetWindowRect(card.window, &rc);
+    POINT middle = {(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+    if (!PtInRect(&last, middle)) {
+        return;
+    }
+    LONG width = rc.right - rc.left;
+    LONG height = rc.bottom - rc.top;
+    LONG x = rc.left + (middle.x * 2 > last.left + last.right
+                            ? now.right - last.right
+                            : now.left - last.left);
+    LONG y = rc.top + (middle.y * 2 > last.top + last.bottom
+                           ? now.bottom - last.bottom
+                           : now.top - last.top);
+    if (now.right - now.left != last.right - last.left ||
+        now.bottom - now.top != last.bottom - last.top) {
+        x = std::max(now.left, std::min(x, now.right - width));
+        y = std::max(now.top, std::min(y, now.bottom - height));
+    }
+    SetWindowPos(card.window, nullptr, x, y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Makes room for the music bar when it appears.
+void LiftPreviewCard(HWND bar) {
+    RECT rc;
+    RECT main;
+    RECT under;
+    if (!g_previewCard.window || !g_previewCard.open ||
+        !GetWindowRect(g_previewCard.window, &rc) || !GetWindowRect(bar, &under) ||
+        !GetWindowRect(g.main, &main) || rc.bottom <= under.top ||
+        rc.top >= under.top || rc.right <= under.left || rc.left >= under.right) {
+        return;
+    }
+    LONG y = std::max(main.top, under.top - S(6) - (rc.bottom - rc.top));
+    SetWindowPos(g_previewCard.window, nullptr, rc.left, y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Puts the preview into the pane, or lets it float again.
+void PinPreview(Pane* pane, bool pin) {
+    if (pin == !g.previewFloats) {
+        return;
+    }
+    if (pin) {
+        ShowPreviewCard(false);
+    }
+    for (Pane* each : g.panes) {
+        DropPreviewWindows(each);
+        each->showPreview = pin && each == pane;
+    }
+    g.previewFloats = !pin;
+    for (Pane* each : g.panes) {
+        LayoutPane(each);
+    }
+    if (pin) {
+        UpdatePreview(pane);
+    } else {
+        ShowPreviewCard(true);
+    }
+    UpdatePreviewButtons();
+    SaveSettings();
+}
+
+std::vector<int> PreviewActionsFor(const std::wstring& path, bool folder) {
+    if (folder || path.empty()) {
+        return {PV_OPEN};
+    }
+    if (IsArchiveFile(path)) {
+        return {PV_EXTRACT, PV_OPEN, PV_SHARE};
+    }
+    if (IsViewablePhoto(path)) {
+        return {PV_VIEW, PV_ROTATE, PV_SHARE};
+    }
+    switch (PlayableKind(path)) {
+        case ConvertKind::Sound: return {PV_PLAY, PV_QUEUE, PV_SHARE};
+        case ConvertKind::Video: return {PV_PLAY, PV_TRIM, PV_SHARE};
+        default: return {PV_OPEN, PV_SHARE};
+    }
+}
+
+// Runs one of Windows' commands for the selected file, as its right-click menu
+// does. False if there's no such command.
+bool RunShellVerb(Pane* pane, PCWSTR verb, PCWSTR text) {
+    ComPtr<IShellView> view;
+    ComPtr<IContextMenu> contextMenu;
+    HWND owner = nullptr;
+    if (FAILED(pane->browser->GetCurrentView(IID_PPV_ARGS(view.Put()))) ||
+        FAILED(view->GetItemObject(SVGIO_SELECTION,
+                                   IID_PPV_ARGS(contextMenu.Put()))) ||
+        !contextMenu) {
+        return false;
+    }
+    view->GetWindow(&owner);
+    HMENU menu = CreatePopupMenu();
+    UINT found = 0;
+    if (SUCCEEDED(contextMenu->QueryContextMenu(menu, 0, kClassicFirst,
+                                                kClassicLast, CMF_NORMAL))) {
+        for (const ClassicEntry& entry : ReadClassicMenu(contextMenu.Get(), menu)) {
+            if (!entry.separator && !entry.submenu && !entry.disabled &&
+                (entry.verb == verb || (!found && LowerText(entry.text) == text))) {
+                found = entry.id;
+                if (entry.verb == verb) {
+                    break;
+                }
+            }
+        }
+    }
+    if (found) {
+        POINT point;
+        GetCursorPos(&point);
+        InvokeClassicCommand(contextMenu.Get(), owner ? owner : g.main, found,
+                             point);
+    }
+    DestroyMenu(menu);
+    return found != 0;
+}
+
+void RotateFromPreview(Pane* pane, const std::wstring& path) {
+    WatchPreviewFile(pane, path);
+    std::thread([path, right = !IsKeyDown(VK_SHIFT), window = pane->hwnd,
+                 saving = std::make_shared<SavingWork>()] {
+        std::lock_guard lock(g_rotating);
+        HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (!RotatePhotoFile(path, right)) {
+            PostMessageW(window, kPreviewButton, PV_ROTATE_FAILED, 0);
+        }
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+    }).detach();
+}
+
+void ExtractFromPreview(Pane* pane, const std::wstring& path) {
+    RECT rc = {};
+    for (const PreviewButton& button : pane->previewButtons) {
+        if (button.id == PV_EXTRACT) {
+            rc = button.rect;
+        }
+    }
+    MapWindowPoints(PreviewWindow(pane), nullptr, reinterpret_cast<POINT*>(&rc), 2);
+    std::wstring folder = OtherPaneFolder(pane, false);
+    g_compact = CompactMenu();
+    HMENU menu = CreateCompactPopup();
+    if (!folder.empty()) {
+        std::wstring place = FileNameOf(folder);
+        AddCompactCommand(
+            menu, IDC_ARCHIVE_TO,
+            L"Extract to " + (place.empty() ? folder : ShortName(place, 24)),
+            kGlyphExtract);
+    }
+    AddCompactCommand(menu, IDC_ARCHIVE_HERE, L"Extract here", kGlyphFolder);
+    UINT command = TrackCompactMenu(menu, {rc.left, rc.bottom + S(4)});
+    if (command == IDC_ARCHIVE_TO) {
+        ExtractArchives({path}, folder);
+    } else if (command == IDC_ARCHIVE_HERE) {
+        ExtractArchives({path}, ParentPath(path));
+    }
+}
+
+void RunPreviewButton(Pane* pane, int id) {
+    if (id == PV_CLOSE) {
+        if (PreviewOn(pane)) {
+            TogglePreview(pane);
+        }
+        return;
+    }
+    if (id == PV_PIN) {
+        PinPreview(pane, g.previewFloats);
+        return;
+    }
+    if (id == PV_ROTATE_FAILED) {
+        pane->previewWatch.clear();
+        ShowMessage(L"This photo couldn't be rotated",
+                    L"It may be read-only, in use, or of a kind that Windows "
+                    L"can't change.",
+                    {{kGlyphClose, L"Close"}});
+        return;
+    }
+    if (!IsWindowEnabled(g.main) || pane->archive || !pane->previewItem ||
+        std::find(pane->previewActions.begin(), pane->previewActions.end(), id) ==
+            pane->previewActions.end()) {
+        return;
+    }
+    std::wstring path = pane->previewPath;
+    SetForegroundWindow(g.main);
+    SetActivePane(pane->index);
+    FocusView(pane);
+    switch (id) {
+        case PV_VIEW:
+            ShowViewer(pane);
+            break;
+        case PV_PLAY:
+            PlaySelection(pane, false);
+            break;
+        case PV_QUEUE:
+            if (QueueSong(pane, path)) {
+                pane->previewDone = PV_QUEUE;
+                pane->previewDoneUntil = GetTickCount64() + 1500;
+                LayoutPreviewContents(pane);
+            }
+            break;
+        case PV_EXTRACT:
+            ExtractFromPreview(pane, path);
+            break;
+        case PV_TRIM:
+            TrimOneVideo(pane, path);
+            break;
+        case PV_ROTATE:
+            RotateFromPreview(pane, path);
+            break;
+        case PV_SHARE:
+            if (!RunShellVerb(pane, L"modernshare", L"share")) {
+                ShowMessage(L"This can't be shared from here",
+                            L"Windows has no Share command for this file.",
+                            {{kGlyphClose, L"Close"}});
+            }
+            break;
+        case PV_OPEN:
+            if (IsArchiveFile(path)) {
+                OpenArchiveLater(pane, path, L"", true);
+            } else {
+                Pidl item = ClonePidl(pane->previewItem.Get());
+                SFGAOF attributes = SFGAO_FOLDER | SFGAO_STREAM;
+                ComPtr<IShellItem> shell;
+                if (SUCCEEDED(SHCreateItemFromIDList(item.Get(),
+                                                     IID_PPV_ARGS(shell.Put())))) {
+                    SFGAOF found = 0;
+                    shell->GetAttributes(attributes, &found);
+                    if ((found & SFGAO_FOLDER) && !(found & SFGAO_STREAM)) {
+                        Navigate(pane, item.Get());
+                        break;
+                    }
+                }
+                SHELLEXECUTEINFOW run = {sizeof(run)};
+                run.fMask = SEE_MASK_INVOKEIDLIST;
+                run.hwnd = g.main;
+                run.lpIDList = const_cast<ITEMIDLIST_ABSOLUTE*>(item.Get());
+                run.nShow = SW_SHOWNORMAL;
+                std::wstring folder = ParentPath(path);
+                run.lpDirectory = folder.empty() ? nullptr : folder.c_str();
+                ShellExecuteExW(&run);
+            }
+            break;
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -41306,6 +42762,7 @@ struct MediaPlayer {
     bool chosen = false;  // Several were selected, so they play in a row
     int current = 0;
     std::vector<int> order;
+    std::vector<int> queued;  // Of the paths: they come next, whatever the order
 
     player::Player player;
     player::Screen screen;
@@ -41853,6 +43310,12 @@ void OrderPlayer(MediaPlayer& m) {
             std::swap(m.order[i - 1], m.order[1 + random % (i - 1)]);
         }
     }
+    for (int song : m.queued) {
+        std::erase(m.order, song);
+    }
+    auto now = std::find(m.order.begin(), m.order.end(), m.current);
+    m.order.insert(now == m.order.end() ? now : now + 1, m.queued.begin(),
+                   m.queued.end());
 }
 
 // Lets go of the file.
@@ -41922,6 +43385,7 @@ void PlayerStart(MediaPlayer& m, const std::wstring& source) {
 
 void PlayerOpen(MediaPlayer& m, bool play) {
     PlayerLetGo(m);
+    std::erase(m.queued, m.current);
     m.screen.ForgetFrame();
     m.encoded = false;
     m.retries = 0;
@@ -43628,6 +45092,7 @@ bool PlayPaths(Pane* pane, std::vector<std::wstring> paths, int current,
     MediaPlayer& m = *slot;
     m.pane = pane;
     m.paths = std::move(paths);
+    m.queued.clear();
     m.current = current;
     m.chosen = chosen;
     if (film && !chosen && m.repeat == 1) {
@@ -43669,6 +45134,7 @@ bool PlayPaths(Pane* pane, std::vector<std::wstring> paths, int current,
             PlayerOpen(m, true);
             LayoutMain();
             ShowWindow(m.window, SW_SHOWNA);
+            LiftPreviewCard(m.window);
             PlaceConvertPanel();
             PlaceSortNote();
         }
@@ -43734,6 +45200,31 @@ bool PlaySelection(Pane* pane, bool toggles) {
         paths.push_back(std::move(path));
     }
     return first >= 0 && PlayPaths(pane, std::move(paths), first, film, several);
+}
+
+// Plays a song after the one that's playing now, and after others that were put
+// there before. If none is, right away.
+bool QueueSong(Pane* pane, const std::wstring& path) {
+    if (!g_song) {
+        return PlayPaths(pane, {path}, 0, false, true);
+    }
+    MediaPlayer& m = *g_song;
+    int song = static_cast<int>(m.paths.size());
+    m.paths.push_back(path);
+    if (m.ended) {
+        m.current = song;
+        OrderPlayer(m);
+        PlayerOpen(m, true);
+        return true;
+    }
+    m.queued.push_back(song);
+    auto after = std::find(m.order.begin(), m.order.end(),
+                           m.queued.size() > 1 ? m.queued[m.queued.size() - 2]
+                                               : m.current);
+    m.order.insert(after == m.order.end() ? after : after + 1, song);
+    UpdatePlayerSystem();
+    RedrawPlayer(m);
+    return true;
 }
 
 // For double-clicking and Enter
@@ -44069,6 +45560,12 @@ bool HandleAppKeys(const MSG& msg) {
     }
     if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN) {
         return false;
+    }
+    if (msg.wParam == VK_ESCAPE && g_previewCard.window &&
+        IsChild(g_previewCard.window, msg.hwnd)) {
+        SetForegroundWindow(g.main);  // Back from reading a text to the files
+        FocusView(ActivePane());
+        return true;
     }
 
     bool ctrl = IsKeyDown(VK_CONTROL);
@@ -44603,6 +46100,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     }
     LoadInboxSort();
     g.previewRatio = std::clamp(ReadIniInt(L"PreviewPercent", 36), 15, 75) / 100.0;
+    g.previewFloats = ReadIniInt(L"PreviewFloats", 1) != 0;
 
     g.dpi = GetDpiForSystem();
     UpdateColors();
@@ -44745,6 +46243,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
 
     LayoutMain();
     UpdateTitle();
+    MovePreviewCard();  // Remembers where the window is
+    // Up to 3.41, the preview was always inside the pane.
+    if (g.previewFloats &&
+        ReadIniInt(L"PreviewOpen", ReadIniInt(L"ShowPreviewLeft", 0) ||
+                                       ReadIniInt(L"ShowPreviewRight", 0))) {
+        ShowPreviewCard(true);
+    }
+    UpdatePreviewButtons();
     FocusView(ActivePane());
     SetTimer(g.main, kStatusTimer, 200, nullptr);
     WatchRenames();

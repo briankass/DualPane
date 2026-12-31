@@ -75,9 +75,25 @@ the navigation pane stay solid. It's off while Windows uses a contrast theme.
 
 ### Preview
 
-Click the **Preview** icon in a pane (or press Alt+P for the active pane) to
-add a preview column to it. Each pane has its own, so it can be on in one and
-off in the other. Select a file to see:
+Click **Preview** in a pane, right of **View** (or press Alt+P), to open a small
+card that floats over DualPane, so your columns stay visible. It's one card for
+both panes: it follows the file you select in either. Drag it by its top bar,
+also to another screen, and make it larger or smaller at its edges or lower
+right corner. DualPane remembers where it was and how large.
+
+The **pin** puts the preview inside the pane, as a column. Then each pane has
+its own, and you drag the line on its left to make it wider or narrower. Click
+the pin there to let it float again.
+
+Below the details are buttons that fit the file:
+
+* **Photos:** View, Rotate (hold Shift to turn it left) and Share.
+* **Videos:** Play, Trim and Share. **Music:** Play, Queue (plays it after the
+  current song) and Share.
+* **ZIP and other archives:** Extract, Open and Share.
+* **Other files:** Open and Share. **Folders:** Open.
+
+Select a file to see:
 
 * **Pictures:** a large preview.
 * **PDFs, Word, Excel, PowerPoint and other files:** Windows' own preview, the
@@ -85,12 +101,12 @@ off in the other. Select a file to see:
   one.
 * **Text and code files:** the text, in a scrollable box (the first 256 KB of
   large files).
-* **Videos:** a still frame. Double-click the video to play it.
+* **Videos and music:** a still frame, or the album's picture.
+* **Archives:** the first files and folders in it, and how much it holds.
 * **Details:** type, size and dates, plus dimensions, date taken, camera,
   length, artist, album or page count when the file has them.
 
-With several items selected, it shows how many and their total size. Drag the
-line on the left of the preview to make it wider or narrower.
+With several items selected, it shows how many and their total size.
 
 ### Sync
 
