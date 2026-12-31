@@ -813,13 +813,17 @@ keep; the blue button moves the rest to the Recycle Bin.
   Programs that run as they are, such as DualPane, aren't listed.
 * **Empty folders and unfinished downloads**: folders without a single file, and
   downloads that stopped over a week ago.
+* **Old screenshots**, with a small picture of each: pictures whose name starts
+  with "Screenshot". Click **Older than 7 days** to choose 1, 30 or 90 days, or
+  all of them (just for that time).
 * **Large and old**: over 100 MB and there for over 6 months. These are never
   ticked for you.
 
 **2. Sort the rest** moves pictures, videos, music and documents to your own
 folders for those, and archives to a folder "Archives" if you tick that. Click
 where files go to choose another folder, or to leave them where they are. Files
-from the last 7 days stay; you can change that too.
+from the last 7 days stay; you can change that too. In a folder inside Pictures,
+such as Screenshots, pictures stay where they are unless you choose a folder.
 
 * Nothing changes until you click a blue button, and [History](#history) can undo
   both steps.

@@ -26654,8 +26654,9 @@ constexpr WCHAR kGlyphDrive = 0xEDA2;
 constexpr WCHAR kGlyphUnknown = 0xE9CE;
 constexpr WCHAR kGlyphEmptyFolder = 0xE8B7;
 constexpr UINT kCleanupThis = 0x7780;
+constexpr UINT kCleanPicture = WM_APP + 85;
 
-enum class Junk { Unpacked, Same, Installers, Leftovers, Old, Count };
+enum class Junk { Unpacked, Same, Installers, Leftovers, Shots, Old, Count };
 constexpr int kJunkCount = static_cast<int>(Junk::Count);
 
 struct JunkInfo {
@@ -26675,6 +26676,7 @@ const JunkInfo kJunk[kJunkCount] = {
      kGlyphDownload},
     {L"Empty folders and unfinished downloads",
      L"Nothing in them, or stopped halfway over a week ago", kGlyphEmptyFolder},
+    {L"Old screenshots", L"", kGlyphPicture},
     {L"Large and old",
      L"Over 100 MB and here for over 6 months. Never ticked for you",
      kGlyphDrive},
@@ -26718,8 +26720,15 @@ struct CleanItem {
     std::vector<duplicates::Item> unpacked;
 };
 
+struct CleanShot {
+    duplicates::Item file;
+    std::wstring name;
+    ULONGLONG arrived = 0;
+};
+
 struct CleanScan {
     std::wstring folder;
+    std::vector<CleanShot> shots;  // All screenshots, also the new ones
     std::vector<std::wstring> avoid;  // Folders that can stay empty
     bool emptyFolders = true;
     bool program = false;  // Looks like the folder of a program or project
@@ -27027,6 +27036,11 @@ void ScanForCleanup(CleanScan& scan, FileTask& task) {
                                       ? AboutProgram(file.path)
                                       : L"")) {
             add(Junk::Installers, file, false, L"");
+        } else if (cleanup::IsScreenshot(file.name)) {
+            scan.shots.push_back(
+                {{file.path, file.size, file.modified, file.attributes},
+                 file.name,
+                 std::max(file.created, file.modified)});
         } else if (file.size >= cleanup::kLargeFile &&
                    age(file) >= cleanup::kOldFile) {
             add(Junk::Old, file, false, L"");
@@ -27063,6 +27077,7 @@ enum CleanPartId {
     CLEAN_ITEM,
     CLEAN_PLACE,   // Its tick
     CLEAN_FOLDER,  // Where it goes
+    CLEAN_AGE,   // Of the screenshots
     CLEAN_DAYS,
     CLEAN_SKIP,
     CLEAN_GO,
@@ -27091,6 +27106,11 @@ struct CleanupWindow {
     bool goes[kPlaceCount] = {};
     std::wstring folders[kPlaceCount];  // As in InboxSortSettings
     int days = 7;
+    int shotDays = 7;  // Older screenshots are listed
+    // Small pictures of the screenshots; null if there's none
+    std::map<std::wstring, HBITMAP> pictures;
+    std::vector<RECT> solid;   // Where they are
+    std::wstring nextPicture;  // To get
     std::wstring said;  // What was done, for the line under the name
 
     std::vector<CleanPart> parts;  // In the order of the Tab key
@@ -27119,10 +27139,19 @@ std::wstring UsualPlace(const std::wstring& from, Place place) {
     }
 }
 
+// Files in "Pictures\Screenshots" are in Pictures already.
+bool IsThereAlready(const std::wstring& from, Place place) {
+    std::wstring usual = UsualPlace(from, place);
+    return !usual.empty() && duplicates::IsWithin(from, usual);
+}
+
 // Empty if they stay.
 std::wstring CleanTarget(const CleanupWindow& view, int place) {
     const std::wstring& chosen = view.folders[place];
     const std::wstring& from = view.scan->folder;
+    if (chosen.empty() && IsThereAlready(from, static_cast<Place>(place))) {
+        return L"";
+    }
     std::wstring folder =
         chosen == kLeaveFiles ? L""
         : chosen.empty()      ? UsualPlace(from, static_cast<Place>(place))
@@ -27175,6 +27204,64 @@ void ListCleanRest(CleanupWindow& view) {
               });
 }
 
+// Lists the screenshots that are old enough, just before the large files.
+void ListOldShots(CleanupWindow& view) {
+    CleanScan& scan = *view.scan;
+    std::erase_if(scan.items, [](const CleanItem& item) {
+        return item.kind == Junk::Shots;
+    });
+    std::vector<CleanItem> old;
+    ULONGLONG now = NowFileTime();
+    for (const CleanShot& shot : scan.shots) {
+        if (cleanup::AgeOf(shot.arrived, 0, now) >= view.shotDays * cleanup::kDay) {
+            CleanItem item;
+            item.kind = Junk::Shots;
+            item.file = shot.file;
+            item.name = shot.name;
+            item.ticked = !scan.program && scan.recycleBin;
+            old.push_back(std::move(item));
+        }
+    }
+    std::sort(old.begin(), old.end(), [](const CleanItem& a, const CleanItem& b) {
+        return a.file.modified < b.file.modified;
+    });
+    auto at = std::find_if(
+        scan.items.begin(), scan.items.end(),
+        [](const CleanItem& item) { return item.kind == Junk::Old; });
+    scan.items.insert(at, std::make_move_iterator(old.begin()),
+                      std::make_move_iterator(old.end()));
+}
+
+std::wstring DaysText(int days) {
+    return days == 1 ? L"1 day" : std::to_wstring(days) + L" days";
+}
+
+// Gets one of the small pictures. The window asks for the next one once it has
+// drawn this one.
+void GetCleanPicture() {
+    CleanupWindow& view = *g_cleanup;
+    std::wstring path = std::move(view.nextPicture);
+    view.nextPicture.clear();
+    if (path.empty() || view.pictures.count(path)) {
+        return;
+    }
+    HBITMAP bitmap = nullptr;
+    ComPtr<IShellItemImageFactory> factory;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+                                           IID_PPV_ARGS(factory.Put()))) ||
+        FAILED(factory->GetImage(
+            {S(72), S(44)},
+            static_cast<SIIGBF>(SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY),
+            &bitmap))) {
+        bitmap = ReadPhotoBitmap(path, S(72));
+    }
+    if (bitmap) {
+        FixBitmapAlpha(bitmap);
+    }
+    view.pictures[path] = bitmap;
+    InvalidateRect(view.window, nullptr, FALSE);
+}
+
 void CountTicked(const CleanupWindow& view, size_t& count, ULONGLONG& size) {
     count = 0;
     size = 0;
@@ -27210,7 +27297,10 @@ std::wstring CleanupSubtitle(const CleanupWindow& view) {
         return L"Files can go to where they belong. Click a folder to change it.";
     }
     if (scan.items.empty()) {
-        return L"There's nothing here that looks like it can go.";
+        return scan.shots.empty()
+                   ? L"There's nothing here that looks like it can go."
+                   : L"Your screenshots are too new to list. Click the age to "
+                     L"change that.";
     }
     std::wstring found =
         L"Found " + CountLarge(scan.items.size(), L"thing", L"things") +
@@ -27227,6 +27317,8 @@ void DrawCleanup(HDC dc, const RECT& rc) {
     CleanupWindow& view = *g_cleanup;
     const CleanScan& scan = *view.scan;
     view.parts.clear();
+    view.solid.clear();
+    view.nextPicture.clear();
     SetBkMode(dc, TRANSPARENT);
     const UINT line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     const COLORREF subtle = MenuSubtle();
@@ -27424,13 +27516,15 @@ void DrawCleanup(HDC dc, const RECT& rc) {
                     sum += item.file.size;
                 }
             }
-            if (!items) {
+            bool shots = kind == static_cast<int>(Junk::Shots);
+            if (!items && !(shots && !scan.shots.empty())) {
                 continue;
             }
             const int head = S(56);
-            const int rowHeight = S(30);
+            const int rowHeight = S(shots ? 54 : 30);
             RECT card = {margin, y, right,
-                         y + head + (view.open[kind] ? static_cast<int>(items) *
+                         y + head + (items && view.open[kind]
+                                                     ? static_cast<int>(items) *
                                                            rowHeight + S(4)
                                                      : 0)};
             // Only the part that shows: it can be very long.
@@ -27444,6 +27538,18 @@ void DrawCleanup(HDC dc, const RECT& rc) {
             bool hotBox = part(box, CLEAN_TICKS, kind, true);
             RECT fold = {box.right, top.top, top.right, top.bottom};
             bool hotFold = part(fold, CLEAN_FOLD, kind, true);
+            RECT age = {};
+            bool hotAge = false;
+            std::wstring ageText =
+                view.shotDays ? L"Older than " + DaysText(view.shotDays) : L"All";
+            if (shots) {
+                int from = card.left + S(82) + widthOf(kJunk[kind].name, view.bold) +
+                           S(14);
+                age = {from, middle - S(14),
+                       from + widthOf(ageText, g.textFont) + S(38),
+                       middle + S(14)};
+                hotAge = part(age, CLEAN_AGE, 0, true);
+            }
             if (visible(top)) {
                 if (hotFold) {
                     ShadeRound(dc, top, 0.05, S(8));
@@ -27473,7 +27579,21 @@ void DrawCleanup(HDC dc, const RECT& rc) {
                       card.right - S(46), top.bottom},
                      g.textFont, g.colors.text, DT_RIGHT);
                 int until = card.right - S(60) - its;
-                text(kJunk[kind].name,
+                if (shots) {
+                    text(kJunk[kind].name,
+                         {card.left + S(82), top.top, until, top.bottom},
+                         view.bold, g.colors.text);
+                    ShadeRound(dc, age, hotAge ? 0.16 : 0.09, S(4));
+                    text(ageText,
+                         {age.left + S(10), age.top, age.right - S(24), age.bottom},
+                         g.textFont, g.colors.text);
+                    DrawGlyph(dc, kGlyphChevronDown, g.smallIconFont,
+                              {age.right - S(24), age.top, age.right - S(6),
+                               age.bottom},
+                              subtle);
+                    outline(age, CLEAN_AGE, 0, S(4));
+                }
+                text(shots ? L"" : kJunk[kind].name,
                      {card.left + S(82), middle - S(21), until, middle + S(1)},
                      view.bold, g.colors.text);
                 text(kJunk[kind].why,
@@ -27500,20 +27620,56 @@ void DrawCleanup(HDC dc, const RECT& rc) {
                     kPlaces[static_cast<int>(cleanup::PlaceOf(item.name))];
                 bool program = item.kind == Junk::Installers;
                 bool download = program || item.kind == Junk::Leftovers;
+                int wide = 0;  // More than an icon
+                if (shots) {
+                    wide = S(56);
+                    auto found = view.pictures.find(item.file.path);
+                    if (found == view.pictures.end()) {
+                        if (view.nextPicture.empty()) {
+                            view.nextPicture = item.file.path;
+                        }
+                    } else if (BITMAP about = {};
+                               found->second &&
+                               GetObjectW(found->second, sizeof(about), &about) &&
+                               about.bmWidth > 0 && about.bmHeight > 0) {
+                        double scale =
+                            std::min({1.0, S(72) / double(about.bmWidth),
+                                      S(44) / double(about.bmHeight)});
+                        int width = std::max(1, int(about.bmWidth * scale));
+                        int height = std::max(1, int(about.bmHeight * scale));
+                        int x = at + S(30) + (S(72) - width) / 2;
+                        int top = (row.top + row.bottom - height) / 2;
+                        HDC memory = CreateCompatibleDC(dc);
+                        HGDIOBJ old = SelectObject(memory, found->second);
+                        SetStretchBltMode(dc, HALFTONE);
+                        StretchBlt(dc, x, top, width, height, memory, 0, 0,
+                                   about.bmWidth, about.bmHeight, SRCCOPY);
+                        SelectObject(memory, old);
+                        DeleteDC(memory);
+                        RECT where = {x, top, x + width, top + height};
+                        if (IntersectRect(&where, &where, &view.body)) {
+                            view.solid.push_back(where);
+                        }
+                    }
+                }
+                bool drawn = shots && view.pictures.count(item.file.path) &&
+                             view.pictures[item.file.path];
                 DrawGlyph(dc,
-                          item.folder ? kGlyphFolder
+                          drawn         ? L' '
+                          : item.folder ? kGlyphFolder
                           : download  ? kGlyphDownload
                                       : looks.glyph,
-                          g.iconFont, {at + S(28), row.top, at + S(48), row.bottom},
+                          g.iconFont,
+                          {at + S(28), row.top, at + S(48) + wide, row.bottom},
                           item.folder || download
                               ? subtle
                               : (g.dark ? looks.dark : looks.light));
-                int from = at + S(58);
+                int from = at + S(58) + wide;
                 int to = row.right - S(100);
                 text(item.folder ? L"" : FormatBytes(item.file.size),
                      {to, row.top, row.right - S(10), row.bottom}, g.textFont,
                      g.colors.text, DT_RIGHT);
-                if (item.kind == Junk::Old || program) {
+                if (item.kind == Junk::Old || program || shots) {
                     std::wstring when = HistoryDay(item.file.modified, false);
                     FILETIME time = {static_cast<DWORD>(item.file.modified),
                                      static_cast<DWORD>(item.file.modified >> 32)};
@@ -27541,7 +27697,7 @@ void DrawCleanup(HDC dc, const RECT& rc) {
             }
             y = card.bottom + S(10);
         }
-        if (scan.items.empty()) {
+        if (scan.items.empty() && scan.shots.empty()) {
             RECT middle = {margin, view.body.top + S(60), right,
                            view.body.top + S(100)};
             DrawGlyph(dc, kGlyphCheck, g.iconFont, middle, blue);
@@ -27695,7 +27851,19 @@ void PaintCleanup(HWND window) {
         if (view.clear) {
             GdiFlush();
             // There's a lot of small text on it, so it gets a good shade.
-            MakeClear(pixels, count, GlassBase(), nullptr, g.dark ? 120 : 150);
+            std::vector<BYTE> keep(view.solid.empty() ? 0 : count);
+            for (const RECT& picture : view.solid) {
+                for (int y = std::max(0L, picture.top);
+                     y < std::min(rc.bottom, picture.bottom); y++) {
+                    std::fill(&keep[static_cast<size_t>(y) * rc.right + picture.left],
+                              &keep[static_cast<size_t>(y) * rc.right +
+                                    std::min(rc.right, picture.right) - 1] +
+                                  1,
+                              BYTE{1});
+                }
+            }
+            MakeClear(pixels, count, GlassBase(),
+                      keep.empty() ? nullptr : keep.data(), g.dark ? 120 : 150);
         }
         BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, oldFont);
@@ -27704,6 +27872,9 @@ void PaintCleanup(HWND window) {
     }
     DeleteDC(dc);
     EndPaint(window, &ps);
+    if (!view.nextPicture.empty()) {
+        PostMessageW(window, kCleanPicture, 0, 0);
+    }
 }
 
 void ScrollCleanup(int position) {
@@ -27734,13 +27905,18 @@ void SaveCleanupSettings(const CleanupWindow& view) {
         }
     }
     WriteIniInt(L"CleanLeaveDays", view.days);
+    if (view.shotDays) {  // "All" is just for this time
+        WriteIniInt(L"CleanScreenshotDays", view.shotDays);
+    }
 }
 
 void ChooseCleanPlace(int index, RECT anchor) {
     CleanupWindow& view = *g_cleanup;
     std::wstring usual = UsualPlace(view.scan->folder, static_cast<Place>(index));
     std::wstring now = CleanTarget(view, index);
-    bool canBeUsual = !usual.empty() && !SamePath(usual, view.scan->folder);
+    bool canBeUsual =
+        !usual.empty() &&
+        !IsThereAlready(view.scan->folder, static_cast<Place>(index));
     MapWindowPoints(view.window, nullptr, reinterpret_cast<POINT*>(&anchor), 2);
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"Choose a folder...");
@@ -27762,7 +27938,8 @@ void ChooseCleanPlace(int index, RECT anchor) {
         if (folder.empty()) {
             return;
         }
-        view.folders[index] = SamePath(folder, usual) ? L"" : folder;
+        view.folders[index] =
+            canBeUsual && SamePath(folder, usual) ? L"" : folder;
         view.goes[index] = !CleanTarget(view, index).empty();
     } else if (command == 2) {
         view.folders[index].clear();
@@ -27794,6 +27971,28 @@ void ChooseCleanDays(RECT anchor) {
         view.days = command - 1;
         SaveCleanupSettings(view);
         InvalidateRect(view.window, nullptr, FALSE);
+    }
+}
+
+void ChooseShotAge(RECT anchor) {
+    CleanupWindow& view = *g_cleanup;
+    MapWindowPoints(view.window, nullptr, reinterpret_cast<POINT*>(&anchor), 2);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuItem(menu, 1, L"All screenshots", view.shotDays == 0, true);
+    for (int days : {1, 7, 30, 90}) {
+        AppendMenuItem(menu, days + 1, (L"Older than " + DaysText(days)).c_str(),
+                       view.shotDays == days, true);
+    }
+    TPMPARAMS params = {sizeof(params), anchor};
+    int command = TrackMenu(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        anchor.left, anchor.bottom, view.window, &params);
+    DestroyMenu(menu);
+    if (command) {
+        view.shotDays = command - 1;
+        view.open[static_cast<int>(Junk::Shots)] = true;
+        ListOldShots(view);
+        SaveCleanupSettings(view);
     }
 }
 
@@ -27836,6 +28035,9 @@ void PressCleanPart(CleanPart part) {
             break;
         case CLEAN_FOLDER:
             ChooseCleanPlace(part.index, part.rect);
+            break;
+        case CLEAN_AGE:
+            ChooseShotAge(part.rect);
             break;
         case CLEAN_DAYS:
             ChooseCleanDays(part.rect);
@@ -27919,6 +28121,9 @@ LRESULT CALLBACK CleanupProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
             return 1;
         case WM_PAINT:
             PaintCleanup(hWnd);
+            return 0;
+        case kCleanPicture:
+            GetCleanPicture();
             return 0;
         case WM_GETDLGCODE:
             return DLGC_WANTALLKEYS;
@@ -28042,6 +28247,24 @@ bool RunCleanupWindow(CleanupWindow& view) {
     return ok;
 }
 
+void ForgetSingles(CleanScan& scan) {
+    // One whose other copies are gone isn't there twice anymore.
+    for (duplicates::Group& group : scan.same) {
+        std::erase_if(group.files, [](const duplicates::Item& file) {
+            return duplicates::IsGone(file.path);
+        });
+        if (group.files.size() == 1) {
+            std::erase_if(scan.items, [&](const CleanItem& item) {
+                return item.kind == Junk::Same &&
+                       item.file.path == group.files[0].path;
+            });
+        }
+    }
+    std::erase_if(scan.same, [](const duplicates::Group& group) {
+        return group.files.size() < 2;
+    });
+}
+
 // Moves what's ticked to the Recycle Bin. Looks at everything once more first:
 // the window may have been open for a while.
 void ThrowAway(CleanupWindow& view) {
@@ -28133,21 +28356,10 @@ void ThrowAway(CleanupWindow& view) {
         }
         return true;
     });
-    // One whose other copies are gone isn't there twice anymore.
-    for (duplicates::Group& group : scan.same) {
-        std::erase_if(group.files, [](const duplicates::Item& file) {
-            return duplicates::IsGone(file.path);
-        });
-        if (group.files.size() == 1) {
-            std::erase_if(scan.items, [&](const CleanItem& item) {
-                return item.kind == Junk::Same &&
-                       item.file.path == group.files[0].path;
-            });
-        }
-    }
-    std::erase_if(scan.same, [](const duplicates::Group& group) {
-        return group.files.size() < 2;
+    std::erase_if(scan.shots, [](const CleanShot& shot) {
+        return duplicates::IsGone(shot.file.path);
     });
+    ForgetSingles(scan);
     OfferWhatsUsing(tried, nullptr);  // Of those that are still there
     std::wstring left =
         stayed ? L" " + CountLarge(stayed, L"item is", L"items are") +
@@ -28178,6 +28390,12 @@ void SortTheRest(CleanupWindow& view) {
     size_t wanted = moves.size();
     MoveFilesIntoFolders(moves, false, history::Kind::SortedFolder);
     size_t left = wanted - std::min(wanted, moves.size());
+    auto moved = [](const std::wstring& path) { return duplicates::IsGone(path); };
+    std::erase_if(view.scan->shots,
+                  [&](const CleanShot& shot) { return moved(shot.file.path); });
+    std::erase_if(view.scan->items,
+                  [&](const CleanItem& item) { return moved(item.file.path); });
+    ForgetSingles(*view.scan);
     view.said = moves.empty()
                     ? L"Nothing was moved."
                     : CountLarge(moves.size(), L"file", L"files") + L" moved.";
@@ -28225,6 +28443,7 @@ void ShowCleanup(const std::wstring& folder) {
         }
     }
     view.days = std::clamp(ReadIniInt(L"CleanLeaveDays", 7), 0, 365);
+    view.shotDays = std::clamp(ReadIniInt(L"CleanScreenshotDays", 7), 0, 365);
     bool finished = RunFileTask(
         L"Looking through " + ShortName(FolderTitle(folder), 40), 0,
         [scan = view.scan](FileTask& task) { ScanForCleanup(*scan, task); },
@@ -28243,8 +28462,10 @@ void ShowCleanup(const std::wstring& folder) {
     if (view.scan->program) {
         std::fill(std::begin(view.goes), std::end(view.goes), false);
     }
+    ListOldShots(view);
     for (int kind = 0; kind < kJunkCount; kind++) {
         view.open[kind] =
+            kind == static_cast<int>(Junk::Shots) ||
             std::count_if(view.scan->items.begin(), view.scan->items.end(),
                           [&](const CleanItem& item) {
                               return static_cast<int>(item.kind) == kind;
@@ -28280,6 +28501,11 @@ void ShowCleanup(const std::wstring& folder) {
     g_inboxSort.busy = false;
     for (HFONT made : {view.note, view.bold, view.heading}) {
         DeleteObject(made);
+    }
+    for (const auto& [path, picture] : view.pictures) {
+        if (picture) {
+            DeleteObject(picture);
+        }
     }
     CheckInbox(true);
     FocusView(ActivePane());

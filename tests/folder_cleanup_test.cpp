@@ -38,6 +38,15 @@ int main() {
     Check(!IsUnfinishedDownload(L"part"), "only the name");
     Check(!IsUnfinishedDownload(L"part.txt"), "a text");
 
+    Check(IsScreenshot(L"Screenshot 2026-12-31 093752.png"), "Windows'");
+    Check(IsScreenshot(L"screenshot (3).PNG"), "numbered");
+    Check(IsScreenshot(L"Screenshot_20261231-093752_Maps.jpg"), "a phone's");
+    Check(IsScreenshot(L"Screen Shot 2026-12-31.png"), "a Mac's");
+    Check(!IsScreenshot(L"wallpaper_1.jpg"), "another picture");
+    Check(!IsScreenshot(L"screenshots.zip"), "not a picture");
+    Check(!IsScreenshot(L"my screenshot.png"), "a name someone gave it");
+    Check(!IsScreenshot(L""), "no name");
+
     Check(IsInstaller(L"node.msi", L""), "msi");
     Check(IsInstaller(L"ChromeSetup.exe", L""), "setup in the name");
     Check(IsInstaller(L"install_tool.EXE", L""), "install in the name");

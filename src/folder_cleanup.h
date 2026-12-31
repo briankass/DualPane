@@ -37,6 +37,25 @@ inline uint64_t AgeOf(uint64_t created, uint64_t modified, uint64_t now) {
     return arrived < now ? now - arrived : 0;
 }
 
+// Whether it's a picture of the screen, by the name Windows and phones give
+// them: "Screenshot 2026-12-31 093752.png", "Screenshot (12).png",
+// "Screenshot_20261231-093752_Maps.jpg".
+inline bool IsScreenshot(const std::wstring& name) {
+    std::wstring lower = archive::Lower(name);
+    if (lower.compare(0, 10, L"screenshot") != 0 &&
+        lower.compare(0, 11, L"screen shot") != 0) {
+        return false;
+    }
+    std::wstring extension = ExtensionOf(name);
+    for (const wchar_t* one :
+         {L".png", L".jpg", L".jpeg", L".webp", L".heic", L".bmp", L".jxr"}) {
+        if (extension == one) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // What browsers call a file they haven't finished.
 inline bool IsUnfinishedDownload(const std::wstring& name) {
     std::wstring extension = ExtensionOf(name);
