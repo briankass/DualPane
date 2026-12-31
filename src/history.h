@@ -22,6 +22,7 @@ enum class Kind {
     SortedInbox,
     Extracted,
     Compressed,
+    SortedFolder,
     Count
 };
 

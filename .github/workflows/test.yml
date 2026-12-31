@@ -15,6 +15,7 @@ on:
       - "src/duplicates.h"
       - "src/file_check.h"
       - "src/file_locks.h"
+      - "src/folder_cleanup.h"
       - "src/folder_sizes.h"
       - "src/history.h"
       - "src/inbox_sort.h"
@@ -49,7 +50,7 @@ jobs:
       - name: Build the photo and video tests
         shell: bash
         run: |
-          for name in photo_dates similar_photos video_trim video_join text_fixes inbox_sort history update_check archive_paths subtitles; do
+          for name in photo_dates similar_photos video_trim video_join text_fixes inbox_sort folder_cleanup history update_check archive_paths subtitles; do
             g++ -std=c++20 -O1 -Wall tests/${name}_test.cpp -o ${name}_test.exe -static
           done
       - name: Dates of photos
@@ -60,6 +61,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: ./inbox_sort_test.exe
+      - name: Cleaning up a folder
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ./folder_cleanup_test.exe
       - name: Names of files in archives
         if: ${{ !cancelled() }}
         shell: bash

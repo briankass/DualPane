@@ -45,6 +45,7 @@
 #include "duplicates.h"
 #include "file_check.h"
 #include "file_locks.h"
+#include "folder_cleanup.h"
 #include "folder_sizes.h"
 #include "archive_engine.h"
 #include "history.h"
@@ -156,6 +157,7 @@ enum : UINT {
     IDM_RECENT,
     IDM_DROP_REPORT,
     IDM_DUPLICATES,
+    IDM_CLEANUP,
     IDM_SIMILAR,
     IDM_SIZES,
     IDM_SORT_PHOTOS,
@@ -682,6 +684,7 @@ void RestoreNameColumn(Pane* pane);
 void ShowViewMenu(HWND button);
 void ShowSavedFoldersMenu(HWND button, bool pairs);
 void ShowMoreMenu();
+void ShowOpenFolderCleanup();
 void ShowUpdates(bool check);
 void OnStartupUpdateCheck();
 std::wstring FindFfmpeg();
@@ -9213,6 +9216,7 @@ void ShowMoreMenu() {
     AppendMenuItem(menu, IDM_SHOW_INBOX, L"Show the Quick Share button",
                    g.showInbox, false);
     AppendTerminalMenu(menu, ActivePane());
+    AppendMenuW(menu, MF_STRING, IDM_CLEANUP, L"Clean up folder...");
     AppendMenuW(menu, MF_STRING, IDM_DUPLICATES, L"Find duplicate files...");
     AppendMenuW(menu, MF_STRING, IDM_SIMILAR, L"Find similar photos...");
     AppendMenuW(menu, MF_STRING, IDM_SIZES, L"Folder sizes");
@@ -9274,6 +9278,9 @@ void ShowMoreMenu() {
             break;
         case IDM_UNDO_LAST:
             UndoLastInHistory();
+            break;
+        case IDM_CLEANUP:
+            ShowOpenFolderCleanup();
             break;
         case IDM_DUPLICATES:
             ShowFindDuplicates();
@@ -9342,6 +9349,7 @@ enum : UINT {
     IDC_ARCHIVE_COPY = 0x70F4,
     IDC_COMPRESS = 0x70F5,
     IDC_PLAY = 0x70F6,
+    IDC_CLEANUP = 0x70F7,
     IDC_OPEN_WITH_FIRST = 0x7100,  // + index into the apps list
     IDC_OPEN_WITH_LAST = 0x71FF,
 };
@@ -9361,6 +9369,7 @@ constexpr WCHAR kGlyphSettings = 0xE713;
 constexpr WCHAR kGlyphMore = 0xE712;
 constexpr WCHAR kGlyphAdmin = 0xE7EF;
 constexpr WCHAR kGlyphChart = 0xE9D9;
+constexpr WCHAR kGlyphBroom = 0xEA99;
 constexpr WCHAR kGlyphAdd = 0xE710;
 constexpr WCHAR kGlyphTrim = 0xE78A;
 constexpr WCHAR kGlyphPicture = 0xEB9F;
@@ -10322,6 +10331,9 @@ void AddTerminalMenu(HMENU menu);
 void AddLocksMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleLocksCommand(UINT command, const std::vector<std::wstring>& paths);
 void AddSizesMenu(HMENU menu, const std::vector<std::wstring>& paths);
+void AddCleanupMenu(HMENU menu, const std::vector<std::wstring>& paths);
+bool HandleCleanupCommand(UINT command, const std::vector<std::wstring>& paths);
+void ShowCleanup(const std::wstring& folder);
 bool HandleSizesCommand(UINT command,
                         Pane* pane,
                         const std::vector<std::wstring>& paths);
@@ -11109,6 +11121,7 @@ WCHAR GlyphForMenuText(const std::wstring& text) {
         {L"Show the Quick Share button", kGlyphShare},
         {L"Open in Terminal", kGlyphTerminal},
         {L"As administrator", kGlyphAdmin},
+        {L"Clean up folder...", kGlyphBroom},
         {L"Find duplicate files...", kGlyphCopy},
         {L"Find similar photos...", kGlyphPicture},
         {L"Folder sizes", kGlyphChart},
@@ -11665,6 +11678,7 @@ bool ShowFolderMenu(Pane* pane,
     if (!folder.empty()) {
         AddTerminalMenu(menu);
         AddCompactSeparator(menu);
+        AddCompactCommand(menu, IDC_CLEANUP, L"Clean up folder", kGlyphBroom);
         AddCompactCommand(menu, IDC_FOLDER_SIZES, L"Folder sizes", kGlyphChart);
         AddCompactCommand(menu, IDC_FIND_DUPLICATES, L"Find duplicates",
                           kGlyphCopy);
@@ -11722,6 +11736,8 @@ bool ShowFolderMenu(Pane* pane,
         SetClipboardText(L"\"" + folder + L"\"");
     } else if (command == IDC_FAVORITE) {
         ToggleFavorite(pane);
+    } else if (command == IDC_CLEANUP) {
+        ShowCleanup(folder);
     } else if (command == IDC_FOLDER_SIZES) {
         ShowOpenFolderSizes();
     } else if (command == IDC_FIND_SIMILAR) {
@@ -12160,6 +12176,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         AddCheckMenu(tools, pane, filePaths);
     }
     if (allPaths.size() == count) {
+        AddCleanupMenu(tools, allPaths);
         AddSizesMenu(tools, allPaths);
         AddLocksMenu(tools, allPaths);
         AddDuplicatesMenu(tools, allPaths);
@@ -12208,6 +12225,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         HandleLocksCommand(command, allPaths) ||
         HandleDuplicatesCommand(command, pane, allPaths) ||
         HandleSizesCommand(command, pane, allPaths) ||
+        HandleCleanupCommand(command, allPaths) ||
         HandleSimilarCommand(command, pane, allPaths) ||
         HandlePhotosCommand(command, pane, allPaths) ||
         HandleTerminalCommand(command, firstPath)) {
@@ -22823,6 +22841,7 @@ constexpr WCHAR kCreateArchiveClass[] = L"DualPaneCreateArchive";
 constexpr WCHAR kUpdatesClass[] = L"DualPaneUpdates";
 constexpr WCHAR kHistoryClass[] = L"DualPaneHistory";
 constexpr WCHAR kHistoryListClass[] = L"DualPaneHistoryList";
+constexpr WCHAR kCleanupClass[] = L"DualPaneCleanup";
 constexpr WCHAR kSortNoteClass[] = L"DualPaneSortNote";
 
 using inboxsort::Group;
@@ -25181,6 +25200,7 @@ std::wstring HistoryTitle(const history::Entry& entry) {
         case history::Kind::Extracted: return L"Extracted " + what;
         case history::Kind::Compressed: return L"Made " + what;
         case history::Kind::SortedPhotos: return L"Sorted " + what + L" by date";
+        case history::Kind::SortedFolder: return L"Sorted " + what + L" into folders";
         default: return L"Sorted " + what + L" from your phone";
     }
 }
@@ -25896,7 +25916,8 @@ bool HistoryMatches(const history::Entry& entry) {
         case 1:
             shown = entry.kind == Kind::Moved ||
                     entry.kind == Kind::SortedPhotos ||
-                    entry.kind == Kind::SortedInbox;
+                    entry.kind == Kind::SortedInbox ||
+                    entry.kind == Kind::SortedFolder;
             break;
         case 2: shown = history::MadeCopies(entry.kind); break;
         case 3: shown = entry.kind == Kind::Renamed; break;
@@ -26101,6 +26122,7 @@ void PaintHistoryList(HDC dc, const RECT& rc) {
                 case history::Kind::Extracted: glyph = kGlyphExtract; break;
                 case history::Kind::Compressed: glyph = kGlyphCompress; break;
                 case history::Kind::SortedPhotos: glyph = kGlyphCalendar; break;
+                case history::Kind::SortedFolder: glyph = kGlyphMove; break;
                 default: break;
             }
             DrawGlyph(dc, glyph, g.iconFont,
@@ -26617,6 +26639,1676 @@ void ShowHistory() {
     } else {
         FocusView(ActivePane());
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Cleaning up a folder (what counts as junk, and which file goes where, is in
+// folder_cleanup.h)
+//
+// Step 1 shows what may not be needed anymore, and moves what's ticked to the
+// Recycle Bin. Step 2 moves the rest to Pictures, Documents and so on. Only
+// looks at what's right in the folder, not at what's in the folders inside it.
+
+constexpr WCHAR kGlyphChevronUp = 0xE70E;
+constexpr WCHAR kGlyphDrive = 0xEDA2;
+constexpr WCHAR kGlyphUnknown = 0xE9CE;
+constexpr WCHAR kGlyphEmptyFolder = 0xE8B7;
+constexpr UINT kCleanupThis = 0x7780;
+
+enum class Junk { Unpacked, Same, Installers, Leftovers, Old, Count };
+constexpr int kJunkCount = static_cast<int>(Junk::Count);
+
+struct JunkInfo {
+    PCWSTR name;
+    PCWSTR why;
+    WCHAR glyph;
+};
+
+const JunkInfo kJunk[kJunkCount] = {
+    {L"ZIP files you already unpacked",
+     L"The unpacked folder is right next to them, with the same files",
+     kGlyphCompress},
+    {L"The same file twice",
+     L"Exactly the same inside. The one with the shorter name stays",
+     kGlyphCopy},
+    {L"Old installers", L"Setup programs that have been here for over a month",
+     kGlyphDownload},
+    {L"Empty folders and unfinished downloads",
+     L"Nothing in them, or stopped halfway over a week ago", kGlyphEmptyFolder},
+    {L"Large and old",
+     L"Over 100 MB and here for over 6 months. Never ticked for you",
+     kGlyphDrive},
+};
+
+using cleanup::Place;
+constexpr int kPlaceCount = static_cast<int>(Place::Count);
+
+struct PlaceInfo {
+    PCWSTR name;
+    PCWSTR key;     // Where they go, in the settings file
+    PCWSTR ticked;  // Whether they do
+    WCHAR glyph;
+    COLORREF dark;  // The icon's color
+    COLORREF light;
+};
+
+const PlaceInfo kPlaces[kPlaceCount] = {
+    {L"Pictures", L"CleanPicturesTo", L"CleanPictures", kGlyphPicture,
+     RGB(120, 220, 175), RGB(16, 124, 80)},
+    {L"Videos", L"CleanVideosTo", L"CleanVideos", kGlyphVideo,
+     RGB(196, 160, 255), RGB(110, 65, 190)},
+    {L"Music", L"CleanMusicTo", L"CleanMusic", kGlyphSound, RGB(255, 172, 120),
+     RGB(190, 90, 20)},
+    {L"Documents", L"CleanDocumentsTo", L"CleanDocuments", kGlyphDocument,
+     RGB(130, 200, 255), RGB(0, 95, 184)},
+    {L"ZIP and other archives", L"CleanArchivesTo", L"CleanArchives",
+     kGlyphCompress, RGB(250, 205, 90), RGB(150, 105, 0)},
+    {L"Everything else", L"CleanOthersTo", L"CleanOthers", kGlyphUnknown,
+     RGB(200, 200, 200), RGB(90, 90, 90)},
+};
+
+struct CleanItem {
+    Junk kind = Junk::Old;
+    duplicates::Item file;
+    std::wstring name;
+    std::wstring reason;
+    bool folder = false;
+    bool ticked = false;
+    // For an archive: the unpacked files, to look again before it goes.
+    std::vector<duplicates::Item> unpacked;
+};
+
+struct CleanScan {
+    std::wstring folder;
+    std::vector<std::wstring> avoid;  // Folders that can stay empty
+    bool emptyFolders = true;
+    bool program = false;  // Looks like the folder of a program or project
+    bool recycleBin = true;
+    bool failed = false;
+    std::vector<CleanItem> items;
+    std::vector<duplicates::Group> same;
+};
+
+struct CleanRest {
+    std::wstring path;
+    std::wstring name;
+    Place place = Place::Other;
+    ULONGLONG arrived = 0;
+};
+
+struct CleanFound {
+    std::wstring name;
+    std::wstring path;
+    DWORD attributes = 0;
+    ULONGLONG size = 0;
+    ULONGLONG created = 0;
+    ULONGLONG modified = 0;
+};
+
+// What's in the folder that this can do something with: no hidden files,
+// links to other folders, or files that are only online.
+bool ListForCleanup(const std::wstring& folder, std::vector<CleanFound>& files,
+                    std::vector<CleanFound>& folders, bool* program = nullptr) {
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileExW(JoinPath(folder, L"*").c_str(),
+                                   FindExInfoBasic, &data, FindExSearchNameMatch,
+                                   nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (find == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    do {
+        std::wstring name = data.cFileName;
+        if (name == L"." || name == L"..") {
+            continue;
+        }
+        if (program && cleanup::IsProgramPart(name)) {
+            *program = true;
+        }
+        bool isFolder = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+        if ((data.dwFileAttributes &
+             (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+              filecheck::kOnlineOnlyAttributes)) ||
+            ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+             IsReparseTagNameSurrogate(data.dwReserved0))) {
+            continue;
+        }
+        (isFolder ? folders : files)
+            .push_back({name, JoinPath(folder, name), data.dwFileAttributes,
+                        (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) |
+                            data.nFileSizeLow,
+                        FileTimeValue(data.ftCreationTime),
+                        FileTimeValue(data.ftLastWriteTime)});
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    return true;
+}
+
+// Whether there's no file in a folder, nor in the folders inside it. Hidden
+// files count, and so does anything that can't be looked at.
+bool IsEmptyFolder(const std::wstring& folder, int depth = 0) {
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW(JoinPath(folder, L"*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE || depth > 20) {
+        if (find != INVALID_HANDLE_VALUE) {
+            FindClose(find);
+        }
+        return false;
+    }
+    bool empty = true;
+    do {
+        std::wstring name = data.cFileName;
+        if (name == L"." || name == L"..") {
+            continue;
+        }
+        empty = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(data.dwFileAttributes &
+                  (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN |
+                   FILE_ATTRIBUTE_SYSTEM)) &&
+                IsEmptyFolder(JoinPath(folder, name), depth + 1);
+    } while (empty && FindNextFileW(find, &data));
+    DWORD error = empty ? GetLastError() : ERROR_NO_MORE_FILES;
+    FindClose(find);
+    return empty && error == ERROR_NO_MORE_FILES;
+}
+
+// The CRC-32 of a file, as archives have it. False if it can't be read.
+bool FileCrc(const std::wstring& path, const std::atomic<bool>& cancel,
+             uint32_t& crc) {
+    using Compute = DWORD(WINAPI*)(DWORD, const BYTE*, INT);
+    static const auto compute = reinterpret_cast<Compute>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlComputeCrc32")));
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_NO_RECALL,
+        nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::vector<BYTE> buffer(1 << 20);
+    crc = 0;
+    bool ok = compute != nullptr;
+    while (ok) {
+        DWORD read = 0;
+        ok = !cancel && ReadFile(file, buffer.data(),
+                                 static_cast<DWORD>(buffer.size()), &read,
+                                 nullptr);
+        if (!ok || read == 0) {
+            break;
+        }
+        crc = compute(crc, buffer.data(), static_cast<INT>(read));
+    }
+    CloseHandle(file);
+    return ok;
+}
+
+// Finds what an archive was unpacked to: the folder with its name, or the one
+// that everything in it is in. Empty if some of it isn't there.
+std::wstring UnpackedFolder(const CleanFound& file, const std::wstring& folder,
+                            const std::atomic<bool>& cancel,
+                            std::vector<duplicates::Item>& unpacked) {
+    std::unique_ptr<archive::Reader> reader;
+    if (archive::Open(file.path, L"", ArchiveTempFolder(),
+                      [&](uint64_t, uint64_t) { return !cancel; },
+                      reader) != archive::Status::Ok ||
+        !reader) {
+        return L"";
+    }
+    const std::vector<archive::Entry>& entries = reader->Entries();
+    std::wstring stem = archive::ArchiveStem(file.name);
+    std::wstring only = cleanup::OnlyFolder(entries);
+    std::vector<std::pair<std::wstring, std::wstring>> bases;  // Where, and name
+    if (!stem.empty() && IsFolderPath(JoinPath(folder, stem))) {
+        bases.push_back({JoinPath(folder, stem), stem});
+    }
+    if (!only.empty() && IsFolderPath(JoinPath(folder, only))) {
+        bases.push_back({folder, only});
+    }
+    for (const auto& [base, name] : bases) {
+        unpacked.clear();
+        // The sizes first: that's quick.
+        bool there =
+            cleanup::IsUnpacked(entries, [&](const archive::Entry& entry) {
+                WIN32_FILE_ATTRIBUTE_DATA data = {};
+                std::wstring path = JoinPath(base, entry.path);
+                if (cancel ||
+                    !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard,
+                                          &data) ||
+                    (data.dwFileAttributes &
+                     (FILE_ATTRIBUTE_DIRECTORY |
+                      filecheck::kOnlineOnlyAttributes))) {
+                    return false;
+                }
+                unpacked.push_back(
+                    {path,
+                     (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
+                         data.nFileSizeLow,
+                     FileTimeValue(data.ftLastWriteTime),
+                     data.dwFileAttributes});
+                return unpacked.back().size == entry.size;
+            });
+        there = there &&
+                cleanup::IsUnpacked(entries, [&](const archive::Entry& entry) {
+                    uint32_t crc = 0;
+                    return entry.size == 0 ||
+                           (FileCrc(JoinPath(base, entry.path), cancel, crc) &&
+                            crc == entry.crc);
+                });
+        if (there) {
+            return name;
+        }
+    }
+    unpacked.clear();
+    return L"";
+}
+
+// What a program says it is: "Some Tool Setup".
+std::wstring AboutProgram(const std::wstring& path) {
+    DWORD handle = 0;
+    DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
+    std::vector<BYTE> data(size);
+    struct Language {
+        WORD language;
+        WORD codePage;
+    }* languages = nullptr;
+    UINT length = 0;
+    if (!size || !GetFileVersionInfoW(path.c_str(), 0, size, data.data()) ||
+        !VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
+                        reinterpret_cast<void**>(&languages), &length) ||
+        length < sizeof(Language)) {
+        return L"";
+    }
+    std::wstring about;
+    for (PCWSTR name : {L"FileDescription", L"ProductName"}) {
+        WCHAR key[80];
+        swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\%ls",
+                   languages[0].language, languages[0].codePage, name);
+        PWSTR text = nullptr;
+        if (VerQueryValueW(data.data(), key, reinterpret_cast<void**>(&text),
+                           &length) &&
+            length && text) {
+            about += std::wstring(text, wcsnlen(text, length)) + L" ";
+        }
+    }
+    return about;
+}
+
+// Looks through the folder. Runs in the background.
+void ScanForCleanup(CleanScan& scan, FileTask& task) {
+    std::vector<CleanFound> files;
+    std::vector<CleanFound> folders;
+    if (!ListForCleanup(scan.folder, files, folders, &scan.program)) {
+        scan.failed = true;
+        return;
+    }
+    if (SamePath(scan.folder, KnownFolderPath(FOLDERID_Downloads))) {
+        scan.program = false;
+    }
+    ULONGLONG now = NowFileTime();
+    std::set<std::wstring> taken;  // Listed already
+    auto add = [&](Junk kind, const CleanFound& found, bool folder,
+                   const std::wstring& reason) -> CleanItem& {
+        taken.insert(found.path);
+        CleanItem item;
+        item.kind = kind;
+        item.file = {found.path, folder ? 0 : found.size, found.modified,
+                     found.attributes};
+        item.name = found.name;
+        item.reason = reason;
+        item.folder = folder;
+        item.ticked = kind != Junk::Old && !scan.program && scan.recycleBin;
+        scan.items.push_back(std::move(item));
+        return scan.items.back();
+    };
+    auto age = [&](const CleanFound& found) {
+        return cleanup::AgeOf(found.created, found.modified, now);
+    };
+    for (const CleanFound& file : files) {
+        std::vector<duplicates::Item> unpacked;
+        if (task.cancel) {
+            return;
+        }
+        if (!cleanup::CanBeUnpacked(file.name)) {
+            continue;
+        }
+        std::wstring name =
+            UnpackedFolder(file, scan.folder, task.cancel, unpacked);
+        if (!name.empty()) {
+            add(Junk::Unpacked, file, false, L"same as the folder " + name)
+                .unpacked = std::move(unpacked);
+        }
+    }
+
+    std::vector<duplicates::Item> all;
+    std::map<std::wstring, const CleanFound*> byPath;
+    std::wstring self = ExePath();
+    for (const CleanFound& file : files) {
+        if (!cleanup::IsUnfinishedDownload(file.name) &&
+            !SamePath(file.path, self)) {
+            all.push_back({file.path, file.size, file.modified, file.attributes});
+            byPath[file.path] = &file;
+        }
+    }
+    scan.same = duplicates::Find(
+                    all, task.cancel,
+                    {[&task](uint64_t total) { task.total = total; },
+                     [&task](uint64_t bytes) { task.Add(bytes); }})
+                    .groups;
+    for (const duplicates::Group& group : scan.same) {
+        std::vector<cleanup::Same> names;
+        for (const duplicates::Item& file : group.files) {
+            const CleanFound& found = *byPath[file.path];
+            names.push_back({found.name, found.created});
+        }
+        size_t keep = cleanup::KeepOf(names);
+        for (size_t i = 0; i < group.files.size(); i++) {
+            if (i != keep && !taken.count(group.files[i].path)) {
+                add(Junk::Same, *byPath[group.files[i].path], false,
+                    L"same as " + names[keep].name);
+            }
+        }
+    }
+
+    for (const CleanFound& file : files) {
+        if (task.cancel) {
+            return;
+        }
+        if (taken.count(file.path) || SamePath(file.path, self)) {
+            continue;
+        }
+        if (cleanup::IsUnfinishedDownload(file.name)) {
+            if (age(file) >= cleanup::kStoppedDownload &&
+                !IsBeingWritten(file.path)) {
+                add(Junk::Leftovers, file, false, L"unfinished download");
+            }
+        } else if (age(file) >= cleanup::kOldInstaller &&
+                   cleanup::IsInstaller(
+                       file.name, cleanup::ExtensionOf(file.name) == L".exe"
+                                      ? AboutProgram(file.path)
+                                      : L"")) {
+            add(Junk::Installers, file, false, L"");
+        } else if (file.size >= cleanup::kLargeFile &&
+                   age(file) >= cleanup::kOldFile) {
+            add(Junk::Old, file, false, L"");
+        }
+    }
+    for (const CleanFound& folder : folders) {
+        // Windows marks folders that have a look of their own as read-only.
+        if (scan.emptyFolders &&
+            !(folder.attributes & FILE_ATTRIBUTE_READONLY) &&
+            age(folder) >= cleanup::kEmptyFolder &&
+            std::none_of(scan.avoid.begin(), scan.avoid.end(),
+                         [&](const std::wstring& avoid) {
+                             return duplicates::IsWithin(avoid, folder.path);
+                         }) &&
+            IsEmptyFolder(folder.path)) {
+            add(Junk::Leftovers, folder, true, L"empty folder");
+        }
+    }
+    std::stable_sort(scan.items.begin(), scan.items.end(),
+                     [](const CleanItem& a, const CleanItem& b) {
+                         return a.kind != b.kind ? a.kind < b.kind
+                                                 : a.file.size > b.file.size;
+                     });
+}
+
+enum class CleanAct { Close, Recycle, Move };
+
+enum CleanPartId {
+    CLEAN_NONE,
+    CLEAN_CLOSE,
+    CLEAN_STEP,    // The two at the top
+    CLEAN_TICKS,   // Of a group
+    CLEAN_FOLD,
+    CLEAN_ITEM,
+    CLEAN_PLACE,   // Its tick
+    CLEAN_FOLDER,  // Where it goes
+    CLEAN_DAYS,
+    CLEAN_SKIP,
+    CLEAN_GO,
+};
+
+struct CleanPart {
+    RECT rect = {};
+    int id = CLEAN_NONE;
+    int index = 0;
+    bool scrolls = false;
+
+    bool Is(const CleanPart& other) const {
+        return id == other.id && index == other.index;
+    }
+};
+
+struct CleanupWindow {
+    HWND window = nullptr;
+    bool done = false;
+    CleanAct act = CleanAct::Close;
+    std::shared_ptr<CleanScan> scan;
+    int step = 1;
+    bool open[kJunkCount] = {};
+    int scroll[3] = {};
+    std::vector<CleanRest> rest;
+    bool goes[kPlaceCount] = {};
+    std::wstring folders[kPlaceCount];  // As in InboxSortSettings
+    int days = 7;
+    std::wstring said;  // What was done, for the line under the name
+
+    std::vector<CleanPart> parts;  // In the order of the Tab key
+    CleanPart hot;
+    CleanPart focus;
+    bool showFocus = false;
+    RECT body = {};
+    int contents = 0;  // How tall what's in the body is
+    RECT place = {};   // On the screen
+    HFONT bold = nullptr;
+    HFONT heading = nullptr;
+    HFONT note = nullptr;
+    MenuBack back;  // What the window is painted on, if it's not see-through
+    bool clear = false;
+};
+CleanupWindow* g_cleanup = nullptr;
+
+std::wstring UsualPlace(const std::wstring& from, Place place) {
+    switch (place) {
+        case Place::Pictures: return KnownFolderPath(FOLDERID_Pictures);
+        case Place::Videos: return KnownFolderPath(FOLDERID_Videos);
+        case Place::Music: return KnownFolderPath(FOLDERID_Music);
+        case Place::Documents: return KnownFolderPath(FOLDERID_Documents);
+        case Place::Archives: return JoinPath(from, L"Archives");
+        default: return L"";
+    }
+}
+
+// Empty if they stay.
+std::wstring CleanTarget(const CleanupWindow& view, int place) {
+    const std::wstring& chosen = view.folders[place];
+    const std::wstring& from = view.scan->folder;
+    std::wstring folder =
+        chosen == kLeaveFiles ? L""
+        : chosen.empty()      ? UsualPlace(from, static_cast<Place>(place))
+                              : chosen;
+    return SamePath(folder, from) ? L"" : folder;
+}
+
+bool IsNewFile(const CleanupWindow& view, const CleanRest& file) {
+    return cleanup::AgeOf(file.arrived, 0, NowFileTime()) <
+           view.days * cleanup::kDay;
+}
+
+std::vector<const CleanRest*> FilesFor(const CleanupWindow& view, int place) {
+    std::vector<const CleanRest*> files;
+    for (const CleanRest& file : view.rest) {
+        if (static_cast<int>(file.place) == place && !IsNewFile(view, file)) {
+            files.push_back(&file);
+        }
+    }
+    return files;
+}
+
+size_t FilesToMove(const CleanupWindow& view) {
+    size_t count = 0;
+    for (int i = 0; i < kPlaceCount; i++) {
+        if (view.goes[i] && !CleanTarget(view, i).empty()) {
+            count += FilesFor(view, i).size();
+        }
+    }
+    return count;
+}
+
+void ListCleanRest(CleanupWindow& view) {
+    std::vector<CleanFound> files;
+    std::vector<CleanFound> folders;
+    view.rest.clear();
+    ListForCleanup(view.scan->folder, files, folders);
+    std::wstring self = ExePath();
+    for (const CleanFound& file : files) {
+        if (!cleanup::IsUnfinishedDownload(file.name) &&
+            !SamePath(file.path, self)) {
+            view.rest.push_back({file.path, file.name,
+                                 cleanup::PlaceOf(file.name),
+                                 std::max(file.created, file.modified)});
+        }
+    }
+    std::sort(view.rest.begin(), view.rest.end(),
+              [](const CleanRest& a, const CleanRest& b) {
+                  return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+              });
+}
+
+void CountTicked(const CleanupWindow& view, size_t& count, ULONGLONG& size) {
+    count = 0;
+    size = 0;
+    for (const CleanItem& item : view.scan->items) {
+        if (item.ticked) {
+            count++;
+            size += item.file.size;
+        }
+    }
+}
+
+std::wstring FolderTitle(const std::wstring& folder) {
+    std::wstring name = FileNameOf(folder);
+    return name.empty() ? folder : name;
+}
+
+// "Downloads\Archives" for a folder in the one that's cleaned up.
+std::wstring CleanPlaceName(const std::wstring& path) {
+    const std::wstring& from = g_cleanup->scan->folder;
+    std::wstring name = ShortPlace(path);
+    return name == path && FileNameOf(from).size() &&
+                   duplicates::IsWithin(path, from)
+               ? FileNameOf(from) + path.substr(from.size())
+               : name;
+}
+
+std::wstring CleanupSubtitle(const CleanupWindow& view) {
+    if (!view.said.empty()) {
+        return view.said;
+    }
+    const CleanScan& scan = *view.scan;
+    if (view.step == 2) {
+        return L"Files can go to where they belong. Click a folder to change it.";
+    }
+    if (scan.items.empty()) {
+        return L"There's nothing here that looks like it can go.";
+    }
+    std::wstring found =
+        L"Found " + CountLarge(scan.items.size(), L"thing", L"things") +
+        L" you may not need. ";
+    return found +
+           (!scan.recycleBin ? L"There's no Recycle Bin here, so nothing is ticked."
+            : scan.program
+                ? L"A program may use this folder, so nothing is ticked."
+                : L"Untick what you want to keep.");
+}
+
+// Draws the window, and notes where everything is.
+void DrawCleanup(HDC dc, const RECT& rc) {
+    CleanupWindow& view = *g_cleanup;
+    const CleanScan& scan = *view.scan;
+    view.parts.clear();
+    SetBkMode(dc, TRANSPARENT);
+    const UINT line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    const COLORREF subtle = MenuSubtle();
+    const COLORREF blue = g.colors.accent;
+    auto text = [&](const std::wstring& what, RECT where, HFONT font,
+                    COLORREF color, UINT align = DT_LEFT) {
+        SelectObject(dc, font);
+        SetTextColor(dc, color);
+        DrawTextW(dc, what.c_str(), -1, &where, align | line);
+    };
+    auto widthOf = [&](const std::wstring& what, HFONT font) {
+        SIZE size = {};
+        SelectObject(dc, font);
+        GetTextExtentPoint32W(dc, what.c_str(), static_cast<int>(what.size()),
+                              &size);
+        return static_cast<int>(size.cx);
+    };
+    auto part = [&](const RECT& where, int id, int index, bool scrolls = false) {
+        view.parts.push_back({where, id, index, scrolls});
+        return view.hot.Is(view.parts.back());
+    };
+    auto outline = [&](RECT where, int id, int index, int round) {
+        if (!view.showFocus || view.focus.id != id || view.focus.index != index) {
+            return;
+        }
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), g.colors.text);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, where.left, where.top, where.right, where.bottom, round * 2,
+                  round * 2);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    };
+    // `ticked` is 0, 1, or 2 for some of them.
+    auto checkbox = [&](int x, int middle, int ticked, bool hot) {
+        int side = S(18);
+        RECT box = {x, middle - side / 2, x + side, middle - side / 2 + side};
+        if (ticked) {
+            FillRoundRect(dc, box,
+                          hot ? MixColors(blue, g.colors.bar, 0.12) : blue);
+            if (ticked == 1) {
+                DrawGlyph(dc, kGlyphCheck, g.smallIconFont, box,
+                          g.colors.onAccent);
+            } else {
+                RECT dash = {box.left + S(4), middle - std::max(1, S(1)),
+                             box.right - S(4), middle + std::max(1, S(1))};
+                HBRUSH brush = CreateSolidBrush(g.colors.onAccent);
+                FillRect(dc, &dash, brush);
+                DeleteObject(brush);
+            }
+            return;
+        }
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)),
+                             hot ? g.colors.text : subtle);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, box.left, box.top, box.right, box.bottom, S(8), S(8));
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    };
+    auto button = [&](const RECT& where, WCHAR glyph, const std::wstring& label,
+                      int id, int index, bool primary, bool enabled) {
+        bool hot = enabled && part(where, id, index);
+        COLORREF color = g.colors.text;
+        if (primary && enabled) {
+            FillRoundRect(dc, where,
+                          hot ? MixColors(blue, g.colors.bar, 0.12) : blue);
+            color = g.colors.onAccent;
+        } else {
+            ShadeRound(dc, where, hot ? 0.16 : 0.09, S(4));
+            color = enabled ? color : subtle;
+        }
+        HFONT font = primary ? view.bold : g.textFont;
+        int width = widthOf(label, font) + (glyph ? S(26) : 0);
+        int left = where.left + (where.right - where.left - width) / 2;
+        if (glyph) {
+            DrawGlyph(dc, glyph, g.iconFont,
+                      {left, where.top, left + S(18), where.bottom}, color);
+            left += S(26);
+        }
+        text(label, {left, where.top, where.right, where.bottom}, font, color);
+        outline(where, id, index, S(4));
+    };
+
+    const int margin = S(24);
+    DrawGlyph(dc, kGlyphBroom, g.iconFont,
+              {S(16), S(8), S(36), S(38)}, blue);
+    text(L"Clean up folder", {S(44), S(8), rc.right - S(60), S(38)}, g.textFont,
+         g.colors.text);
+    RECT close = {rc.right - S(44), S(8), rc.right - S(10), S(38)};
+    if (part(close, CLEAN_CLOSE, 0)) {
+        ShadeRound(dc, close, 0.12, S(4));
+    }
+    DrawGlyph(dc, kGlyphClose, g.iconFont, close, g.colors.text);
+    outline(close, CLEAN_CLOSE, 0, S(4));
+
+    // The two steps
+    const struct {
+        PCWSTR name;
+        WCHAR glyph;
+    } steps[] = {{L"1. Throw away", kGlyphDelete}, {L"2. Sort the rest", kGlyphMove}};
+    int widths[2];
+    for (int i = 0; i < 2; i++) {
+        widths[i] = widthOf(steps[i].name, g.textFont) + S(52);
+    }
+    RECT bar = {rc.right - margin - widths[0] - widths[1] - S(8), S(50),
+                rc.right - margin, S(88)};
+    ShadeRound(dc, bar, 0.05, S(6));
+    int left = bar.left + S(4);
+    for (int i = 0; i < 2; i++) {
+        RECT tab = {left, bar.top + S(4), left + widths[i], bar.bottom - S(4)};
+        left = tab.right;
+        bool hot = part(tab, CLEAN_STEP, i + 1);
+        bool on = view.step == i + 1;
+        if (on || hot) {
+            ShadeRound(dc, tab, on ? 0.16 : 0.07, S(5));
+        }
+        COLORREF color = on ? g.colors.text : subtle;
+        DrawGlyph(dc, steps[i].glyph, g.iconFont,
+                  {tab.left + S(12), tab.top, tab.left + S(30), tab.bottom},
+                  color);
+        text(steps[i].name, {tab.left + S(38), tab.top, tab.right, tab.bottom},
+             g.textFont, color);
+        outline(tab, CLEAN_STEP, i + 1, S(5));
+    }
+    text(FolderTitle(scan.folder), {margin, S(42), bar.left - S(16), S(76)},
+         view.heading, g.colors.text);
+    text(CleanupSubtitle(view), {margin, S(92), rc.right - margin, S(116)},
+         g.textFont, subtle);
+
+    // The bottom
+    int footTop = rc.bottom - S(62);
+    RECT foot = {0, footTop, rc.right, footTop + std::max(1, S(1))};
+    ShadeRound(dc, foot, 0.10, 0);
+    size_t count = 0;
+    ULONGLONG size = 0;
+    CountTicked(view, count, size);
+    size_t moving = view.step == 2 ? FilesToMove(view) : 0;
+    std::wstring go =
+        view.step == 2 ? (moving ? L"Move " + CountLarge(moving, L"file", L"files")
+                                 : L"Nothing to move")
+        : scan.items.empty() ? L"Sort the rest"
+        : !count             ? L"Nothing ticked"
+                 : (scan.recycleBin ? L"Recycle " : L"Delete ") +
+                       CountLarge(count, L"item", L"items") +
+                       (size ? L" \x00B7 " + FormatBytes(size) : L"");
+    bool canGo = view.step == 2 ? moving > 0 : scan.items.empty() || count > 0;
+    std::wstring skip =
+        view.step == 2 || scan.items.empty() ? L"Done" : L"Skip";
+    RECT goRect = {0, footTop + S(14), rc.right - margin, footTop + S(48)};
+    goRect.left = goRect.right - widthOf(go, view.bold) - S(26) - S(32);
+    RECT skipRect = goRect;
+    skipRect.right = goRect.left - S(10);
+    skipRect.left = skipRect.right - std::max(widthOf(skip, g.textFont) + S(32),
+                                              S(72));
+    bool forGood = view.step == 1 && !scan.recycleBin;
+    bool nothing = view.step == 1 && scan.items.empty();
+    if (!nothing) {
+        DrawGlyph(dc, kGlyphUndo, g.iconFont,
+                  {margin, footTop, margin + S(20), rc.bottom}, subtle);
+    }
+    text(nothing ? L""
+         : view.step == 2 ? L"History can put the moved files back."
+         : forGood ? L"This drive has no Recycle Bin: they'd be gone for good."
+                   : L"They go to the Recycle Bin, so you can get them back.",
+         {margin + S(30), footTop, skipRect.left - S(12), rc.bottom}, g.textFont,
+         subtle);
+
+    // What scrolls
+    view.body = {0, S(124), rc.right, footTop};
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, 0, view.body.top, rc.right, view.body.bottom);
+    int y = view.body.top - view.scroll[view.step];
+    int start = y;
+    int right = rc.right - margin;
+    auto visible = [&](const RECT& where) {
+        return where.bottom > view.body.top && where.top < view.body.bottom;
+    };
+    if (view.step == 1) {
+        for (int kind = 0; kind < kJunkCount; kind++) {
+            size_t first = scan.items.size();
+            size_t items = 0;
+            size_t ticked = 0;
+            bool anyFolder = false;
+            ULONGLONG sum = 0;
+            for (size_t i = 0; i < scan.items.size(); i++) {
+                const CleanItem& item = scan.items[i];
+                if (static_cast<int>(item.kind) == kind) {
+                    first = std::min(first, i);
+                    items++;
+                    ticked += item.ticked;
+                    anyFolder |= item.folder;
+                    sum += item.file.size;
+                }
+            }
+            if (!items) {
+                continue;
+            }
+            const int head = S(56);
+            const int rowHeight = S(30);
+            RECT card = {margin, y, right,
+                         y + head + (view.open[kind] ? static_cast<int>(items) *
+                                                           rowHeight + S(4)
+                                                     : 0)};
+            // Only the part that shows: it can be very long.
+            RECT shown = card;
+            shown.top = std::max<LONG>(shown.top, view.body.top - S(20));
+            shown.bottom = std::min<LONG>(shown.bottom, view.body.bottom + S(20));
+            ShadeRound(dc, shown, 0.055, S(8));
+            RECT top = {card.left, y, card.right, y + head};
+            int middle = (top.top + top.bottom) / 2;
+            RECT box = {card.left, top.top, card.left + S(42), top.bottom};
+            bool hotBox = part(box, CLEAN_TICKS, kind, true);
+            RECT fold = {box.right, top.top, top.right, top.bottom};
+            bool hotFold = part(fold, CLEAN_FOLD, kind, true);
+            if (visible(top)) {
+                if (hotFold) {
+                    ShadeRound(dc, top, 0.05, S(8));
+                }
+                checkbox(card.left + S(14), middle,
+                         ticked == 0 ? 0 : ticked == items ? 1 : 2, hotBox);
+                outline({card.left + S(9), middle - S(14), card.left + S(37),
+                         middle + S(14)},
+                        CLEAN_TICKS, kind, S(4));
+                DrawGlyph(dc, kJunk[kind].glyph, g.iconFont,
+                          {card.left + S(44), top.top, card.left + S(72),
+                           top.bottom},
+                          blue);
+                DrawGlyph(dc,
+                          view.open[kind] ? kGlyphChevronUp : kGlyphChevronDown,
+                          g.smallIconFont,
+                          {card.right - S(36), top.top, card.right - S(12),
+                           top.bottom},
+                          subtle);
+                std::wstring total =
+                    CountLarge(items, anyFolder ? L"item" : L"file",
+                               anyFolder ? L"items" : L"files") +
+                    (sum ? L" \x00B7 " + FormatBytes(sum) : L"");
+                int its = widthOf(total, g.textFont);
+                text(total,
+                     {card.right - S(46) - its - S(4), top.top,
+                      card.right - S(46), top.bottom},
+                     g.textFont, g.colors.text, DT_RIGHT);
+                int until = card.right - S(60) - its;
+                text(kJunk[kind].name,
+                     {card.left + S(82), middle - S(21), until, middle + S(1)},
+                     view.bold, g.colors.text);
+                text(kJunk[kind].why,
+                     {card.left + S(82), middle, until, middle + S(20)},
+                     view.note, subtle);
+                outline(fold, CLEAN_FOLD, kind, S(6));
+            }
+            y += head;
+            for (size_t i = first; view.open[kind] && i < first + items; i++) {
+                const CleanItem& item = scan.items[i];
+                RECT row = {card.left + S(4), y, card.right - S(4),
+                            y + rowHeight};
+                y += rowHeight;
+                bool hot = part(row, CLEAN_ITEM, static_cast<int>(i), true);
+                if (!visible(row)) {
+                    continue;
+                }
+                if (hot) {
+                    ShadeRound(dc, row, 0.06, S(4));
+                }
+                int at = card.left + S(44);
+                checkbox(at, (row.top + row.bottom) / 2, item.ticked, false);
+                const PlaceInfo& looks =
+                    kPlaces[static_cast<int>(cleanup::PlaceOf(item.name))];
+                bool program = item.kind == Junk::Installers;
+                bool download = program || item.kind == Junk::Leftovers;
+                DrawGlyph(dc,
+                          item.folder ? kGlyphFolder
+                          : download  ? kGlyphDownload
+                                      : looks.glyph,
+                          g.iconFont, {at + S(28), row.top, at + S(48), row.bottom},
+                          item.folder || download
+                              ? subtle
+                              : (g.dark ? looks.dark : looks.light));
+                int from = at + S(58);
+                int to = row.right - S(100);
+                text(item.folder ? L"" : FormatBytes(item.file.size),
+                     {to, row.top, row.right - S(10), row.bottom}, g.textFont,
+                     g.colors.text, DT_RIGHT);
+                if (item.kind == Junk::Old || program) {
+                    std::wstring when = HistoryDay(item.file.modified, false);
+                    FILETIME time = {static_cast<DWORD>(item.file.modified),
+                                     static_cast<DWORD>(item.file.modified >> 32)};
+                    SYSTEMTIME at = {};
+                    WCHAR date[60] = L"";
+                    if (FileTimeToSystemTime(&time, &at) &&
+                        GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE,
+                                        &at, nullptr, date, ARRAYSIZE(date),
+                                        nullptr)) {
+                        when = date;
+                    }
+                    text(when, {to - S(100), row.top, to - S(10), row.bottom},
+                         g.textFont, subtle, DT_RIGHT);
+                    to -= S(110);
+                }
+                int its = std::min(widthOf(item.name, g.textFont), to - from);
+                text(item.name, {from, row.top, from + its + S(2), row.bottom},
+                     g.textFont, g.colors.text);
+                if (!item.reason.empty() && from + its + S(40) < to) {
+                    text(item.reason,
+                         {from + its + S(10), row.top, to, row.bottom},
+                         view.note, subtle);
+                }
+                outline(row, CLEAN_ITEM, static_cast<int>(i), S(4));
+            }
+            y = card.bottom + S(10);
+        }
+        if (scan.items.empty()) {
+            RECT middle = {margin, view.body.top + S(60), right,
+                           view.body.top + S(100)};
+            DrawGlyph(dc, kGlyphCheck, g.iconFont, middle, blue);
+            OffsetRect(&middle, 0, S(36));
+            text(L"Nothing to throw away", middle, view.bold, g.colors.text,
+                 DT_CENTER);
+        }
+    } else {
+        const int gap = S(12);
+        const int height = S(94);
+        int width = (right - margin - gap) / 2;
+        for (int i = 0; i < kPlaceCount; i++) {
+            const PlaceInfo& info = kPlaces[i];
+            std::vector<const CleanRest*> files = FilesFor(view, i);
+            std::wstring target = CleanTarget(view, i);
+            RECT card = {margin + (i % 2) * (width + gap), y, 0, y + height};
+            card.right = card.left + width;
+            bool can = !files.empty() && !target.empty();
+            bool hot = !files.empty() && part(card, CLEAN_PLACE, i, true);
+            bool stays = target.empty();
+            std::wstring where =
+                stays ? L"stays in " + FolderTitle(scan.folder)
+                      : L"\x2192 " + CleanPlaceName(target);
+            int from = card.left + S(82);
+            RECT link = {from - S(4), card.top + S(33), 0, card.top + S(55)};
+            link.right = std::min<int>(card.right - S(10),
+                                       from + widthOf(where, g.textFont) + S(26));
+            bool hotLink = part(link, CLEAN_FOLDER, i, true);
+            if (visible(card)) {
+                ShadeRound(dc, card, hot && !hotLink ? 0.085 : 0.055, S(8));
+                int middle = card.top + S(33);
+                checkbox(card.left + S(14), middle, can && view.goes[i], hot);
+                outline(card, CLEAN_PLACE, i, S(8));
+                DrawGlyph(dc, info.glyph, g.iconFont,
+                          {card.left + S(44), middle - S(14), card.left + S(72),
+                           middle + S(14)},
+                          files.empty() ? subtle : g.dark ? info.dark : info.light);
+                text(info.name,
+                     {from, card.top + S(11), card.right - S(76),
+                      card.top + S(33)},
+                     view.bold, files.empty() ? subtle : g.colors.text);
+                if (hotLink) {
+                    ShadeRound(dc, link, 0.10, S(4));
+                }
+                text(where, {from, link.top, link.right - S(20), link.bottom},
+                     g.textFont, stays ? subtle : blue);
+                DrawGlyph(dc, kGlyphChevronDown, g.smallIconFont,
+                          {link.right - S(20), link.top, link.right - S(4),
+                           link.bottom},
+                          subtle);
+                outline(link, CLEAN_FOLDER, i, S(4));
+                text(CountLarge(files.size(), L"file", L"files"),
+                     {card.right - S(90), card.top + S(11), card.right - S(14),
+                      card.top + S(33)},
+                     g.textFont, files.empty() ? subtle : g.colors.text,
+                     DT_RIGHT);
+                std::wstring names;
+                for (size_t j = 0; j < files.size() && j < 4; j++) {
+                    names += (j ? L", " : L"") + files[j]->name;
+                }
+                text(names + (files.size() > 4 ? L", ..." : L""),
+                     {card.left + S(46), card.top + S(61), card.right - S(14),
+                      card.top + S(85)},
+                     view.note, subtle);
+            }
+            if (i % 2 || i == kPlaceCount - 1) {
+                y += height + gap;
+            }
+        }
+        RECT card = {margin, y, right, y + S(58)};
+        ShadeRound(dc, card, 0.055, S(8));
+        int middle = (card.top + card.bottom) / 2;
+        DrawGlyph(dc, kGlyphHistory, g.iconFont,
+                  {card.left + S(10), card.top, card.left + S(38), card.bottom},
+                  blue);
+        size_t fresh = std::count_if(
+            view.rest.begin(), view.rest.end(),
+            [&](const CleanRest& file) { return IsNewFile(view, file); });
+        text(L"Leave new files alone",
+             {card.left + S(46), middle - S(21), card.right - S(130),
+              middle + S(1)},
+             view.bold, g.colors.text);
+        text(view.days == 0 ? L"New files are sorted too"
+                            : L"Files from the last " +
+                                  (view.days == 1
+                                       ? std::wstring(L"day")
+                                       : std::to_wstring(view.days) + L" days") +
+                                  L" stay where they are" +
+                                  (fresh ? L" (" + CountLarge(fresh, L"file",
+                                                              L"files") +
+                                               L")"
+                                         : L""),
+             {card.left + S(46), middle, card.right - S(130), middle + S(20)},
+             view.note, subtle);
+        std::wstring label = view.days == 0   ? L"Off"
+                             : view.days == 1 ? L"1 day"
+                                              : std::to_wstring(view.days) + L" days";
+        RECT days = {card.right - S(108), middle - S(16), card.right - S(14),
+                     middle + S(16)};
+        ShadeRound(dc, days, part(days, CLEAN_DAYS, 0, true) ? 0.16 : 0.09, S(4));
+        text(label, {days.left + S(12), days.top, days.right - S(26), days.bottom},
+             g.textFont, g.colors.text);
+        DrawGlyph(dc, kGlyphChevronDown, g.smallIconFont,
+                  {days.right - S(26), days.top, days.right - S(8), days.bottom},
+                  subtle);
+        outline(days, CLEAN_DAYS, 0, S(4));
+        y = card.bottom + S(10);
+    }
+    RestoreDC(dc, saved);
+    view.contents = y - start;
+    int tall = view.body.bottom - view.body.top;
+    if (view.contents > tall) {
+        int thumb = std::max(S(30), MulDiv(tall, tall, view.contents));
+        int most = view.contents - tall;
+        int at = view.body.top + MulDiv(tall - thumb,
+                                        std::min(view.scroll[view.step], most),
+                                        most);
+        ShadeRound(dc, {rc.right - S(11), at, rc.right - S(6), at + thumb}, 0.30,
+                   S(3));
+    }
+    button(skipRect, 0, skip, CLEAN_SKIP, 0, false, true);
+    button(goRect,
+           view.step == 2 || scan.items.empty() ? kGlyphMove : kGlyphDelete, go,
+           CLEAN_GO, 0, true, canGo);
+}
+
+void PaintCleanup(HWND window) {
+    CleanupWindow& view = *g_cleanup;
+    PAINTSTRUCT ps;
+    HDC target = BeginPaint(window, &ps);
+    RECT rc;
+    GetClientRect(window, &rc);
+    HDC dc = CreateCompatibleDC(target);
+    DWORD* pixels = nullptr;
+    HBITMAP bitmap = MakePixels(rc.right, rc.bottom, pixels);
+    if (bitmap) {
+        HGDIOBJ old = SelectObject(dc, bitmap);
+        HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+        size_t count = static_cast<size_t>(rc.right) * rc.bottom;
+        if (view.clear) {
+            std::fill_n(pixels, count, static_cast<DWORD>(GlassBase()) * 0x010101);
+        } else if (view.back.dc) {
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, view.back.dc, 0, 0, SRCCOPY);
+        } else {
+            FillRect(dc, &rc, g.barBrush);
+        }
+        DrawCleanup(dc, rc);
+        HBRUSH line = CreateSolidBrush(MixColors(g.colors.text, g.colors.bar, 0.75));
+        FrameRect(dc, &rc, line);
+        DeleteObject(line);
+        if (view.clear) {
+            GdiFlush();
+            // There's a lot of small text on it, so it gets a good shade.
+            MakeClear(pixels, count, GlassBase(), nullptr, g.dark ? 120 : 150);
+        }
+        BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, oldFont);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+    }
+    DeleteDC(dc);
+    EndPaint(window, &ps);
+}
+
+void ScrollCleanup(int position) {
+    CleanupWindow& view = *g_cleanup;
+    int most = std::max(
+        0, view.contents - static_cast<int>(view.body.bottom - view.body.top));
+    view.scroll[view.step] = std::clamp(position, 0, most);
+    InvalidateRect(view.window, nullptr, FALSE);
+}
+
+void ShowCleanupStep(int step) {
+    CleanupWindow& view = *g_cleanup;
+    if (view.step != step) {
+        view.step = step;
+        view.said.clear();
+        InvalidateRect(view.window, nullptr, FALSE);
+    }
+}
+
+void SaveCleanupSettings(const CleanupWindow& view) {
+    if (g.iniPath.empty() || !EnsureUnicodeIni(g.iniPath)) {
+        return;
+    }
+    for (int i = 0; i < kPlaceCount; i++) {
+        WriteIniString(kPlaces[i].key, view.folders[i]);
+        if (!view.scan->program) {
+            WriteIniInt(kPlaces[i].ticked, view.goes[i]);
+        }
+    }
+    WriteIniInt(L"CleanLeaveDays", view.days);
+}
+
+void ChooseCleanPlace(int index, RECT anchor) {
+    CleanupWindow& view = *g_cleanup;
+    std::wstring usual = UsualPlace(view.scan->folder, static_cast<Place>(index));
+    std::wstring now = CleanTarget(view, index);
+    bool canBeUsual = !usual.empty() && !SamePath(usual, view.scan->folder);
+    MapWindowPoints(view.window, nullptr, reinterpret_cast<POINT*>(&anchor), 2);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, L"Choose a folder...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (canBeUsual) {
+        AppendMenuItem(menu, 2, CleanPlaceName(usual).c_str(),
+                       SamePath(now, usual), true);
+    }
+    AppendMenuItem(menu, 3, L"Leave them where they are", now.empty(), true);
+    TPMPARAMS params = {sizeof(params), anchor};
+    int command = TrackMenu(
+        menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        anchor.left, anchor.bottom, view.window, &params);
+    DestroyMenu(menu);
+    if (command == 1) {
+        std::wstring folder =
+            PickFolder(view.window, L"Choose where these files go",
+                       now.empty() ? view.scan->folder : now);
+        if (folder.empty()) {
+            return;
+        }
+        view.folders[index] = SamePath(folder, usual) ? L"" : folder;
+        view.goes[index] = !CleanTarget(view, index).empty();
+    } else if (command == 2) {
+        view.folders[index].clear();
+        view.goes[index] = true;
+    } else if (command == 3) {
+        view.folders[index] = usual.empty() ? L"" : kLeaveFiles;
+        view.goes[index] = false;
+    } else {
+        return;
+    }
+    SaveCleanupSettings(view);
+    InvalidateRect(view.window, nullptr, FALSE);
+}
+
+void ChooseCleanDays(RECT anchor) {
+    CleanupWindow& view = *g_cleanup;
+    MapWindowPoints(view.window, nullptr, reinterpret_cast<POINT*>(&anchor), 2);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuItem(menu, 1, L"Off, sort new files too", view.days == 0, true);
+    AppendMenuItem(menu, 2, L"1 day", view.days == 1, true);
+    AppendMenuItem(menu, 8, L"7 days", view.days == 7, true);
+    AppendMenuItem(menu, 31, L"30 days", view.days == 30, true);
+    TPMPARAMS params = {sizeof(params), anchor};
+    int command = TrackMenu(
+        menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
+        anchor.right, anchor.bottom, view.window, &params);
+    DestroyMenu(menu);
+    if (command) {
+        view.days = command - 1;
+        SaveCleanupSettings(view);
+        InvalidateRect(view.window, nullptr, FALSE);
+    }
+}
+
+void PressCleanPart(CleanPart part) {
+    CleanupWindow& view = *g_cleanup;
+    std::vector<CleanItem>& items = view.scan->items;
+    switch (part.id) {
+        case CLEAN_CLOSE:
+            view.done = true;
+            break;
+        case CLEAN_STEP:
+            ShowCleanupStep(part.index);
+            break;
+        case CLEAN_TICKS: {
+            Junk kind = static_cast<Junk>(part.index);
+            bool all = std::all_of(items.begin(), items.end(),
+                                   [&](const CleanItem& item) {
+                                       return item.kind != kind || item.ticked;
+                                   });
+            for (CleanItem& item : items) {
+                if (item.kind == kind) {
+                    item.ticked = !all;
+                }
+            }
+            break;
+        }
+        case CLEAN_FOLD:
+            view.open[part.index] = !view.open[part.index];
+            break;
+        case CLEAN_ITEM:
+            items[part.index].ticked = !items[part.index].ticked;
+            break;
+        case CLEAN_PLACE:
+            if (CleanTarget(view, part.index).empty()) {
+                ChooseCleanPlace(part.index, part.rect);
+            } else {
+                view.goes[part.index] = !view.goes[part.index];
+                SaveCleanupSettings(view);
+            }
+            break;
+        case CLEAN_FOLDER:
+            ChooseCleanPlace(part.index, part.rect);
+            break;
+        case CLEAN_DAYS:
+            ChooseCleanDays(part.rect);
+            break;
+        case CLEAN_SKIP:
+            if (view.step == 1 && !items.empty()) {
+                ShowCleanupStep(2);
+            } else {
+                view.done = true;
+            }
+            break;
+        case CLEAN_GO:
+            if (view.step == 1 && items.empty()) {
+                ShowCleanupStep(2);
+            } else {
+                view.act = view.step == 1 ? CleanAct::Recycle : CleanAct::Move;
+                view.done = true;
+            }
+            break;
+    }
+    InvalidateRect(view.window, nullptr, FALSE);
+    UpdateWindow(view.window);
+    ScrollCleanup(view.scroll[view.step]);  // It can be less tall now
+}
+
+void MoveCleanFocus(int step) {
+    CleanupWindow& view = *g_cleanup;
+    int count = static_cast<int>(view.parts.size());
+    if (!count) {
+        return;
+    }
+    int now = -1;
+    for (int i = 0; i < count; i++) {
+        if (view.parts[i].Is(view.focus)) {
+            now = i;
+        }
+    }
+    now = now < 0 ? (step > 0 ? 0 : count - 1) : (now + step + count) % count;
+    view.focus = view.parts[now];
+    view.showFocus = true;
+    const RECT& rect = view.focus.rect;
+    if (view.focus.scrolls && rect.top < view.body.top) {
+        ScrollCleanup(view.scroll[view.step] - (view.body.top - rect.top) - S(4));
+    } else if (view.focus.scrolls && rect.bottom > view.body.bottom) {
+        ScrollCleanup(view.scroll[view.step] + rect.bottom - view.body.bottom +
+                      S(4));
+    }
+    InvalidateRect(view.window, nullptr, FALSE);
+}
+
+LRESULT CALLBACK CleanupProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (uMsg == WM_NCCALCSIZE) {
+        return 0;  // No frame: DualPane draws all of it
+    }
+    if (!g_cleanup) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    CleanupWindow& view = *g_cleanup;
+    auto partAt = [&](POINT point) {
+        for (size_t i = view.parts.size(); i-- > 0;) {
+            const CleanPart& part = view.parts[i];
+            if (PtInRect(&part.rect, point) &&
+                (!part.scrolls || PtInRect(&view.body, point))) {
+                return part;
+            }
+        }
+        return CleanPart();
+    };
+    POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    switch (uMsg) {
+        case WM_NCACTIVATE:
+            // Windows blurs only behind windows it thinks are active.
+            return DefWindowProcW(hWnd, uMsg, view.clear ? TRUE : wParam, -1);
+        case WM_NCHITTEST:
+            ScreenToClient(hWnd, &point);
+            return point.y < S(42) && partAt(point).id == CLEAN_NONE ? HTCAPTION
+                                                                   : HTCLIENT;
+        case WM_NCRBUTTONUP:
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            PaintCleanup(hWnd);
+            return 0;
+        case WM_GETDLGCODE:
+            return DLGC_WANTALLKEYS;
+        case WM_MOUSEMOVE: {
+            CleanPart part = partAt(point);
+            if (!part.Is(view.hot)) {
+                view.hot = part;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hWnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            view.hot = {};
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            CleanPart part = partAt(point);
+            view.showFocus = false;
+            view.focus = part;
+            PressCleanPart(part);
+            return 0;
+        }
+        case WM_MOUSEWHEEL:
+            ScrollCleanup(view.scroll[view.step] -
+                          GET_WHEEL_DELTA_WPARAM(wParam) * S(90) / WHEEL_DELTA);
+            return 0;
+        case WM_KEYDOWN:
+            switch (wParam) {
+                case VK_TAB:
+                    MoveCleanFocus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+                    break;
+                case VK_DOWN:
+                case VK_RIGHT:
+                    MoveCleanFocus(1);
+                    break;
+                case VK_UP:
+                case VK_LEFT:
+                    MoveCleanFocus(-1);
+                    break;
+                case VK_NEXT:
+                case VK_PRIOR:
+                    ScrollCleanup(view.scroll[view.step] +
+                                  (wParam == VK_NEXT ? 1 : -1) *
+                                      (view.body.bottom - view.body.top - S(40)));
+                    break;
+                case VK_SPACE:
+                case VK_RETURN:
+                    // Not for keys held down, and only for what's outlined.
+                    if (view.showFocus && !(lParam & (1 << 30))) {
+                        for (const CleanPart& part : view.parts) {
+                            if (part.Is(view.focus)) {
+                                PressCleanPart(CleanPart(part));
+                                break;
+                            }
+                        }
+                    }
+                    break;
+            }
+            return 0;
+        case WM_MOVE:
+            GetWindowRect(hWnd, &view.place);
+            return 0;
+        case WM_CLOSE:
+            view.done = true;
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows the window until there's something to do.
+bool RunCleanupWindow(CleanupWindow& view) {
+    view.done = false;
+    view.act = CleanAct::Close;
+    view.hot = {};
+    if (IsRectEmpty(&view.place)) {
+        RECT owner;
+        GetWindowRect(g.main, &owner);
+        MONITORINFO monitor = {sizeof(monitor)};
+        GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST),
+                        &monitor);
+        const RECT& work = monitor.rcWork;
+        int width = std::min<int>(S(820), work.right - work.left);
+        int height = std::min<int>(S(660), work.bottom - work.top - S(16));
+        int x = (owner.left + owner.right - width) / 2;
+        int y = (owner.top + owner.bottom - height) / 2;
+        x = std::max<int>(work.left, std::min<int>(x, work.right - width));
+        y = std::max<int>(work.top, std::min<int>(y, work.bottom - height));
+        view.place = {x, y, x + width, y + height};
+    }
+    const RECT& place = view.place;
+    view.window = CreateWindowExW(
+        0, kCleanupClass, L"Clean up folder", WS_POPUP | WS_THICKFRAME | WS_SYSMENU,
+        place.left, place.top, place.right - place.left, place.bottom - place.top,
+        g.main, nullptr, g.instance, nullptr);
+    if (!view.window) {
+        return false;
+    }
+    StyleDialogWindow(view.window, true);
+    view.clear = g_glass.clear && !InHighContrast();
+    if (view.clear) {
+        MARGINS margins = {-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(view.window, &margins);
+        int backdrop = 3 /*DWMSBT_TRANSIENTWINDOW*/;
+        DwmSetWindowAttribute(view.window, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/,
+                              &backdrop, sizeof(backdrop));
+    } else {
+        ScreenCopy copy;
+        if (GlassShown() && !InHighContrast()) {
+            CopyBehind(place, g.main, copy);
+        }
+        FillMenuBack(view.back, place, &copy);
+    }
+    SetWindowPos(view.window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    bool ok = RunSortDialog(view.window, g.main, view.window, view.done);
+    view.window = nullptr;
+    return ok;
+}
+
+// Moves what's ticked to the Recycle Bin. Looks at everything once more first:
+// the window may have been open for a while.
+void ThrowAway(CleanupWindow& view) {
+    CleanScan& scan = *view.scan;
+    size_t picked = 0;
+    ULONGLONG size = 0;
+    CountTicked(view, picked, size);
+    if (!scan.recycleBin &&
+        ShowMessage(L"Delete " + CountLarge(picked, L"item", L"items") +
+                        L" for good?",
+                    L"Network drives and USB sticks don't have a Recycle Bin, so "
+                    L"you can't get them back.",
+                    {{kGlyphDelete, L"Delete for good"},
+                     {kGlyphClose, L"Cancel"}},
+                    1) != 0) {
+        return;
+    }
+    std::vector<std::wstring> tried;
+    {
+        PreviewPause pause;  // A file in the preview can't be deleted
+        std::vector<std::wstring> wanted;
+        for (const CleanItem& item : scan.items) {
+            if (item.ticked) {
+                wanted.push_back(item.file.path);
+            }
+        }
+        std::set<std::wstring> inUse;
+        if (!FreeForMove(wanted, inUse)) {
+            return;
+        }
+        ComPtr<HistorySink> sink;
+        *sink.Put() = new HistorySink;
+        auto remove = [&](std::vector<std::wstring> paths) {
+            std::erase_if(paths, [&](const std::wstring& path) {
+                return inUse.count(path) != 0;
+            });
+            tried.insert(tried.end(), paths.begin(), paths.end());
+            duplicates::DeleteFiles(g.main, paths, scan.recycleBin, sink.Get());
+        };
+        std::set<std::wstring> ticked;
+        for (const CleanItem& item : scan.items) {
+            if (item.ticked && item.kind == Junk::Same) {
+                ticked.insert(item.file.path);
+            }
+        }
+        if (!ticked.empty()) {
+            // The one that stays is held on to until the others are gone.
+            std::vector<std::vector<bool>> chosen;
+            for (const duplicates::Group& group : scan.same) {
+                chosen.emplace_back();
+                for (const duplicates::Item& file : group.files) {
+                    chosen.back().push_back(ticked.count(file.path) != 0);
+                }
+            }
+            std::vector<std::unique_ptr<duplicates::Keeper>> keepers;
+            std::vector<std::wstring> paths;
+            for (const duplicates::Item& file :
+                 duplicates::SafeToDelete(scan.same, chosen, keepers)) {
+                paths.push_back(file.path);
+            }
+            remove(paths);
+        }
+        std::vector<std::wstring> paths;
+        for (const CleanItem& item : scan.items) {
+            if (item.ticked && item.kind != Junk::Same &&
+                (item.folder ? IsEmptyFolder(item.file.path)
+                             : duplicates::Unchanged(item.file)) &&
+                std::all_of(item.unpacked.begin(), item.unpacked.end(),
+                            duplicates::Unchanged)) {
+                paths.push_back(item.file.path);
+            }
+        }
+        remove(paths);
+        if (scan.recycleBin) {
+            AddHistory(history::Kind::Deleted, sink);
+        }
+    }
+    size_t gone = 0;
+    ULONGLONG freed = 0;
+    size_t stayed = 0;
+    std::erase_if(scan.items, [&](const CleanItem& item) {
+        if (!duplicates::IsGone(item.file.path)) {
+            stayed += item.ticked;
+            return false;
+        }
+        if (item.ticked) {
+            gone++;
+            freed += item.file.size;
+        }
+        return true;
+    });
+    // One whose other copies are gone isn't there twice anymore.
+    for (duplicates::Group& group : scan.same) {
+        std::erase_if(group.files, [](const duplicates::Item& file) {
+            return duplicates::IsGone(file.path);
+        });
+        if (group.files.size() == 1) {
+            std::erase_if(scan.items, [&](const CleanItem& item) {
+                return item.kind == Junk::Same &&
+                       item.file.path == group.files[0].path;
+            });
+        }
+    }
+    std::erase_if(scan.same, [](const duplicates::Group& group) {
+        return group.files.size() < 2;
+    });
+    OfferWhatsUsing(tried, nullptr);  // Of those that are still there
+    std::wstring left =
+        stayed ? L" " + CountLarge(stayed, L"item is", L"items are") +
+                     L" in use or changed, so " + (stayed == 1 ? L"it" : L"they") +
+                     L" stayed."
+               : L"";
+    if (!gone) {
+        view.said = L"Nothing was removed." + left;
+        return;
+    }
+    view.said = CountLarge(gone, L"item", L"items") +
+                (scan.recycleBin ? L" recycled" : L" deleted") +
+                (freed ? L", " + FormatBytes(freed) + L" freed" : L"") + L"." +
+                (left.empty() ? L" The rest can go to where it belongs." : left);
+    view.step = 2;
+}
+
+void SortTheRest(CleanupWindow& view) {
+    std::vector<FileMove> moves;
+    for (int i = 0; i < kPlaceCount; i++) {
+        std::wstring target = CleanTarget(view, i);
+        if (view.goes[i] && !target.empty()) {
+            for (const CleanRest* file : FilesFor(view, i)) {
+                moves.push_back({file->path, target, L""});
+            }
+        }
+    }
+    size_t wanted = moves.size();
+    MoveFilesIntoFolders(moves, false, history::Kind::SortedFolder);
+    size_t left = wanted - std::min(wanted, moves.size());
+    view.said = moves.empty()
+                    ? L"Nothing was moved."
+                    : CountLarge(moves.size(), L"file", L"files") + L" moved.";
+    if (left && !moves.empty()) {
+        view.said += L" " + CountLarge(left, L"file", L"files") + L" stayed here.";
+    }
+}
+
+void ShowCleanup(const std::wstring& folder) {
+    if (g_cleanup || g_inboxSort.busy || folder.empty()) {
+        return;
+    }
+    std::vector<std::wstring> avoid = ProgramFolders();
+    for (const KNOWNFOLDERID* id :
+         {&FOLDERID_LocalAppData, &FOLDERID_RoamingAppData,
+          &FOLDERID_LocalAppDataLow}) {
+        avoid.push_back(KnownFolderPath(*id));
+    }
+    std::wstring real = duplicates::FinalPath(folder);
+    for (const std::wstring& place : avoid) {
+        if (duplicates::IsWithin(folder, place) ||
+            duplicates::IsWithin(real, place)) {
+            ShowMessage(L"DualPane doesn't clean up there",
+                        L"\"" + ShortName(folder, 70) +
+                            L"\" belongs to Windows or your programs, and they "
+                            L"need their files.",
+                        {{0, L"OK"}});
+            return;
+        }
+    }
+    CleanupWindow view;
+    view.scan = std::make_shared<CleanScan>();
+    view.scan->folder = folder;
+    view.scan->recycleBin = duplicates::HasRecycleBin(folder);
+    // Windows and programs expect the folders they made there.
+    view.scan->emptyFolders =
+        !PathIsRootW(folder.c_str()) &&
+        !SamePath(folder, KnownFolderPath(FOLDERID_Profile));
+    view.scan->avoid = {InboxFolder(), JoinPath(folder, L"Archives")};
+    for (int i = 0; i < kPlaceCount; i++) {
+        view.folders[i] = ReadIniString(kPlaces[i].key);
+        view.goes[i] = ReadIniInt(kPlaces[i].ticked, i < 4) != 0;
+        if (!view.folders[i].empty() && view.folders[i] != kLeaveFiles) {
+            view.scan->avoid.push_back(view.folders[i]);
+        }
+    }
+    view.days = std::clamp(ReadIniInt(L"CleanLeaveDays", 7), 0, 365);
+    bool finished = RunFileTask(
+        L"Looking through " + ShortName(FolderTitle(folder), 40), 0,
+        [scan = view.scan](FileTask& task) { ScanForCleanup(*scan, task); },
+        L"Comparing files. Large folders can take a few minutes...");
+    if (!finished) {
+        FocusView(ActivePane());
+        return;
+    }
+    if (view.scan->failed) {
+        ShowMessage(L"Couldn't open the folder",
+                    L"Windows didn't let DualPane look into \"" +
+                        ShortName(folder, 70) + L"\".",
+                    {{0, L"OK"}});
+        return;
+    }
+    if (view.scan->program) {
+        std::fill(std::begin(view.goes), std::end(view.goes), false);
+    }
+    for (int kind = 0; kind < kJunkCount; kind++) {
+        view.open[kind] =
+            std::count_if(view.scan->items.begin(), view.scan->items.end(),
+                          [&](const CleanItem& item) {
+                              return static_cast<int>(item.kind) == kind;
+                          }) <= 3;
+    }
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    LONG height = font.lfHeight;
+    font.lfHeight = height * 11 / 12;
+    view.note = CreateFontIndirectW(&font);
+    font.lfHeight = height;
+    font.lfWeight = FW_SEMIBOLD;
+    view.bold = CreateFontIndirectW(&font);
+    font.lfHeight = height * 5 / 3;
+    view.heading = CreateFontIndirectW(&font);
+
+    g_inboxSort.busy = true;  // Nothing sorts itself meanwhile
+    ListCleanRest(view);
+    while (true) {
+        g_cleanup = &view;
+        bool ok = RunCleanupWindow(view);
+        g_cleanup = nullptr;
+        if (!ok || view.act == CleanAct::Close) {
+            break;
+        }
+        if (view.act == CleanAct::Recycle) {
+            ThrowAway(view);
+        } else {
+            SortTheRest(view);
+        }
+        ListCleanRest(view);
+    }
+    g_inboxSort.busy = false;
+    for (HFONT made : {view.note, view.bold, view.heading}) {
+        DeleteObject(made);
+    }
+    CheckInbox(true);
+    FocusView(ActivePane());
+}
+
+void ShowOpenFolderCleanup() {
+    std::wstring folder = TerminalFolder(ActivePane());
+    if (folder.empty()) {
+        ShowMessage(L"Open a folder first",
+                    L"DualPane cleans up the folder that is open in the active "
+                    L"pane.",
+                    {{0, L"OK"}});
+        return;
+    }
+    ShowCleanup(folder);
+}
+
+void AddCleanupMenu(HMENU menu, const std::vector<std::wstring>& paths) {
+    if (paths.size() == 1 && IsFolderPath(paths[0])) {
+        AddCompactCommand(menu, kCleanupThis, L"Clean up folder", kGlyphBroom);
+    }
+}
+
+bool HandleCleanupCommand(UINT command, const std::vector<std::wstring>& paths) {
+    if (command != kCleanupThis || paths.empty()) {
+        return false;
+    }
+    ShowCleanup(paths[0]);
+    return true;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -46057,6 +47749,7 @@ bool RegisterClasses() {
           {+kUpdatesClass, &UpdatesProc, UINT{0}},
           {+kHistoryClass, &HistoryProc, UINT{0}},
           {+kHistoryListClass, &HistoryListProc, UINT{0}},
+          {+kCleanupClass, &CleanupProc, UINT{CS_DROPSHADOW}},
           {+kSortNoteClass, &SortNoteProc, UINT{CS_DROPSHADOW}},
           {+kSortPopupClass, &SortPopupProc, UINT{CS_DROPSHADOW}}}) {
         WNDCLASSEXW sorting = {sizeof(sorting)};

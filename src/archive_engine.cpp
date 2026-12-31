@@ -682,6 +682,11 @@ void SevenZipReader::ReadEntries(const std::wstring& path) {
         if (archive_->GetProperty(i, kpidSize, &size) == S_OK) {
             entry.sizeKnown = size.Number(entry.size);
         }
+        Value crc;
+        if (archive_->GetProperty(i, kpidCRC, &crc) == S_OK && crc.vt == VT_UI4) {
+            entry.crcKnown = true;
+            entry.crc = crc.ulVal;
+        }
         Value time;
         if (archive_->GetProperty(i, kpidMTime, &time) == S_OK &&
             time.vt == VT_FILETIME) {

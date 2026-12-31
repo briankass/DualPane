@@ -270,6 +270,8 @@ struct Entry {
     bool encrypted = false;
     bool sizeKnown = false;
     uint64_t size = 0;
+    bool crcKnown = false;
+    uint32_t crc = 0;        // Of what's in it (CRC-32)
     uint64_t modified = 0;   // As a FILETIME; 0 if it isn't known
     uint32_t attributes = 0;
 };

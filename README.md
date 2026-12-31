@@ -315,7 +315,8 @@ DualPane draws one that looks and works the same way:
 * **The file itself:** Copy as path (Ctrl+Shift+C), **NanaZip** (when it's
   installed), [Compress to ZIP or 7z](#making-archives), Add to Favorites (folders) and **File tools** or **Folder
   tools**: [Checksum and compare](#checksums-and-comparing-files), [What's
-  using this file?](#whats-using-this-file), [Find
+  using this file?](#whats-using-this-file), [Clean up
+  folder](#cleaning-up-a-folder), [Find
   copies](#finding-duplicate-files), [Folder size](#folder-sizes), [Find
   similar photos](#finding-similar-photos) and [Sort photos by
   date](#sorting-photos-by-date).
@@ -335,7 +336,8 @@ folder:
 * **View**, **Sort by** and **Group by**, with the same choices as the pane's
   buttons.
 * **New:** Windows' own list, such as a text document or a Word file.
-* [Open in Terminal](#terminal), [Folder sizes](#folder-sizes), [Find
+* [Open in Terminal](#terminal), [Clean up folder](#cleaning-up-a-folder),
+  [Folder sizes](#folder-sizes), [Find
   duplicates](#finding-duplicate-files), [Find similar
   photos](#finding-similar-photos), [Sort photos by
   date](#sorting-photos-by-date), Copy folder path, Add to Favorites and
@@ -791,6 +793,42 @@ them.
   empty files, and files that are only online (OneDrive), which it would have
   to download. Two names for the same file on disk (hard links) don't count as
   duplicates.
+
+## Cleaning up a folder
+
+**⋯ > Clean up folder** tidies the open folder, such as Downloads. You can also
+right-click an empty spot in it, or another folder (**Folder tools > Clean up
+folder**). It only looks at what's right in the folder, not inside the folders
+in it.
+
+**1. Throw away** lists what you may not need anymore. Untick what you want to
+keep; the blue button moves the rest to the Recycle Bin.
+
+* **ZIP files you already unpacked** (7z, RAR and TAR too, if they have
+  checksums): only if every file in them is in the folder next to them, with the
+  same contents.
+* **The same file twice**, compared by what's in the files. The one without
+  "(1)" or "Copy" in its name stays, or else the one with the shorter name.
+* **Old installers**: setup programs that have been there for over a month.
+  Programs that run as they are, such as DualPane, aren't listed.
+* **Empty folders and unfinished downloads**: folders without a single file, and
+  downloads that stopped over a week ago.
+* **Large and old**: over 100 MB and there for over 6 months. These are never
+  ticked for you.
+
+**2. Sort the rest** moves pictures, videos, music and documents to your own
+folders for those, and archives to a folder "Archives" if you tick that. Click
+where files go to choose another folder, or to leave them where they are. Files
+from the last 7 days stay; you can change that too.
+
+* Nothing changes until you click a blue button, and [History](#history) can undo
+  both steps.
+* DualPane checks everything again right before it removes anything.
+* It leaves hidden files, files that are only online (OneDrive), and your Quick
+  Share folder alone, and refuses folders that belong to Windows or programs. If
+  a folder looks like a program's or a project's, nothing is ticked for you.
+* On network drives and USB sticks there's no Recycle Bin. Nothing is ticked
+  there, and DualPane asks before it deletes anything for good.
 
 ## Folder sizes
 
