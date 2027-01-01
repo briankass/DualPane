@@ -46,6 +46,7 @@ cat > config/qpdf/qpdf-config.h <<'CONFIG'
 #define SIZEOF_SIZE_T 8
 CONFIG
 
+# For -fno-ipa-ra, see 7zip.sh.
 # Everything but the JPEG part and what OpenSSL and GnuTLS are for.
 ls source/libqpdf/*.cc source/libqpdf/*.c zlib/*.c "$tools/no_jpeg.cc" |
   grep -v -e /Pl_DCT.cc -e _openssl.cc -e _gnutls.cc -e /qpdf-c.cc \
@@ -53,7 +54,7 @@ ls source/libqpdf/*.cc source/libqpdf/*.c zlib/*.c "$tools/no_jpeg.cc" |
 xargs -P "$(nproc)" -I{} sh -c '
   file="{}"
   object="objects/$(basename "$file").o"
-  common="-O2 -w -ffunction-sections -fdata-sections -DQPDF_DISABLE_QTC=1 \
+  common="-O2 -fno-ipa-ra -w -ffunction-sections -fdata-sections -DQPDF_DISABLE_QTC=1 \
     -Iconfig -Isource/include -Isource/libqpdf -Izlib"
   case "$file" in
     *.c) x86_64-w64-mingw32-gcc-posix $common -c "$file" -o "$object" ;;

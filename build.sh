@@ -6,12 +6,13 @@ cd "$(dirname "$0")"
 mkdir -p build
 sh tools/7zip.sh
 sh tools/qpdf.sh
-flags="-std=c++20 -O2 -Wall -municode \
+# For -fno-ipa-ra, see tools/7zip.sh.
+flags="-std=c++20 -O2 -fno-ipa-ra -Wall -municode \
   -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006"
 x86_64-w64-mingw32-windres src/dualpane.rc -O coff -o build/resources.o
 x86_64-w64-mingw32-g++-posix $flags -Ibuild/7zip/source/CPP \
   -c src/archive_engine.cpp -o build/archive_engine.o
-x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -Wall -DQPDF_DISABLE_QTC=1 \
+x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -fno-ipa-ra -Wall -DQPDF_DISABLE_QTC=1 \
   -Ibuild/qpdf/source/include -Itools/qpdf \
   -c src/pdf_engine.cpp -o build/pdf_engine.o
 # 7-Zip's formats add themselves to a list when the program starts, so all of
