@@ -311,7 +311,8 @@ DualPane draws one that looks and works the same way:
   other (photos; the menu stays open, so you can turn a photo twice), [Trim or
   edit video](#trimming-and-editing-videos), [Join
   videos](#joining-videos), [Resize picture](#resizing-pictures), [Convert
-  to](#converting-files) and Set as desktop background.
+  to](#converting-files), [Combine PDFs, Edit PDF pages and Make a
+  PDF](#pdf-pages) and Set as desktop background.
 * **The file itself:** Copy as path (Ctrl+Shift+C), **NanaZip** (when it's
   installed), [Compress to ZIP or 7z](#making-archives), Add to Favorites (folders) and **File tools** or **Folder
   tools**: [Checksum and compare](#checksums-and-comparing-files), [What's
@@ -595,6 +596,39 @@ too, so Windows still warns you about programs.
 Opening and making archives uses parts of [7-Zip](https://www.7-zip.org) by Igor Pavlov,
 which are licensed under the GNU LGPL and the unRAR license restriction (see
 `7-Zip-LICENSE.txt` in the ZIP file).
+
+## PDF pages
+
+Right-click PDFs or pictures. The menu shows the choice that fits:
+
+* **Combine PDFs**, with several PDFs selected, or **Combine into a PDF** if
+  there are pictures too. Every page is shown, grouped by file. Drag a file by
+  its bar, or a single page, to change the order.
+* **Edit PDF pages**, with one PDF: change the order, rotate or remove pages,
+  or add another PDF or pictures.
+* **Make a PDF**, with pictures: one page for each.
+
+Click pages to pick them; Shift+click picks all up to there. Then you can
+rotate, remove or drag them together, or save just those as a new PDF. **Undo**
+(Ctrl+Z) takes back the last change. With the keyboard, the arrow keys go from
+page to page, Space picks one, Ctrl+Left and Ctrl+Right move it, and Delete
+removes it.
+
+* The new PDF is put next to the first file, and your files stay as they are.
+  For one PDF, the arrow next to **Save a copy** can replace the original
+  instead; the old one goes to the Recycle Bin. New PDFs are in the
+  [history](#history), so you can undo them.
+* Pages are copied as they are: text stays sharp and searchable, and photos in
+  JPEG format aren't compressed again. Where a photo was taken isn't copied
+  into the PDF.
+* If a PDF has a password, DualPane asks for it. The new PDF gets it too.
+* A signed PDF isn't signed anymore after its pages have changed. DualPane tells
+  you first.
+* You can't change the words on a page.
+
+The pages are drawn by the PDF reader in Windows, and nothing leaves your PC.
+Making PDFs uses parts of [qpdf](https://qpdf.org) (Apache License 2.0) and
+[zlib](https://zlib.net) (see `qpdf-LICENSE.txt` in the ZIP file).
 
 ## Converting files
 
@@ -964,9 +998,10 @@ You can also start it with folders: `DualPane.exe "C:\Left folder" "D:\Right fol
 
 ## Building
 
-DualPane is written in C++. The only thing it needs beyond Windows itself is
-7-Zip's source code, to open archives: the build gets a fixed version of it from
-GitHub the first time and builds it into the program. (The release workflow also
+DualPane is written in C++. The only things it needs beyond Windows itself are the
+source code of 7-Zip, to open archives, and of qpdf and zlib, to make PDFs: the
+build gets a fixed version of them from GitHub the first time and builds them
+into the program. (The release workflow also
 downloads FFmpeg's Windows build to ship alongside it.)
 
 On Linux, or on Windows with [MSYS2](https://www.msys2.org/), install the
@@ -974,7 +1009,7 @@ MinGW-w64 toolchain and run `./build.sh`. The result is
 `build/DualPane.exe`.
 
 The programs in `tests` check finding and closing programs, finding
-duplicates, adding up folder sizes and opening archives. They need a real Windows PC, so the Test workflow on GitHub runs
+duplicates, adding up folder sizes, opening archives and making PDFs. They need a real Windows PC, so the Test workflow on GitHub runs
 them.
 
 To redraw the icon (needs Python with Pillow):

@@ -50,6 +50,9 @@
 #include "archive_engine.h"
 #include "history.h"
 #include "inbox_sort.h"
+#include "pdf_engine.h"
+#include "pdf_pages.h"
+#include "pdf_pictures.h"
 #include "photo_dates.h"
 #include "picture_text.h"
 #include "share_files.h"
@@ -10332,6 +10335,9 @@ void AddLocksMenu(HMENU menu, const std::vector<std::wstring>& paths);
 bool HandleLocksCommand(UINT command, const std::vector<std::wstring>& paths);
 void AddSizesMenu(HMENU menu, const std::vector<std::wstring>& paths);
 void AddCleanupMenu(HMENU menu, const std::vector<std::wstring>& paths);
+constexpr UINT kPdfTools = 0x7781;
+void AddPdfMenu(HMENU menu, const std::vector<std::wstring>& files);
+bool HandlePdfCommand(UINT command, const std::vector<std::wstring>& files);
 bool HandleCleanupCommand(UINT command, const std::vector<std::wstring>& paths);
 void ShowCleanup(const std::wstring& folder);
 bool HandleSizesCommand(UINT command,
@@ -12134,6 +12140,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
     bool onlyFiles = filePaths.size() == count;
     if (onlyFiles) {
         AddTrimMenu(menu, filePaths);
+        AddPdfMenu(menu, filePaths);
     }
     AddResizeMenu(menu, filePaths);
     if (HMENU convert = BuildConvertMenu(filePaths)) {
@@ -12226,6 +12233,7 @@ bool ShowCompactMenu(Pane* pane, HWND source, LPARAM lParam) {
         HandleDuplicatesCommand(command, pane, allPaths) ||
         HandleSizesCommand(command, pane, allPaths) ||
         HandleCleanupCommand(command, allPaths) ||
+        HandlePdfCommand(command, filePaths) ||
         HandleSimilarCommand(command, pane, allPaths) ||
         HandlePhotosCommand(command, pane, allPaths) ||
         HandleTerminalCommand(command, firstPath)) {
@@ -22842,6 +22850,7 @@ constexpr WCHAR kUpdatesClass[] = L"DualPaneUpdates";
 constexpr WCHAR kHistoryClass[] = L"DualPaneHistory";
 constexpr WCHAR kHistoryListClass[] = L"DualPaneHistoryList";
 constexpr WCHAR kCleanupClass[] = L"DualPaneCleanup";
+constexpr WCHAR kPdfClass[] = L"DualPanePdf";
 constexpr WCHAR kSortNoteClass[] = L"DualPaneSortNote";
 
 using inboxsort::Group;
@@ -25201,6 +25210,7 @@ std::wstring HistoryTitle(const history::Entry& entry) {
         case history::Kind::Compressed: return L"Made " + what;
         case history::Kind::SortedPhotos: return L"Sorted " + what + L" by date";
         case history::Kind::SortedFolder: return L"Sorted " + what + L" into folders";
+        case history::Kind::MadePdf: return L"Made a PDF";
         default: return L"Sorted " + what + L" from your phone";
     }
 }
@@ -26123,6 +26133,7 @@ void PaintHistoryList(HDC dc, const RECT& rc) {
                 case history::Kind::Compressed: glyph = kGlyphCompress; break;
                 case history::Kind::SortedPhotos: glyph = kGlyphCalendar; break;
                 case history::Kind::SortedFolder: glyph = kGlyphMove; break;
+                case history::Kind::MadePdf: glyph = 0xE8A5; break;
                 default: break;
             }
             DrawGlyph(dc, glyph, g.iconFont,
@@ -37791,6 +37802,2013 @@ bool CompressPaths(Pane* pane, const std::vector<std::wstring>& paths) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// PDF pages
+//
+// A window with the pages of one or more PDFs, and pictures that become pages:
+// to put them in another order, turn them, take some out, and save that as a
+// new PDF. pdf_engine.cpp makes it; Windows draws the small pages.
+
+constexpr UINT kPdfPicture = WM_APP + 86;
+constexpr UINT_PTR kPdfScrollTimer = 1;
+
+bool IsPdf(const std::wstring& path) {
+    return _wcsicmp(PathFindExtensionW(path.c_str()), L".pdf") == 0;
+}
+
+struct PdfSource {
+    duplicates::Item file;
+    std::wstring name;
+    std::wstring password;
+    bool picture = false;
+    bool encrypted = false;
+    bool isSigned = false;
+    std::vector<pdf::Size> pages;
+};
+
+// Draws the small pages in the background, the ones that are on the screen
+// first.
+class PdfPainter {
+   public:
+    struct Want {
+        int source = 0;
+        int page = 0;
+        std::wstring path;
+        std::wstring password;
+        bool picture = false;
+    };
+    struct Ready {
+        int source = 0;
+        int page = 0;
+        HBITMAP bitmap = nullptr;  // None if Windows can't draw it
+    };
+
+    ~PdfPainter() {
+        Stop();
+        for (const Ready& one : Take()) {
+            DeleteObject(one.bitmap);
+        }
+    }
+
+    void Ask(std::vector<Want> wanted, int side, HWND window) {
+        {
+            std::lock_guard lock(mutex_);
+            std::erase_if(wanted, [this](const Want& want) {
+                auto same = [&](const auto& other) {
+                    return other.source == want.source && other.page == want.page;
+                };
+                return (busy_ && same(now_)) ||
+                       std::any_of(ready_.begin(), ready_.end(), same);
+            });
+            wanted_ = std::move(wanted);
+            side_ = side;
+            window_ = window;
+            if (wanted_.empty()) {
+                return;
+            }
+            if (!thread_.joinable()) {
+                stop_ = false;
+                thread_ = std::thread([this] { Run(); });
+            }
+        }
+        changed_.notify_one();
+    }
+
+    std::vector<Ready> Take() {
+        std::lock_guard lock(mutex_);
+        return std::exchange(ready_, {});
+    }
+
+    // Also lets go of the files.
+    void Stop() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+            wanted_.clear();
+        }
+        changed_.notify_one();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+   private:
+    void Run() {
+        HRESULT started = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            ComPtr<IWICImagingFactory> factory;
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                             IID_PPV_ARGS(factory.Put()));
+            std::unique_ptr<pdfpictures::Document> document;
+            int open = -1;
+            auto cancelled = [this] { return stop_.load(); };
+            while (true) {
+                Want want;
+                int side = 0;
+                {
+                    std::unique_lock lock(mutex_);
+                    changed_.wait(lock, [this] { return stop_ || !wanted_.empty(); });
+                    if (stop_) {
+                        break;
+                    }
+                    want = wanted_.front();
+                    wanted_.erase(wanted_.begin());
+                    side = side_;
+                    now_ = want;
+                    busy_ = true;
+                }
+                Ready one{want.source, want.page};
+                if (want.picture) {
+                    one.bitmap = ReadPhotoBitmap(want.path, side);
+                } else if (factory) {
+                    if (open != want.source) {
+                        document = std::make_unique<pdfpictures::Document>();
+                        if (FAILED(document->Load(want.path, want.password,
+                                                  cancelled)) &&
+                            !stop_) {
+                            // Windows can't read every kind of lock.
+                            std::string bytes;
+                            if (pdf::Unlock(Narrow(want.path), Narrow(want.password),
+                                            bytes) == pdf::Status::Ok) {
+                                document->Load(bytes, cancelled);
+                            }
+                        }
+                        open = want.source;
+                    }
+                    one.bitmap =
+                        document->Draw(factory.Get(), want.page, side, cancelled);
+                }
+                std::lock_guard lock(mutex_);
+                busy_ = false;
+                if (stop_) {
+                    DeleteObject(one.bitmap);
+                    break;
+                }
+                ready_.push_back(one);
+                PostMessageW(window_, kPdfPicture, 0, 0);
+            }
+        }
+        if (SUCCEEDED(started)) {
+            CoUninitialize();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::thread thread_;
+    std::atomic<bool> stop_{false};
+    std::vector<Want> wanted_;
+    Want now_;  // Being drawn, while busy_
+    bool busy_ = false;
+    std::vector<Ready> ready_;
+    int side_ = 0;
+    HWND window_ = nullptr;
+};
+
+enum class PdfAct { Close, Add, Name, SaveAll, SavePicked, SaveCopy, Replace };
+
+enum PdfPartId {
+    PDF_NONE,
+    PDF_CLOSE,
+    PDF_ADD,
+    PDF_LEFT,
+    PDF_RIGHT,
+    PDF_REMOVE,
+    PDF_UNDO,
+    PDF_ALL,
+    PDF_GROUP,
+    PDF_PAGE,
+    PDF_NAME,
+    PDF_PICKED,
+    PDF_GO,
+    PDF_MORE,
+};
+
+struct PdfPart {
+    RECT rect = {};
+    int id = PDF_NONE;
+    int index = 0;
+    bool scrolls = false;
+
+    bool Is(const PdfPart& other) const {
+        return id == other.id && index == other.index;
+    }
+};
+
+struct PdfWindow {
+    HWND window = nullptr;
+    bool done = false;
+    PdfAct act = PdfAct::Close;
+    std::vector<PdfSource> sources;
+    pdfpages::Layout layout;
+    std::vector<pdfpages::Layout> undo;
+    bool combine = false;  // Otherwise it's about the pages of the first one
+    std::wstring name;     // Of the new PDF
+    std::wstring said;     // What was done, for the line under the name
+
+    std::map<std::pair<int, int>, HBITMAP> pictures;
+    std::vector<RECT> solid;  // Where pages are drawn
+    PdfPainter painter;
+
+    std::vector<PdfPart> parts;  // In the order of the Tab key
+    PdfPart hot;
+    PdfPart focus;
+    bool showFocus = false;
+    int lastPicked = -1;
+    int columns = 1;
+    RECT body = {};
+    int scroll = 0;
+    int contents = 0;
+    std::vector<RECT> cards;  // Of the groups
+    std::vector<RECT> cells;  // Of all pages; empty ones aren't shown
+
+    // Dragging pages or a whole file
+    PdfPart pressed;
+    POINT pressedAt = {};
+    POINT mouse = {};
+    bool dragging = false;
+    size_t dropGroup = 0;
+    size_t dropIndex = 0;
+
+    RECT place = {};
+    HFONT bold = nullptr;
+    HFONT heading = nullptr;
+    HFONT note = nullptr;
+    MenuBack back;
+    bool clear = false;
+};
+PdfWindow* g_pdf = nullptr;
+
+int PdfSide() { return S(128); }
+
+COLORREF PdfColor(int source) {
+    static const COLORREF dark[] = {RGB(76, 194, 255), RGB(255, 178, 122),
+                                    RGB(127, 224, 200), RGB(201, 167, 255),
+                                    RGB(255, 210, 98), RGB(255, 145, 160)};
+    static const COLORREF light[] = {RGB(0, 103, 192), RGB(190, 90, 20),
+                                     RGB(0, 128, 100), RGB(120, 70, 190),
+                                     RGB(150, 110, 0), RGB(190, 40, 70)};
+    return (g.dark ? dark : light)[source % 6];
+}
+
+// A copy of a picture that's turned.
+HBITMAP TurnBitmap(HBITMAP bitmap, int degrees) {
+    BITMAP about = {};
+    if (!GetObjectW(bitmap, sizeof(about), &about)) {
+        return nullptr;
+    }
+    int width = about.bmWidth;
+    int height = about.bmHeight;
+    std::vector<DWORD> from(static_cast<size_t>(width) * height);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;  // From the top down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    HDC screen = GetDC(nullptr);
+    bool read = GetDIBits(screen, bitmap, 0, height, from.data(), &info,
+                          DIB_RGB_COLORS) == height;
+    ReleaseDC(nullptr, screen);
+    if (!read) {
+        return nullptr;
+    }
+    bool side = degrees % 180 != 0;
+    DWORD* to = nullptr;
+    HBITMAP turned = MakePixels(side ? height : width, side ? width : height, to);
+    if (!turned) {
+        return nullptr;
+    }
+    for (int y = 0; y < height; y++) {
+        const DWORD* row = from.data() + static_cast<size_t>(y) * width;
+        for (int x = 0; x < width; x++) {
+            size_t at = degrees == 90    ? size_t(x) * height + (height - 1 - y)
+                        : degrees == 180 ? size_t(height - 1 - y) * width +
+                                               (width - 1 - x)
+                        : degrees == 270 ? size_t(width - 1 - x) * height + y
+                                         : size_t(y) * width + x;
+            to[at] = row[x];
+        }
+    }
+    return turned;
+}
+
+// How large a page is drawn, before it's turned.
+SIZE PdfPageSize(const PdfWindow& view, const pdfpages::Page& page) {
+    double width = 3;
+    double height = 4;
+    auto found = view.pictures.find({page.source, page.page});
+    BITMAP about = {};
+    if (found != view.pictures.end() && found->second &&
+        GetObjectW(found->second, sizeof(about), &about)) {
+        width = about.bmWidth;
+        height = about.bmHeight;
+    } else if (!view.sources[page.source].picture) {
+        const pdf::Size& size = view.sources[page.source].pages[page.page];
+        width = size.width;
+        height = size.height;
+    }
+    double scale = PdfSide() / std::max(width, height);
+    return {std::max(1L, std::lround(width * scale)),
+            std::max(1L, std::lround(height * scale))};
+}
+
+void DrawPdfPage(HDC dc, PdfWindow& view, const pdfpages::Page& page, int middleX,
+                 int middleY, const RECT& within) {
+    SIZE size = PdfPageSize(view, page);
+    if (page.turn % 180) {
+        std::swap(size.cx, size.cy);
+    }
+    RECT rc = {middleX - size.cx / 2, middleY - size.cy / 2, 0, 0};
+    rc.right = rc.left + size.cx;
+    rc.bottom = rc.top + size.cy;
+    HBRUSH paper = CreateSolidBrush(RGB(253, 253, 251));
+    FillRect(dc, &rc, paper);
+    DeleteObject(paper);
+    auto found = view.pictures.find({page.source, page.page});
+    if (found != view.pictures.end() && found->second) {
+        HBITMAP turned = page.turn ? TurnBitmap(found->second, page.turn) : nullptr;
+        HBITMAP bitmap = turned ? turned : found->second;
+        BITMAP about = {};
+        GetObjectW(bitmap, sizeof(about), &about);
+        HDC memory = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        if (about.bmWidth == size.cx && about.bmHeight == size.cy) {
+            BitBlt(dc, rc.left, rc.top, size.cx, size.cy, memory, 0, 0, SRCCOPY);
+        } else {
+            SetStretchBltMode(dc, HALFTONE);
+            StretchBlt(dc, rc.left, rc.top, size.cx, size.cy, memory, 0, 0,
+                       about.bmWidth, about.bmHeight, SRCCOPY);
+        }
+        SelectObject(memory, old);
+        DeleteDC(memory);
+        if (turned) {
+            DeleteObject(turned);
+        }
+    } else if (found != view.pictures.end()) {
+        DrawGlyph(dc, view.sources[page.source].picture ? kGlyphPicture
+                                                        : kGlyphDocument,
+                  g.iconFont, rc, RGB(120, 124, 130));
+    }
+    HBRUSH edge = CreateSolidBrush(RGB(150, 154, 160));
+    FrameRect(dc, &rc, edge);
+    DeleteObject(edge);
+    if (IntersectRect(&rc, &rc, &within)) {
+        view.solid.push_back(rc);
+    }
+}
+
+std::wstring PdfTitle(const PdfWindow& view) {
+    if (!view.combine) {
+        return view.sources[0].name;
+    }
+    std::set<int> used;
+    bool pictures = true;
+    for (const pdfpages::Page& page : pdfpages::Pages(view.layout)) {
+        used.insert(page.source);
+        pictures &= view.sources[page.source].picture;
+    }
+    return pictures           ? L"Make a PDF"
+           : used.size() == 1 ? L"Combine PDFs"
+                              : L"Combine " + std::to_wstring(used.size()) +
+                                    (std::all_of(used.begin(), used.end(),
+                                                 [&](int source) {
+                                                     return !view.sources[source]
+                                                                 .picture;
+                                                 })
+                                         ? L" PDFs"
+                                         : L" files");
+}
+
+std::wstring PdfSubtitle(const PdfWindow& view) {
+    if (!view.said.empty()) {
+        return view.said;
+    }
+    std::wstring text =
+        CountLarge(pdfpages::Count(view.layout), L"page", L"pages") + L". ";
+    for (const pdfpages::Page& page : pdfpages::Pages(view.layout)) {
+        const PdfSource& source = view.sources[page.source];
+        if (source.isSigned) {
+            return text + L"\"" + ShortName(source.name, 40) +
+                   L"\" is signed. A new PDF made from it isn't.";
+        }
+    }
+    for (const pdfpages::Page& page : pdfpages::Pages(view.layout)) {
+        const PdfSource& source = view.sources[page.source];
+        if (!source.password.empty()) {
+            return text + L"The new PDF gets the password of \"" +
+                   ShortName(source.name, 40) + L"\".";
+        }
+    }
+    return text + (view.layout.groups.size() > 1
+                       ? L"Drag a file or a single page to change the order."
+                       : L"Drag pages to change their order.");
+}
+
+std::wstring PdfGroupName(const PdfWindow& view, const pdfpages::Group& group) {
+    return view.sources[group.source].picture && group.pages.size() > 1
+               ? L"Pictures"
+               : view.sources[group.source].name;
+}
+
+bool PdfChanged(const PdfWindow& view) { return !view.undo.empty(); }
+
+// Draws the window, and notes where everything is.
+void DrawPdfWindow(HDC dc, const RECT& rc) {
+    PdfWindow& view = *g_pdf;
+    view.parts.clear();
+    view.solid.clear();
+    view.cards.clear();
+    view.cells.clear();
+    SetBkMode(dc, TRANSPARENT);
+    const UINT line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    const COLORREF subtle = MenuSubtle();
+    const COLORREF blue = g.colors.accent;
+    auto text = [&](const std::wstring& what, RECT where, HFONT font,
+                    COLORREF color, UINT align = DT_LEFT) {
+        SelectObject(dc, font);
+        SetTextColor(dc, color);
+        DrawTextW(dc, what.c_str(), -1, &where, align | line);
+    };
+    auto widthOf = [&](const std::wstring& what, HFONT font) {
+        SIZE size = {};
+        SelectObject(dc, font);
+        GetTextExtentPoint32W(dc, what.c_str(), static_cast<int>(what.size()),
+                              &size);
+        return static_cast<int>(size.cx);
+    };
+    auto part = [&](const RECT& where, int id, int index, bool scrolls = false) {
+        view.parts.push_back({where, id, index, scrolls});
+        return !view.dragging && view.hot.Is(view.parts.back());
+    };
+    auto frame = [&](const RECT& where, int round, COLORREF color, int thick) {
+        HPEN pen = CreatePen(PS_SOLID, thick, color);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, where.left, where.top, where.right, where.bottom, round * 2,
+                  round * 2);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    };
+    auto outline = [&](const RECT& where, int id, int index, int round) {
+        if (view.showFocus && view.focus.id == id && view.focus.index == index) {
+            frame(where, round, g.colors.text, std::max(1, S(2)));
+        }
+    };
+    // Returns where it ends. `right` puts it in front of `x` instead.
+    auto button = [&](int x, int top, WCHAR glyph, const std::wstring& label, int id,
+                      bool primary, bool enabled, bool right = false) {
+        HFONT font = primary ? view.bold : g.textFont;
+        int width = widthOf(label, font) + (glyph ? S(26) : 0) + S(26);
+        RECT where = {right ? x - width : x, top, right ? x : x + width,
+                      top + S(34)};
+        bool hot = enabled && part(where, id, 0);
+        COLORREF color = g.colors.text;
+        if (primary && enabled) {
+            FillRoundRect(dc, where,
+                          hot ? MixColors(blue, g.colors.bar, 0.12) : blue);
+            color = g.colors.onAccent;
+        } else {
+            ShadeRound(dc, where, !enabled ? 0.04 : hot ? 0.16 : 0.09, S(4));
+            color = enabled ? color : MixColors(subtle, g.colors.bar, 0.45);
+        }
+        int left = where.left + S(13);
+        if (glyph) {
+            RECT icon = {left, where.top, left + S(18), where.bottom};
+            DrawGlyph(dc, glyph, g.iconFont, icon, color);
+            if (id == PDF_LEFT) {  // The same arrow, the other way round
+                HDC memory = CreateCompatibleDC(dc);
+                int wide = icon.right - icon.left;
+                int tall = icon.bottom - icon.top;
+                HBITMAP copy = CreateCompatibleBitmap(dc, wide, tall);
+                HGDIOBJ old = SelectObject(memory, copy);
+                BitBlt(memory, 0, 0, wide, tall, dc, icon.left, icon.top, SRCCOPY);
+                StretchBlt(dc, icon.right - 1, icon.top, -wide, tall, memory, 0, 0,
+                           wide, tall, SRCCOPY);
+                SelectObject(memory, old);
+                DeleteObject(copy);
+                DeleteDC(memory);
+            }
+            left += S(26);
+        }
+        text(label, {left, where.top, where.right, where.bottom}, font, color);
+        outline(where, id, 0, S(4));
+        return right ? where.left : where.right;
+    };
+
+    const int margin = S(24);
+    const size_t pages = pdfpages::Count(view.layout);
+    const size_t picked = pdfpages::CountPicked(view.layout);
+    DrawGlyph(dc, kGlyphDocument, g.iconFont, {S(16), S(8), S(36), S(38)}, blue);
+    text(L"PDF pages", {S(44), S(8), rc.right - S(60), S(38)}, g.textFont,
+         g.colors.text);
+    RECT close = {rc.right - S(44), S(8), rc.right - S(10), S(38)};
+    if (part(close, PDF_CLOSE, 0)) {
+        ShadeRound(dc, close, 0.12, S(4));
+    }
+    DrawGlyph(dc, kGlyphClose, g.iconFont, close, g.colors.text);
+    outline(close, PDF_CLOSE, 0, S(4));
+    text(PdfTitle(view), {margin, S(42), rc.right - margin, S(76)}, view.heading,
+         g.colors.text);
+    text(PdfSubtitle(view), {margin, S(76), rc.right - margin, S(100)}, g.textFont,
+         subtle);
+
+    // The tools
+    int top = S(110);
+    bool some = picked > 0;
+    int x = button(margin, top, kGlyphAdd, L"Add PDF or pictures", PDF_ADD, false,
+                   true) +
+            S(8);
+    x = button(x, top, kGlyphTurn, L"Rotate left", PDF_LEFT, false, some) + S(8);
+    x = button(x, top, kGlyphTurn, L"Rotate right", PDF_RIGHT, false, some) + S(8);
+    x = button(x, top, kGlyphDelete,
+               some ? L"Remove " + std::to_wstring(picked) : L"Remove", PDF_REMOVE,
+               false, some && picked < pages) +
+        S(8);
+    x = button(x, top, kGlyphUndo, L"Undo", PDF_UNDO, false, !view.undo.empty()) +
+        S(8);
+    std::wstring all = some ? L"Unpick " + std::to_wstring(picked) : L"Pick all";
+    RECT link = {rc.right - margin - widthOf(all, g.textFont) - S(16), top,
+                 rc.right - margin, top + S(34)};
+    if (part(link, PDF_ALL, 0)) {
+        ShadeRound(dc, link, 0.09, S(4));
+    }
+    text(all, link, g.textFont, blue, DT_CENTER);
+    outline(link, PDF_ALL, 0, S(4));
+    if (!some) {
+        text(L"Click pages to pick them", {x, top, link.left - S(8), top + S(34)},
+             g.textFont, subtle, DT_RIGHT);
+    }
+
+    // The bottom
+    int footTop = rc.bottom - S(62);
+    ShadeRound(dc, {0, footTop, rc.right, footTop + std::max(1, S(1))}, 0.10, 0);
+    int at = rc.right - margin;
+    std::wstring note;
+    WCHAR noteGlyph = kGlyphCheck;
+    if (view.combine) {
+        bool pictures = PdfTitle(view) == L"Make a PDF";
+        at = button(at, footTop + S(14), pictures ? kGlyphDocument : kGlyphJoin,
+                    (pictures ? L"Make PDF \x00B7 " : L"Combine \x00B7 ") +
+                        CountLarge(pages, L"page", L"pages"),
+                    PDF_GO, true, true, true) -
+             S(10);
+        RECT box = {std::max<int>(at - S(320), S(330)), footTop + S(14), at,
+                    footTop + S(48)};
+        ShadeRound(dc, box, part(box, PDF_NAME, 0) ? 0.14 : 0.07, S(4));
+        text(view.name, {box.left + S(12), box.top, box.right - S(34), box.bottom},
+             g.textFont, g.colors.text);
+        DrawGlyph(dc, kGlyphRename, g.iconFont,
+                  {box.right - S(32), box.top, box.right - S(8), box.bottom}, subtle);
+        outline(box, PDF_NAME, 0, S(4));
+        int wide = widthOf(L"Save as", g.textFont);
+        text(L"Save as", {box.left - S(10) - wide, box.top, box.left - S(8),
+                          box.bottom},
+             g.textFont, subtle);
+        at = box.left - S(20) - wide;
+        note = L"Your files stay as they are";
+    } else {
+        bool changed = PdfChanged(view);
+        RECT more = {at - S(30), footTop + S(14), at, footTop + S(48)};
+        int width = widthOf(L"Save a copy", view.bold) + S(26) + S(22);
+        RECT go = {more.left - width, more.top, more.left, more.bottom};
+        RECT both = {go.left, go.top, more.right, go.bottom};
+        bool hotGo = changed && part(go, PDF_GO, 0);
+        bool hotMore = changed && part(more, PDF_MORE, 0);
+        COLORREF color = changed ? g.colors.onAccent
+                                 : MixColors(subtle, g.colors.bar, 0.45);
+        if (changed) {
+            FillRoundRect(dc, both, blue);
+            if (hotGo || hotMore) {
+                FillRoundRect(dc, hotGo ? go : more,
+                              MixColors(blue, g.colors.bar, 0.12));
+            }
+        } else {
+            ShadeRound(dc, both, 0.04, S(4));
+        }
+        DrawGlyph(dc, kGlyphCopy, g.iconFont,
+                  {go.left + S(13), go.top, go.left + S(31), go.bottom}, color);
+        text(L"Save a copy", {go.left + S(39), go.top, go.right, go.bottom},
+             view.bold, color);
+        DrawGlyph(dc, kGlyphChevronDown, g.smallIconFont, more, color);
+        outline(go, PDF_GO, 0, S(4));
+        outline(more, PDF_MORE, 0, S(4));
+        at = button(go.left - S(10), footTop + S(14), kGlyphExtract,
+                    picked > 1 ? L"Save the " + std::to_wstring(picked) +
+                                     L" picked as a new PDF"
+                    : picked   ? std::wstring(L"Save the picked page as a new PDF")
+                               : std::wstring(L"Save picked pages as a new PDF"),
+                    PDF_PICKED, false, some, true) -
+             S(12);
+        note = changed ? L"Not saved yet" : L"The original stays as it is";
+        noteGlyph = changed ? kGlyphRename : kGlyphCheck;
+    }
+    DrawGlyph(dc, noteGlyph, g.iconFont, {margin, footTop, margin + S(20), rc.bottom},
+              subtle);
+    text(note, {margin + S(30), footTop, at, rc.bottom}, g.textFont, subtle);
+
+    // The pages
+    view.body = {0, top + S(44), rc.right, footTop};
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, 0, view.body.top, rc.right, view.body.bottom);
+    int y = view.body.top - view.scroll;
+    int start = y;
+    int right = rc.right - margin;
+    const int cellWidth = S(146);
+    const int cellHeight = S(172);
+    const int inside = right - margin - S(16);
+    view.columns = std::max(1, inside / cellWidth);
+    const bool heads = view.layout.groups.size() > 1;
+    size_t number = 0;
+    std::vector<PdfPainter::Want> wanted;
+    auto want = [&](const pdfpages::Page& page) {
+        if (!view.pictures.count({page.source, page.page})) {
+            const PdfSource& source = view.sources[page.source];
+            wanted.push_back({page.source, page.page, source.file.path,
+                              source.password, source.picture});
+        }
+    };
+    for (size_t i = 0; i < view.layout.groups.size(); i++) {
+        const pdfpages::Group& group = view.layout.groups[i];
+        bool open = group.open || !heads;
+        int head = heads ? S(44) : S(8);
+        int rows = (static_cast<int>(group.pages.size()) + view.columns - 1) /
+                   view.columns;
+        RECT card = {margin, y, right,
+                     y + head + (open ? rows * cellHeight + S(8) : 0)};
+        view.cards.push_back(card);
+        RECT shown = card;
+        shown.top = std::max<LONG>(shown.top, view.body.top - S(20));
+        shown.bottom = std::min<LONG>(shown.bottom, view.body.bottom + S(20));
+        if (shown.top < shown.bottom) {
+            ShadeRound(dc, shown, 0.055, S(8));
+        }
+        if (heads) {
+            RECT bar = {card.left, y, card.right, y + head};
+            if (part(bar, PDF_GROUP, static_cast<int>(i), true)) {
+                ShadeRound(dc, bar, 0.05, S(8));
+            }
+            if (bar.bottom > view.body.top && bar.top < view.body.bottom) {
+                int middle = (bar.top + bar.bottom) / 2;
+                DrawGlyph(dc, kGlyphGrip, g.iconFont,
+                          {bar.left + S(8), bar.top, bar.left + S(30), bar.bottom},
+                          subtle);
+                FillRoundRect(dc,
+                              {bar.left + S(36), middle - S(5), bar.left + S(46),
+                               middle + S(5)},
+                              PdfColor(group.source));
+                DrawGlyph(dc, open ? kGlyphChevronUp : kGlyphChevronDown,
+                          g.smallIconFont,
+                          {bar.right - S(36), bar.top, bar.right - S(12), bar.bottom},
+                          subtle);
+                std::wstring count =
+                    CountLarge(group.pages.size(), L"page", L"pages");
+                int wide = widthOf(count, g.textFont) + S(4);
+                text(count, {bar.right - S(46) - wide, bar.top, bar.right - S(46),
+                             bar.bottom},
+                     g.textFont, g.colors.text, DT_RIGHT);
+                text(PdfGroupName(view, group),
+                     {bar.left + S(58), bar.top, bar.right - S(60) - wide,
+                      bar.bottom},
+                     view.bold, g.colors.text);
+                outline(bar, PDF_GROUP, static_cast<int>(i), S(6));
+            }
+        }
+        for (size_t k = 0; k < group.pages.size(); k++, number++) {
+            const pdfpages::Page& page = group.pages[k];
+            if (!open) {
+                view.cells.push_back({});
+                continue;
+            }
+            int column = static_cast<int>(k) % view.columns;
+            RECT cell = {card.left + S(8) + MulDiv(inside, column, view.columns),
+                         y + head + static_cast<int>(k) / view.columns * cellHeight,
+                         card.left + S(8) + MulDiv(inside, column + 1, view.columns),
+                         0};
+            cell.bottom = cell.top + cellHeight;
+            view.cells.push_back(cell);
+            RECT box = {(cell.left + cell.right) / 2 - S(71), cell.top + S(2),
+                        (cell.left + cell.right) / 2 + S(71), cell.bottom - S(2)};
+            bool hot = part(box, PDF_PAGE, static_cast<int>(number), true);
+            if (box.bottom <= view.body.top || box.top >= view.body.bottom) {
+                continue;
+            }
+            want(page);
+            if (page.picked) {
+                ShadeRound(dc, box, hot ? 0.20 : 0.15, S(6));
+                frame(box, S(6), blue, std::max(1, S(2)));
+            } else if (hot) {
+                ShadeRound(dc, box, 0.09, S(6));
+            }
+            DrawPdfPage(dc, view, page, (box.left + box.right) / 2,
+                        box.top + S(7) + PdfSide() / 2, view.body);
+            RECT tick = {box.left + S(6), box.top + S(6), box.left + S(24),
+                         box.top + S(24)};
+            if (page.picked || hot) {
+                FillRoundRect(dc, tick, page.picked ? blue : g.colors.bar);
+                if (page.picked) {
+                    DrawGlyph(dc, kGlyphCheck, g.smallIconFont, tick,
+                              g.colors.onAccent);
+                } else {
+                    frame(tick, S(4), g.colors.text, std::max(1, S(1)));
+                }
+                RECT seen;
+                if (IntersectRect(&seen, &tick, &view.body)) {
+                    view.solid.push_back(seen);
+                }
+            }
+            std::wstring label = std::to_wstring(number + 1);
+            RECT under = {box.left, box.top + PdfSide() + S(12), box.right,
+                          box.bottom - S(4)};
+            text(label, under, g.textFont, page.picked ? g.colors.text : subtle,
+                 DT_CENTER);
+            if (heads && page.source != group.source &&
+                !(view.sources[page.source].picture &&
+                  view.sources[group.source].picture)) {  // From another file
+                int x = (under.left + under.right) / 2 +
+                        widthOf(label, g.textFont) / 2 + S(6);
+                int middle = (under.top + under.bottom) / 2;
+                FillRoundRect(dc, {x, middle - S(4), x + S(8), middle + S(4)},
+                              PdfColor(page.source));
+            }
+            outline(box, PDF_PAGE, static_cast<int>(number), S(6));
+        }
+        y = card.bottom + S(10);
+    }
+
+    // Where it lands
+    if (view.dragging) {
+        HBRUSH mark = CreateSolidBrush(blue);
+        RECT bar = {};
+        if (view.pressed.id == PDF_GROUP) {
+            int edge = view.dropGroup < view.cards.size()
+                           ? view.cards[view.dropGroup].top - S(6)
+                           : view.cards.back().bottom + S(4);
+            edge = std::max<int>(edge, view.body.top + S(1));
+            bar = {margin, edge - S(1), right, edge + S(2)};
+        } else if (view.dropGroup < view.cards.size()) {
+            size_t first = 0;
+            for (size_t i = 0; i < view.dropGroup; i++) {
+                first += view.layout.groups[i].pages.size();
+            }
+            size_t count = view.layout.groups[view.dropGroup].pages.size();
+            bool end = view.dropIndex > 0 &&
+                       (view.dropIndex == count ||
+                        // At the end of a row, rather than before the next one
+                        (view.dropIndex % view.columns == 0 &&
+                         view.mouse.y <
+                             view.cells[first + view.dropIndex].top));
+            const RECT& cell =
+                view.cells[first + view.dropIndex - (end ? 1 : 0)];
+            if (IsRectEmpty(&cell)) {
+                frame(view.cards[view.dropGroup], S(8), blue, std::max(1, S(2)));
+            } else {
+                int edge = end ? cell.right : cell.left;
+                bar = {edge - S(1), cell.top + S(6), edge + S(2), cell.bottom - S(6)};
+            }
+        }
+        FillRect(dc, &bar, mark);
+        DeleteObject(mark);
+    }
+    RestoreDC(dc, saved);
+    view.contents = y - start;
+    int tall = view.body.bottom - view.body.top;
+    if (view.contents > tall) {
+        int thumb = std::max(S(30), MulDiv(tall, tall, view.contents));
+        int most = view.contents - tall;
+        int place = view.body.top +
+                    MulDiv(tall - thumb, std::min(view.scroll, most), most);
+        ShadeRound(dc, {rc.right - S(11), place, rc.right - S(6), place + thumb},
+                   0.30, S(3));
+    }
+
+    // What's dragged
+    if (view.dragging) {
+        RECT label = {view.mouse.x + S(14), view.mouse.y + S(10), 0, 0};
+        std::wstring what =
+            view.pressed.id == PDF_GROUP
+                ? ShortName(PdfGroupName(
+                                view, view.layout.groups[view.pressed.index]),
+                            40)
+                : CountLarge(picked, L"page", L"pages");
+        label.right = label.left + widthOf(what, view.bold) + S(20);
+        label.bottom = label.top + S(28);
+        OffsetRect(&label, std::min(0L, rc.right - S(8) - label.right),
+                   std::min(0L, rc.bottom - S(8) - label.bottom));
+        FillRoundRect(dc, label, blue);
+        text(what, label, view.bold, g.colors.onAccent, DT_CENTER);
+        view.solid.push_back(label);
+    }
+    view.painter.Ask(std::move(wanted), PdfSide(), view.window);
+}
+
+void PaintPdfWindow(HWND window) {
+    PdfWindow& view = *g_pdf;
+    PAINTSTRUCT ps;
+    HDC target = BeginPaint(window, &ps);
+    RECT rc;
+    GetClientRect(window, &rc);
+    HDC dc = CreateCompatibleDC(target);
+    DWORD* pixels = nullptr;
+    HBITMAP bitmap = MakePixels(rc.right, rc.bottom, pixels);
+    if (bitmap) {
+        HGDIOBJ old = SelectObject(dc, bitmap);
+        HGDIOBJ oldFont = SelectObject(dc, g.textFont);
+        size_t count = static_cast<size_t>(rc.right) * rc.bottom;
+        for (int i = 0; i < 2; i++) {
+            if (view.clear) {
+                GdiFlush();
+                std::fill_n(pixels, count,
+                            static_cast<DWORD>(GlassBase()) * 0x010101);
+            } else if (view.back.dc) {
+                BitBlt(dc, 0, 0, rc.right, rc.bottom, view.back.dc, 0, 0, SRCCOPY);
+            } else {
+                FillRect(dc, &rc, g.barBrush);
+            }
+            DrawPdfWindow(dc, rc);
+            int most = std::max(0, view.contents - static_cast<int>(
+                                                       view.body.bottom -
+                                                       view.body.top));
+            if (view.scroll <= most) {
+                break;
+            }
+            view.scroll = most;  // There's less to scroll than before
+        }
+        HBRUSH line = CreateSolidBrush(MixColors(g.colors.text, g.colors.bar, 0.75));
+        FrameRect(dc, &rc, line);
+        DeleteObject(line);
+        if (view.clear) {
+            GdiFlush();
+            std::vector<BYTE> keep(view.solid.empty() ? 0 : count);
+            for (RECT one : view.solid) {
+                if (!IntersectRect(&one, &one, &rc)) {
+                    continue;
+                }
+                for (int y = one.top; y < one.bottom; y++) {
+                    std::fill_n(keep.begin() +
+                                    static_cast<ptrdiff_t>(y) * rc.right + one.left,
+                                one.right - one.left, BYTE{1});
+                }
+            }
+            MakeClear(pixels, count, GlassBase(),
+                      keep.empty() ? nullptr : keep.data(), g.dark ? 120 : 150);
+        }
+        BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, oldFont);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+    }
+    DeleteDC(dc);
+    EndPaint(window, &ps);
+}
+
+void ScrollPdf(int position) {
+    PdfWindow& view = *g_pdf;
+    int most = std::max(
+        0, view.contents - static_cast<int>(view.body.bottom - view.body.top));
+    view.scroll = std::clamp(position, 0, most);
+    InvalidateRect(view.window, nullptr, FALSE);
+}
+
+// Remembers how it is now, for Undo.
+void KeepPdfLayout(PdfWindow& view) {
+    view.undo.push_back(view.layout);
+    if (view.undo.size() > 100) {
+        view.undo.erase(view.undo.begin() + 1);  // The first is how it started
+    }
+    view.said.clear();
+}
+
+void ChangePdf(const std::function<void(pdfpages::Layout&)>& change) {
+    PdfWindow& view = *g_pdf;
+    KeepPdfLayout(view);
+    change(view.layout);
+}
+
+void UndoPdf() {
+    PdfWindow& view = *g_pdf;
+    if (!view.undo.empty()) {
+        view.layout = std::move(view.undo.back());
+        view.undo.pop_back();
+        view.said.clear();
+        view.lastPicked = -1;
+    }
+}
+
+void EndPdf(PdfAct act) {
+    g_pdf->act = act;
+    g_pdf->done = true;
+}
+
+void ShowPdfSaveMenu(RECT anchor) {
+    PdfWindow& view = *g_pdf;
+    MapWindowPoints(view.window, nullptr, reinterpret_cast<POINT*>(&anchor), 2);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuItem(menu, 1, L"Save a copy", false, true);
+    AppendMenuItem(menu, 2, L"Replace the original", false, true);
+    TPMPARAMS params = {sizeof(params), anchor};
+    int command = TrackMenu(
+        menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_VERTICAL,
+        anchor.right, anchor.top, view.window, &params);
+    DestroyMenu(menu);
+    if (command) {
+        EndPdf(command == 1 ? PdfAct::SaveCopy : PdfAct::Replace);
+    }
+}
+
+void PressPdfPart(const PdfPart& part, bool range = false) {
+    PdfWindow& view = *g_pdf;
+    size_t picked = pdfpages::CountPicked(view.layout);
+    switch (part.id) {
+        case PDF_CLOSE: EndPdf(PdfAct::Close); break;
+        case PDF_ADD: EndPdf(PdfAct::Add); break;
+        case PDF_NAME: EndPdf(PdfAct::Name); break;
+        case PDF_PICKED: EndPdf(PdfAct::SavePicked); break;
+        case PDF_GO:
+            EndPdf(view.combine ? PdfAct::SaveAll : PdfAct::SaveCopy);
+            break;
+        case PDF_MORE: ShowPdfSaveMenu(part.rect); break;
+        case PDF_LEFT:
+        case PDF_RIGHT:
+            if (picked) {
+                ChangePdf([&](pdfpages::Layout& layout) {
+                    pdfpages::TurnPicked(layout, part.id == PDF_LEFT ? -90 : 90);
+                });
+            }
+            break;
+        case PDF_REMOVE:
+            if (picked && picked < pdfpages::Count(view.layout)) {
+                ChangePdf(pdfpages::RemovePicked);
+                view.lastPicked = -1;
+            }
+            break;
+        case PDF_UNDO: UndoPdf(); break;
+        case PDF_ALL: pdfpages::PickAll(view.layout, !picked); break;
+        case PDF_GROUP:
+            if (part.index < static_cast<int>(view.layout.groups.size())) {
+                bool& open = view.layout.groups[part.index].open;
+                open = !open;
+            }
+            break;
+        case PDF_PAGE:
+            if (range && view.lastPicked >= 0) {
+                pdfpages::PickRange(view.layout, view.lastPicked, part.index);
+            } else if (pdfpages::Page* page = pdfpages::At(view.layout, part.index)) {
+                page->picked = !page->picked;
+            }
+            view.lastPicked = part.index;
+            break;
+    }
+    InvalidateRect(view.window, nullptr, FALSE);
+    UpdateWindow(view.window);
+    ScrollPdf(view.scroll);  // It can be less tall now
+}
+
+void ShowPdfFocus() {
+    PdfWindow& view = *g_pdf;
+    view.showFocus = true;
+    const RECT& rect = view.focus.rect;
+    if (view.focus.scrolls && rect.top < view.body.top) {
+        ScrollPdf(view.scroll - (view.body.top - rect.top) - S(4));
+    } else if (view.focus.scrolls && rect.bottom > view.body.bottom) {
+        ScrollPdf(view.scroll + rect.bottom - view.body.bottom + S(4));
+    }
+    InvalidateRect(view.window, nullptr, FALSE);
+}
+
+void MovePdfFocus(int step) {
+    PdfWindow& view = *g_pdf;
+    int count = static_cast<int>(view.parts.size());
+    int now = -1;
+    for (int i = 0; i < count; i++) {
+        if (view.parts[i].Is(view.focus)) {
+            now = i;
+        }
+    }
+    if (count) {
+        now = now < 0 ? (step > 0 ? 0 : count - 1) : (now + step + count) % count;
+        view.focus = view.parts[now];
+        ShowPdfFocus();
+    }
+}
+
+// The arrow keys go from page to page.
+void MovePdfPage(int step) {
+    PdfWindow& view = *g_pdf;
+    int from = view.focus.id == PDF_PAGE ? view.focus.index + step : 0;
+    for (const PdfPart& part : view.parts) {
+        if (part.id == PDF_PAGE && part.index == from) {
+            view.focus = part;
+            ShowPdfFocus();
+            return;
+        }
+    }
+}
+
+// With Ctrl, they move the picked pages, or the one with the outline.
+void ShiftPdfPages(int step) {
+    PdfWindow& view = *g_pdf;
+    pdfpages::Layout layout = view.layout;
+    bool lent = false;
+    if (!pdfpages::CountPicked(layout) && view.focus.id == PDF_PAGE) {
+        if (pdfpages::Page* page = pdfpages::At(layout, view.focus.index)) {
+            page->picked = lent = true;
+        }
+    }
+    for (size_t i = 0; i < layout.groups.size(); i++) {
+        std::vector<pdfpages::Page>& pages = layout.groups[i].pages;
+        auto picked = [](const pdfpages::Page& page) { return page.picked; };
+        auto first = std::find_if(pages.begin(), pages.end(), picked);
+        if (first == pages.end()) {
+            continue;
+        }
+        size_t index = first - pages.begin();
+        if (step > 0) {
+            index = pages.rend() - std::find_if(pages.rbegin(), pages.rend(), picked);
+            index++;
+        } else if (index > 0) {
+            index--;
+        } else if (i > 0) {
+            i--;
+            index = layout.groups[i].pages.size();
+        }
+        if (step > 0 && index > pages.size() && i + 1 < layout.groups.size()) {
+            i++;
+            index = 0;
+        }
+        if (pdfpages::MovePicked(layout, i, index)) {
+            if (lent) {
+                pdfpages::PickAll(layout, false);
+                view.focus.index += step;
+            }
+            KeepPdfLayout(view);
+            view.layout = std::move(layout);
+            InvalidateRect(view.window, nullptr, FALSE);
+        }
+        return;
+    }
+}
+
+// Where what's dragged would go.
+void FindPdfDrop() {
+    PdfWindow& view = *g_pdf;
+    POINT at = view.mouse;
+    at.y = std::clamp(at.y, view.body.top, view.body.bottom - 1);
+    size_t count = view.cards.size();
+    if (view.pressed.id == PDF_GROUP) {
+        view.dropGroup = 0;
+        while (view.dropGroup < count &&
+               at.y > (view.cards[view.dropGroup].top +
+                       view.cards[view.dropGroup].bottom) / 2) {
+            view.dropGroup++;
+        }
+        return;
+    }
+    size_t group = 0;
+    size_t first = 0;
+    while (group + 1 < count && at.y >= view.cards[group].bottom + S(5)) {
+        first += view.layout.groups[group].pages.size();
+        group++;
+    }
+    size_t pages = view.layout.groups[group].pages.size();
+    size_t index = pages;
+    for (size_t i = 0; i < pages; i++) {
+        const RECT& cell = view.cells[first + i];
+        if (IsRectEmpty(&cell)) {
+            break;  // Folded: at the end
+        }
+        bool lastInRow = (i + 1) % view.columns == 0 || i + 1 == pages;
+        if (at.y < cell.bottom || i + view.columns >= pages + view.columns -
+                                                          (pages % view.columns)) {
+            if (at.x < (cell.left + cell.right) / 2) {
+                index = i;
+                break;
+            }
+            if (lastInRow) {
+                index = i + 1;
+                break;
+            }
+        }
+    }
+    view.dropGroup = group;
+    view.dropIndex = index;
+}
+
+void StopPdfDrag(bool drop) {
+    PdfWindow& view = *g_pdf;
+    bool dragged = std::exchange(view.dragging, false);
+    PdfPart pressed = std::exchange(view.pressed, {});
+    KillTimer(view.window, kPdfScrollTimer);
+    if (GetCapture() == view.window) {
+        ReleaseCapture();
+    }
+    if (dragged && drop) {
+        pdfpages::Layout layout = view.layout;
+        bool changed = pressed.id == PDF_GROUP
+                           ? pdfpages::MoveGroup(layout, pressed.index, view.dropGroup)
+                           : pdfpages::MovePicked(layout, view.dropGroup,
+                                                  view.dropIndex);
+        if (changed) {
+            KeepPdfLayout(view);
+            view.layout = std::move(layout);
+            view.lastPicked = -1;
+        }
+    }
+    InvalidateRect(view.window, nullptr, FALSE);
+}
+
+void MovePdfMouse(HWND window, POINT point, WPARAM keys) {
+    PdfWindow& view = *g_pdf;
+    view.mouse = point;
+    bool can = view.pressed.id == PDF_PAGE || view.pressed.id == PDF_GROUP;
+    if (can && !(keys & MK_LBUTTON)) {
+        StopPdfDrag(false);
+        return;
+    }
+    if (can && !view.dragging &&
+        (std::abs(point.x - view.pressedAt.x) > GetSystemMetrics(SM_CXDRAG) ||
+         std::abs(point.y - view.pressedAt.y) > GetSystemMetrics(SM_CYDRAG))) {
+        if (view.pressed.id == PDF_PAGE) {
+            pdfpages::Page* page = pdfpages::At(view.layout, view.pressed.index);
+            if (!page) {
+                return;
+            }
+            if (!page->picked) {  // Drags only that one
+                pdfpages::PickAll(view.layout, false);
+                page->picked = true;
+            }
+        }
+        view.dragging = true;
+        SetTimer(window, kPdfScrollTimer, 30, nullptr);
+    }
+    if (view.dragging) {
+        FindPdfDrop();
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
+LRESULT CALLBACK PdfProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (uMsg == WM_NCCALCSIZE) {
+        return 0;  // No frame: DualPane draws all of it
+    }
+    if (!g_pdf) {
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+    PdfWindow& view = *g_pdf;
+    auto partAt = [&](POINT point) {
+        for (size_t i = view.parts.size(); i-- > 0;) {
+            const PdfPart& part = view.parts[i];
+            if (PtInRect(&part.rect, point) &&
+                (!part.scrolls || PtInRect(&view.body, point))) {
+                return part;
+            }
+        }
+        return PdfPart();
+    };
+    POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    switch (uMsg) {
+        case WM_NCACTIVATE:
+            // Windows blurs only behind windows it thinks are active.
+            return DefWindowProcW(hWnd, uMsg, view.clear ? TRUE : wParam, -1);
+        case WM_NCHITTEST:
+            ScreenToClient(hWnd, &point);
+            return point.y < S(42) && partAt(point).id == PDF_NONE ? HTCAPTION
+                                                                 : HTCLIENT;
+        case WM_NCRBUTTONUP:
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            PaintPdfWindow(hWnd);
+            return 0;
+        case kPdfPicture:
+            for (const PdfPainter::Ready& one : view.painter.Take()) {
+                HBITMAP& bitmap = view.pictures[{one.source, one.page}];
+                if (bitmap) {
+                    DeleteObject(bitmap);
+                }
+                bitmap = one.bitmap;
+            }
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_GETDLGCODE:
+            return DLGC_WANTALLKEYS;
+        case WM_MOUSEMOVE: {
+            MovePdfMouse(hWnd, point, wParam);
+            PdfPart part = partAt(point);
+            if (!view.dragging && !part.Is(view.hot)) {
+                view.hot = part;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hWnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            view.hot = {};
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            PdfPart part = partAt(point);
+            view.showFocus = false;
+            view.focus = part;
+            if (part.id == PDF_PAGE || part.id == PDF_GROUP) {
+                view.pressed = part;  // A click, or the start of dragging it
+                view.pressedAt = view.mouse = point;
+                SetCapture(hWnd);
+            } else {
+                PressPdfPart(part);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            PdfPart pressed = view.pressed;
+            bool dragged = view.dragging;
+            StopPdfDrag(true);
+            if (!dragged && pressed.id != PDF_NONE) {
+                PressPdfPart(pressed, (wParam & MK_SHIFT) != 0);
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (view.pressed.id != PDF_NONE) {
+                StopPdfDrag(false);
+            }
+            return 0;
+        case WM_TIMER:
+            if (wParam == kPdfScrollTimer && view.dragging) {
+                int edge = S(50);
+                int by = view.mouse.y < view.body.top + edge
+                             ? view.mouse.y - view.body.top - edge
+                         : view.mouse.y > view.body.bottom - edge
+                             ? view.mouse.y - view.body.bottom + edge
+                             : 0;
+                if (by) {
+                    int before = view.scroll;
+                    ScrollPdf(view.scroll + std::clamp(by, -edge, edge) / 2);
+                    if (view.scroll != before) {
+                        UpdateWindow(hWnd);
+                        FindPdfDrop();
+                    }
+                }
+            }
+            return 0;
+        case WM_MOUSEWHEEL:
+            ScrollPdf(view.scroll -
+                      GET_WHEEL_DELTA_WPARAM(wParam) * S(90) / WHEEL_DELTA);
+            if (view.dragging) {
+                UpdateWindow(hWnd);
+                FindPdfDrop();
+            }
+            return 0;
+        case WM_KEYDOWN: {
+            if (view.dragging) {
+                return 0;
+            }
+            bool control = GetKeyState(VK_CONTROL) < 0;
+            switch (wParam) {
+                case VK_TAB:
+                    MovePdfFocus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+                    break;
+                case VK_RIGHT:
+                case VK_LEFT:
+                    (control ? ShiftPdfPages : MovePdfPage)(
+                        wParam == VK_RIGHT ? 1 : -1);
+                    break;
+                case VK_DOWN:
+                case VK_UP:
+                    MovePdfPage(wParam == VK_DOWN ? view.columns : -view.columns);
+                    break;
+                case VK_NEXT:
+                case VK_PRIOR:
+                    ScrollPdf(view.scroll +
+                              (wParam == VK_NEXT ? 1 : -1) *
+                                  (view.body.bottom - view.body.top - S(40)));
+                    break;
+                case VK_DELETE:
+                    PressPdfPart({{}, PDF_REMOVE});
+                    break;
+                case 'A':
+                    if (control) {
+                        pdfpages::PickAll(view.layout, true);
+                        InvalidateRect(hWnd, nullptr, FALSE);
+                    }
+                    break;
+                case 'Z':
+                    if (control) {
+                        PressPdfPart({{}, PDF_UNDO});
+                    }
+                    break;
+                case VK_SPACE:
+                case VK_RETURN:
+                    // Not for keys held down, and only for what's outlined.
+                    if (view.showFocus && !(lParam & (1 << 30))) {
+                        for (const PdfPart& part : view.parts) {
+                            if (part.Is(view.focus)) {
+                                PressPdfPart(PdfPart(part));
+                                break;
+                            }
+                        }
+                    }
+                    break;
+            }
+            return 0;
+        }
+        case WM_MOVE:
+            GetWindowRect(hWnd, &view.place);
+            return 0;
+        case WM_CLOSE:
+            if (view.dragging) {  // Escape
+                StopPdfDrag(false);
+            } else {
+                EndPdf(PdfAct::Close);
+            }
+            return 0;
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+// Shows the window until there's something to do.
+bool RunPdfWindow(PdfWindow& view) {
+    view.done = false;
+    view.act = PdfAct::Close;
+    view.hot = view.pressed = {};
+    view.dragging = false;
+    if (IsRectEmpty(&view.place)) {
+        RECT owner;
+        GetWindowRect(g.main, &owner);
+        MONITORINFO monitor = {sizeof(monitor)};
+        GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST),
+                        &monitor);
+        const RECT& work = monitor.rcWork;
+        int width = std::min<int>(S(960), work.right - work.left);
+        int height = std::min<int>(S(740), work.bottom - work.top - S(16));
+        int x = (owner.left + owner.right - width) / 2;
+        int y = (owner.top + owner.bottom - height) / 2;
+        x = std::max<int>(work.left, std::min<int>(x, work.right - width));
+        y = std::max<int>(work.top, std::min<int>(y, work.bottom - height));
+        view.place = {x, y, x + width, y + height};
+    }
+    const RECT& place = view.place;
+    view.window = CreateWindowExW(
+        0, kPdfClass, L"PDF pages", WS_POPUP | WS_THICKFRAME | WS_SYSMENU,
+        place.left, place.top, place.right - place.left, place.bottom - place.top,
+        g.main, nullptr, g.instance, nullptr);
+    if (!view.window) {
+        return false;
+    }
+    StyleDialogWindow(view.window, true);
+    view.clear = g_glass.clear && !InHighContrast();
+    if (view.clear) {
+        MARGINS margins = {-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(view.window, &margins);
+        int backdrop = 3 /*DWMSBT_TRANSIENTWINDOW*/;
+        DwmSetWindowAttribute(view.window, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/,
+                              &backdrop, sizeof(backdrop));
+    } else {
+        ScreenCopy copy;
+        if (GlassShown() && !InHighContrast()) {
+            CopyBehind(place, g.main, copy);
+        }
+        FillMenuBack(view.back, place, &copy);
+    }
+    SetWindowPos(view.window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    bool ok = RunSortDialog(view.window, g.main, view.window, view.done);
+    view.painter.Ask({}, PdfSide(), nullptr);
+    view.window = nullptr;
+    return ok;
+}
+
+std::wstring PdfProblemText(pdf::Status status) {
+    switch (status) {
+        case pdf::Status::NeedPassword: return L"The password isn't right.";
+        case pdf::Status::CantRead:
+            return L"It can't be opened. It may have been moved, or another program "
+                   L"is using it.";
+        case pdf::Status::Damaged:
+            return L"It's damaged, or it isn't really a PDF.";
+        case pdf::Status::DiskFull: return L"There isn't enough space on the drive.";
+        case pdf::Status::CantWrite:
+            return L"Windows doesn't let you write to that folder.";
+        default: return L"Something went wrong while making it.";
+    }
+}
+
+// Opens files and puts their pages at the end, asking for passwords. False if
+// none could be opened.
+bool AddPdfSources(PdfWindow& view, const std::vector<std::wstring>& paths) {
+    struct Work {
+        std::vector<PdfSource> sources;
+        std::vector<pdf::Status> results;
+    };
+    auto work = std::make_shared<Work>();
+    for (const std::wstring& path : paths) {
+        PdfSource source;
+        source.file.path = path;
+        source.name = FileNameOf(path);
+        source.picture = !IsPdf(path);
+        WIN32_FILE_ATTRIBUTE_DATA data = {};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+            source.file.size =
+                (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+            source.file.modified =
+                (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+                data.ftLastWriteTime.dwLowDateTime;
+        }
+        work->sources.push_back(std::move(source));
+    }
+    work->results.assign(paths.size(), pdf::Status::Failed);
+    auto open = [work](size_t i) {
+        PdfSource& source = work->sources[i];
+        if (source.picture) {
+            source.pages = {{3, 4}};
+            work->results[i] = pdf::Status::Ok;
+            return;
+        }
+        pdf::Info info;
+        work->results[i] =
+            pdf::Open(Narrow(source.file.path), Narrow(source.password), info);
+        source.pages = std::move(info.pages);
+        source.encrypted = info.encrypted;
+        source.isSigned = info.isSigned;
+    };
+    auto heading = [&](const std::wstring& name) {
+        return L"Opening \"" + ShortName(name, 50) + L"\"";
+    };
+    if (!RunFileTask(paths.size() == 1 ? heading(work->sources[0].name)
+                                       : L"Opening " + CountLarge(paths.size(),
+                                                                  L"file", L"files"),
+                     paths.size(),
+                     [work, open](FileTask& task) {
+                         for (size_t i = 0;
+                              i < work->sources.size() && !task.cancel; i++) {
+                             open(i);
+                             task.Add(1);
+                         }
+                     },
+                     L"Counting the pages...")) {
+        return false;
+    }
+    std::wstring problems;
+    bool any = false;
+    bool lastPictures = false;
+    for (size_t i = 0; i < work->sources.size(); i++) {
+        PdfSource& source = work->sources[i];
+        for (bool wrong = false; work->results[i] == pdf::Status::NeedPassword;
+             wrong = true) {
+            std::wstring text;
+            MessageDialog dialog;
+            dialog.heading = wrong ? L"That password isn't right"
+                                   : L"This PDF needs a password";
+            dialog.body =
+                L"Type the password for \"" + ShortName(source.name, 60) + L"\".";
+            dialog.text = &text;
+            dialog.password = true;
+            dialog.buttons = {{kGlyphCheck, L"OK"},
+                              {kGlyphClose, work->sources.size() > 1
+                                                ? L"Leave it out"
+                                                : L"Cancel"}};
+            if (ShowMessageDialog(dialog) != 0) {
+                break;
+            }
+            source.password = text;
+            if (!RunFileTask(heading(source.name), 1,
+                             [open, i](FileTask&) { open(i); },
+                             L"Counting the pages...")) {
+                return any;
+            }
+        }
+        if (work->results[i] == pdf::Status::NeedPassword) {
+            continue;
+        }
+        if (work->results[i] != pdf::Status::Ok) {
+            problems += L"\"" + ShortName(source.name, 50) + L"\": " +
+                        PdfProblemText(work->results[i]) + L"\n";
+            continue;
+        }
+        // Pictures that follow each other stay together.
+        if (source.picture && lastPictures) {
+            view.layout.groups.back().pages.push_back(
+                {static_cast<int>(view.sources.size()), 0});
+            view.sources.push_back(std::move(source));
+            continue;
+        }
+        lastPictures = source.picture;
+        pdfpages::Group group;
+        group.source = static_cast<int>(view.sources.size());
+        for (size_t page = 0; page < source.pages.size(); page++) {
+            group.pages.push_back({group.source, static_cast<int>(page)});
+        }
+        view.sources.push_back(std::move(source));
+        view.layout.groups.push_back(std::move(group));
+        any = true;
+    }
+    if (!problems.empty()) {
+        problems.pop_back();
+        ShowMessage(paths.size() == 1 ? L"Can't open it"
+                                      : L"Some files can't be opened",
+                    problems, {{kGlyphClose, L"Close"}});
+    }
+    return any;
+}
+
+// Reads a picture for a page of a PDF. JPEGs go in as they are.
+bool ReadPdfPicture(const std::wstring& path, pdf::Picture& picture) {
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.Put())))) {
+        return false;
+    }
+    std::wstring extension = LowerText(PathFindExtensionW(path.c_str()));
+    if (extension == L".jpg" || extension == L".jpeg" || extension == L".jfif") {
+        HANDLE file = CreateFileW(
+            path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        std::unique_ptr<void, decltype(&CloseHandle)> closer(file, CloseHandle);
+        LARGE_INTEGER size = {};
+        std::string data;
+        DWORD read = 0;
+        if (GetFileSizeEx(file, &size) && size.QuadPart < 500'000'000) {
+            data.resize(static_cast<size_t>(size.QuadPart));
+            if (!ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read,
+                          nullptr) ||
+                read != data.size()) {
+                return false;
+            }
+        }
+        if (pdf::TakeJpeg(data, picture)) {
+            ComPtr<IWICBitmapDecoder> decoder;
+            ComPtr<IWICBitmapFrameDecode> frame;
+            if (SUCCEEDED(factory->CreateDecoderFromFilename(
+                    path.c_str(), nullptr, GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand, decoder.Put())) &&
+                SUCCEEDED(decoder->GetFrame(0, frame.Put()))) {
+                picture.orientation = PictureOrientation(frame.Get());
+            }
+            return true;
+        }
+    }
+    std::vector<BYTE> pixels;
+    SIZE size = {};
+    UINT width = 0;
+    UINT height = 0;
+    if (!ReadSmallPicture(factory.Get(), path, 12000, pixels, size, width, height)) {
+        return false;
+    }
+    picture = {};
+    picture.width = size.cx;
+    picture.height = size.cy;
+    size_t count = static_cast<size_t>(size.cx) * size.cy;
+    for (size_t i = 0; i < count; i++) {  // Three bytes for each, in place
+        BYTE blue = pixels[i * 4];
+        BYTE green = pixels[i * 4 + 1];
+        BYTE red = pixels[i * 4 + 2];
+        pixels[i * 3] = blue;
+        pixels[i * 3 + 1] = green;
+        pixels[i * 3 + 2] = red;
+    }
+    // Drawings and screenshots stay exactly as they are. Photos would get very
+    // large that way.
+    if (extension != L".png" && extension != L".bmp" && extension != L".gif") {
+        ComPtr<IWICBitmap> bitmap;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> options;
+        ComPtr<IStream> memory;
+        *memory.Put() = SHCreateMemStream(nullptr, 0);
+        PROPBAG2 name = {};
+        WCHAR quality[] = L"ImageQuality";
+        name.pstrName = quality;
+        VARIANT value = {};
+        value.vt = VT_R4;
+        value.fltVal = 0.92f;
+        WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+        STATSTG about = {};
+        LARGE_INTEGER start = {};
+        ULONG read = 0;
+        if (memory &&
+            SUCCEEDED(factory->CreateBitmapFromMemory(
+                size.cx, size.cy, GUID_WICPixelFormat24bppBGR, size.cx * 3,
+                static_cast<UINT>(count * 3), pixels.data(), bitmap.Put())) &&
+            SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr,
+                                             encoder.Put())) &&
+            SUCCEEDED(encoder->Initialize(memory.Get(), WICBitmapEncoderNoCache)) &&
+            SUCCEEDED(encoder->CreateNewFrame(frame.Put(), options.Put())) &&
+            SUCCEEDED(options->Write(1, &name, &value)) &&
+            SUCCEEDED(frame->Initialize(options.Get())) &&
+            SUCCEEDED(frame->SetSize(size.cx, size.cy)) &&
+            SUCCEEDED(frame->SetPixelFormat(&format)) &&
+            SUCCEEDED(frame->WriteSource(bitmap.Get(), nullptr)) &&
+            SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit()) &&
+            SUCCEEDED(memory->Stat(&about, STATFLAG_NONAME)) &&
+            SUCCEEDED(memory->Seek(start, STREAM_SEEK_SET, nullptr))) {
+            std::string data(static_cast<size_t>(about.cbSize.QuadPart), '\0');
+            if (SUCCEEDED(memory->Read(data.data(), static_cast<ULONG>(data.size()),
+                                       &read)) &&
+                read == data.size() && pdf::TakeJpeg(data, picture)) {
+                return true;
+            }
+        }
+    }
+    picture.jpeg = false;
+    picture.colors = 3;
+    picture.data.resize(count * 3);
+    for (size_t i = 0; i < count; i++) {
+        picture.data[i * 3] = static_cast<char>(pixels[i * 3 + 2]);
+        picture.data[i * 3 + 1] = static_cast<char>(pixels[i * 3 + 1]);
+        picture.data[i * 3 + 2] = static_cast<char>(pixels[i * 3]);
+    }
+    return true;
+}
+
+// Makes a PDF of these pages. Returns its name, or nothing if that didn't work,
+// which the user knows then. `replace` is for putting it in the place of the
+// first file.
+std::wstring SavePdf(PdfWindow& view, const std::vector<pdfpages::Page>& pages,
+                     int main, const std::wstring& wanted, bool replace) {
+    view.painter.Stop();  // So that it lets go of the files
+    const std::wstring original = view.sources[0].file.path;
+    const std::wstring folder = ParentPath(original);
+    std::set<int> used;
+    for (const pdfpages::Page& page : pages) {
+        used.insert(page.source);
+    }
+    if (replace) {
+        used.insert(0);
+    }
+    for (int one : used) {
+        if (!duplicates::Unchanged(view.sources[one].file)) {
+            ShowMessage(L"\"" + ShortName(view.sources[one].name, 50) +
+                            L"\" has changed",
+                        L"It was changed or moved since you opened it here, so "
+                        L"nothing was saved. Close this window and open it again.",
+                        {{kGlyphClose, L"Close"}});
+            return L"";
+        }
+    }
+
+    WCHAR unique[32];
+    swprintf(unique, ARRAYSIZE(unique), L"~DualPane-%08lX.tmp",
+             static_cast<unsigned long>(GetTickCount64() ^
+                                        (GetCurrentProcessId() << 16)));
+    const std::wstring temp = JoinPath(folder, unique);
+    struct Work {
+        pdf::Status status = pdf::Status::Failed;
+        std::wstring picture;  // That couldn't be read
+        // Who gets here second when it's cancelled removes the file.
+        std::atomic<int> left{0};
+    };
+    auto work = std::make_shared<Work>();
+    auto job = [work, pages, main, temp, sources = view.sources, used,
+                scratch = NewArchiveTempFolder()](FileTask& task) {
+        HRESULT started = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        std::vector<pdf::Source> files(sources.size());
+        std::vector<std::wstring> made;
+        work->status = pdf::Status::Ok;
+        for (size_t i = 0; i < sources.size(); i++) {
+            const PdfSource& source = sources[i];
+            files[i] = {Narrow(source.file.path), Narrow(source.password),
+                        source.encrypted};
+            if (!source.picture || !used.count(static_cast<int>(i))) {
+                continue;
+            }
+            if (task.cancel || work->status != pdf::Status::Ok) {
+                break;
+            }
+            std::wstring page = scratch + L"\\" + std::to_wstring(i) + L".pdf";
+            pdf::Picture picture;
+            if (!ReadPdfPicture(source.file.path, picture)) {
+                work->status = pdf::Status::CantRead;
+                work->picture = source.name;
+                break;
+            }
+            work->status = pdf::MakePicturePage(picture, Narrow(page));
+            made.push_back(page);
+            files[i] = {Narrow(page), "", false};
+        }
+        if (task.cancel) {
+            work->status = pdf::Status::Cancelled;
+        }
+        if (work->status == pdf::Status::Ok) {
+            std::vector<pdf::Page> list;
+            for (const pdfpages::Page& page : pages) {
+                list.push_back(
+                    {static_cast<size_t>(page.source), page.page, page.turn});
+            }
+            task.total = 100;
+            work->status =
+                pdf::Save(files, list, main, Narrow(temp), [&task](int percent) {
+                    task.read = percent;
+                    task.Add(0);
+                    return !task.cancel;
+                });
+        }
+        for (const std::wstring& page : made) {
+            DeleteFileW(page.c_str());
+        }
+        RemoveDirectoryW(scratch.c_str());
+        if (SUCCEEDED(started)) {
+            CoUninitialize();
+        }
+        if (work->left.exchange(1) == 2) {
+            DeleteFileW(temp.c_str());
+        }
+    };
+    if (!RunFileTask(L"Making \"" + ShortName(wanted, 50) + L"\"", 0, job,
+                     L"Copying " + CountLarge(pages.size(), L"page", L"pages") +
+                         L"...")) {
+        if (work->left.exchange(2) == 1) {
+            DeleteFileW(temp.c_str());
+        }
+        return L"";
+    }
+    const std::wstring cant = L"Can't make \"" + ShortName(wanted, 50) + L"\"";
+    if (work->status != pdf::Status::Ok) {
+        if (work->status != pdf::Status::Cancelled) {
+            ShowMessage(cant,
+                        work->picture.empty()
+                            ? PdfProblemText(work->status)
+                            : L"Windows can't read the picture \"" +
+                                  ShortName(work->picture, 50) + L"\".",
+                        {{kGlyphClose, L"Close"}});
+        }
+        return L"";
+    }
+
+    bool recycled = false;
+    if (replace) {
+        // The old one only goes now that the new one is there.
+        PreviewPause pause;
+        std::set<std::wstring> inUse;
+        bool go = FreeForMove({original}, inUse) && inUse.empty();
+        if (go) {
+            duplicates::DeleteFiles(g.main, {original},
+                                    duplicates::HasRecycleBin(folder));
+            recycled = duplicates::IsGone(original);
+        }
+        if (!recycled) {
+            DeleteFileW(temp.c_str());
+            if (go) {
+                ShowMessage(L"The original couldn't be replaced",
+                            L"Nothing was changed. You can save a copy instead.",
+                            {{kGlyphClose, L"Close"}});
+            }
+            return L"";
+        }
+    }
+    // Another file may have got the name meanwhile.
+    std::wstring name;
+    bool moved = false;
+    for (int i = 0; i < 20 && !moved; i++) {
+        name = FreeArchiveName(folder, wanted);
+        moved = MoveFileW(temp.c_str(), JoinPath(folder, name).c_str());
+        if (!moved && GetLastError() != ERROR_ALREADY_EXISTS) {
+            Sleep(100);  // Such as a virus scanner that's looking at it
+        }
+    }
+    if (!moved) {
+        if (recycled) {  // The new one is all there is in the folder
+            ShowMessage(L"The new PDF has another name",
+                        L"It's \"" + std::wstring(unique) + L"\", next to where the "
+                        L"original was. Rename it to \"" + ShortName(wanted, 50) +
+                            L"\". The original is in the Recycle Bin.",
+                        {{kGlyphClose, L"Close"}});
+            return L"";
+        }
+        DeleteFileW(temp.c_str());
+        ShowMessage(cant, PdfProblemText(pdf::Status::CantWrite),
+                    {{kGlyphClose, L"Close"}});
+        return L"";
+    }
+    if (!replace) {
+        history::Item item;
+        item.from = original;
+        item.to = JoinPath(folder, name);
+        AddHistoryItems(history::Kind::MadePdf, {item});
+    }
+    // Otherwise the temporary name can stay in the list for a while.
+    SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, temp.c_str(),
+                   nullptr);
+    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                   JoinPath(folder, name).c_str(), nullptr);
+    SelectInPanes(folder, {name});
+    return name;
+}
+
+// Lets the user pick PDFs and pictures.
+std::vector<std::wstring> PickPdfFiles(const std::wstring& start) {
+    std::vector<std::wstring> paths;
+    ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(dialog.Put())))) {
+        return paths;
+    }
+    FILEOPENDIALOGOPTIONS options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM |
+                       FOS_FILEMUSTEXIST);
+    dialog->SetTitle(L"Add PDFs or pictures");
+    const COMDLG_FILTERSPEC kinds[] = {
+        {L"PDFs and pictures",
+         L"*.pdf;*.jpg;*.jpeg;*.jfif;*.png;*.heic;*.heif;*.webp;*.bmp;*.gif;*.tif;"
+         L"*.tiff"},
+        {L"PDFs", L"*.pdf"}};
+    dialog->SetFileTypes(ARRAYSIZE(kinds), kinds);
+    ComPtr<IShellItem> folder;
+    if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr,
+                                              IID_PPV_ARGS(folder.Put())))) {
+        dialog->SetFolder(folder.Get());
+    }
+    ComPtr<IShellItemArray> items;
+    DWORD count = 0;
+    if (FAILED(dialog->Show(g.main)) || FAILED(dialog->GetResults(items.Put())) ||
+        FAILED(items->GetCount(&count))) {
+        return paths;
+    }
+    for (DWORD i = 0; i < count; i++) {
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(items->GetItemAt(i, item.Put()))) {
+            std::wstring path = FileSystemPath(item.Get());
+            if (IsPdf(path) || IsComparablePhoto(path)) {
+                paths.push_back(path);
+            }
+        }
+    }
+    return paths;
+}
+
+void SortByName(std::vector<std::wstring>& paths) {
+    std::sort(paths.begin(), paths.end(),
+              [](const std::wstring& a, const std::wstring& b) {
+                  return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
+              });
+}
+
+// Does what was clicked in the window. False when that's all.
+bool DoPdfAct(PdfWindow& view) {
+    const std::wstring first = view.sources[0].name;
+    std::vector<pdfpages::Page> pages = pdfpages::Pages(view.layout);
+    switch (view.act) {
+        case PdfAct::Close:
+            return PdfChanged(view) &&
+                   ShowMessage(L"Close without saving?",
+                               L"The pages you moved, turned, added or removed here "
+                               L"aren't saved yet. Your files are still as they "
+                               L"were.",
+                               {{kGlyphClose, L"Close without saving"},
+                                {kGlyphBack, L"Go back"}},
+                               1) != 0;
+        case PdfAct::Add: {
+            std::vector<std::wstring> paths =
+                PickPdfFiles(ParentPath(view.sources[0].file.path));
+            SortByName(paths);
+            pdfpages::Layout before = view.layout;
+            if (!paths.empty() && AddPdfSources(view, paths)) {
+                std::swap(view.layout, before);
+                KeepPdfLayout(view);
+                std::swap(view.layout, before);
+                view.scroll = 1 << 28;  // To the new ones
+            }
+            return true;
+        }
+        case PdfAct::Name: {
+            std::wstring text = pdfpages::BaseName(view.name);
+            MessageDialog dialog;
+            dialog.heading = L"Name the new PDF";
+            dialog.body = L"It goes in \"" +
+                          ShortName(FolderTitle(
+                                        ParentPath(view.sources[0].file.path)),
+                                    50) +
+                          L"\".";
+            dialog.text = &text;
+            dialog.buttons = {{kGlyphCheck, L"OK"}, {kGlyphClose, L"Cancel"}};
+            if (ShowMessageDialog(dialog) == 0) {
+                std::wstring name = archive::NewArchiveName(text, L".pdf");
+                if (!name.empty()) {
+                    view.name = name;
+                }
+            }
+            return true;
+        }
+        case PdfAct::SaveAll: {
+            // The title and the bookmarks are those of the first file, if it
+            // really is a PDF.
+            int main = pages[0].source;
+            return SavePdf(view, pages, view.sources[main].picture ? -1 : main,
+                           view.name, false)
+                .empty();
+        }
+        case PdfAct::SavePicked: {
+            std::vector<pdfpages::Page> picked = pdfpages::Pages(view.layout, true);
+            std::wstring name =
+                SavePdf(view, picked, -1, pdfpages::NameForPages(first, picked, 0),
+                        false);
+            if (!name.empty()) {
+                view.said = L"Saved \"" + ShortName(name, 60) + L"\" next to it.";
+            }
+            return true;
+        }
+        case PdfAct::SaveCopy:
+            return SavePdf(view, pages, 0, pdfpages::BaseName(first) + L" edited.pdf",
+                           false)
+                .empty();
+        case PdfAct::Replace:
+            if (!duplicates::HasRecycleBin(ParentPath(view.sources[0].file.path)) &&
+                ShowMessage(L"Replace \"" + ShortName(first, 50) + L"\" for good?",
+                            L"Network drives and USB sticks don't have a Recycle "
+                            L"Bin, so you can't get the old one back.",
+                            {{kGlyphDelete, L"Replace for good"},
+                             {kGlyphClose, L"Cancel"}},
+                            1) != 0) {
+                return true;
+            }
+            return SavePdf(view, pages, 0, first, true).empty();
+    }
+    return false;
+}
+
+void ShowPdfPages(std::vector<std::wstring> paths) {
+    if (g_pdf || paths.empty()) {
+        return;
+    }
+    SortByName(paths);
+    PdfWindow view;
+    view.combine = paths.size() > 1 || !IsPdf(paths[0]);
+    if (!AddPdfSources(view, paths)) {
+        FocusView(ActivePane());
+        return;
+    }
+    bool pictures = std::all_of(view.sources.begin(), view.sources.end(),
+                                [](const PdfSource& one) { return one.picture; });
+    view.name = pdfpages::BaseName(view.sources[0].name) +
+                (pictures ? L".pdf" : L" combined.pdf");
+    if (view.layout.groups.size() > 6) {  // Otherwise there's a lot to scroll
+        for (pdfpages::Group& group : view.layout.groups) {
+            group.open = group.pages.size() <= 6;
+        }
+    }
+    LOGFONTW font = {};
+    GetObjectW(g.textFont, sizeof(font), &font);
+    LONG height = font.lfHeight;
+    font.lfHeight = height * 11 / 12;
+    view.note = CreateFontIndirectW(&font);
+    font.lfHeight = height;
+    font.lfWeight = FW_SEMIBOLD;
+    view.bold = CreateFontIndirectW(&font);
+    font.lfHeight = height * 5 / 3;
+    view.heading = CreateFontIndirectW(&font);
+    while (true) {
+        g_pdf = &view;
+        bool ok = RunPdfWindow(view);
+        g_pdf = nullptr;
+        if (!ok || !DoPdfAct(view)) {
+            break;
+        }
+    }
+    view.painter.Stop();
+    for (HFONT made : {view.note, view.bold, view.heading}) {
+        DeleteObject(made);
+    }
+    for (const auto& [page, picture] : view.pictures) {
+        if (picture) {
+            DeleteObject(picture);
+        }
+    }
+    FocusView(ActivePane());
+}
+
+void AddPdfMenu(HMENU menu, const std::vector<std::wstring>& files) {
+    size_t pdfs = std::count_if(files.begin(), files.end(), IsPdf);
+    size_t pictures = std::count_if(files.begin(), files.end(), IsComparablePhoto);
+    if (files.empty() || pdfs + pictures != files.size()) {
+        return;
+    }
+    AddCompactCommand(
+        menu, kPdfTools,
+        !pdfs              ? L"Make a PDF"
+        : files.size() == 1 ? L"Edit PDF pages"
+        : pictures          ? L"Combine into a PDF"
+                            : L"Combine " + std::to_wstring(pdfs) + L" PDFs",
+        kGlyphDocument);
+}
+
+bool HandlePdfCommand(UINT command, const std::vector<std::wstring>& files) {
+    if (command != kPdfTools) {
+        return false;
+    }
+    ShowPdfPages(files);
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Pane window
 
 void PaintPane(Pane* pane, const PAINTSTRUCT& ps) {
@@ -47976,6 +49994,7 @@ bool RegisterClasses() {
           {+kHistoryClass, &HistoryProc, UINT{0}},
           {+kHistoryListClass, &HistoryListProc, UINT{0}},
           {+kCleanupClass, &CleanupProc, UINT{CS_DROPSHADOW}},
+          {+kPdfClass, &PdfProc, UINT{CS_DROPSHADOW}},
           {+kSortNoteClass, &SortNoteProc, UINT{CS_DROPSHADOW}},
           {+kSortPopupClass, &SortPopupProc, UINT{CS_DROPSHADOW}}}) {
         WNDCLASSEXW sorting = {sizeof(sorting)};

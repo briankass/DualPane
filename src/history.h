@@ -23,6 +23,7 @@ enum class Kind {
     Extracted,
     Compressed,
     SortedFolder,
+    MadePdf,
     Count
 };
 
@@ -57,7 +58,8 @@ constexpr uint64_t kKeepFor = 30 * kDay;
 // Whether undoing it removes what was made, rather than moving things back.
 inline bool MadeCopies(Kind kind) {
     return kind == Kind::Copied || kind == Kind::Synced ||
-           kind == Kind::Extracted || kind == Kind::Compressed;
+           kind == Kind::Extracted || kind == Kind::Compressed ||
+           kind == Kind::MadePdf;
 }
 
 inline std::wstring Lower(std::wstring text) {
